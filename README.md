@@ -62,7 +62,7 @@
 ## 🎨 界面参考
 
 <p align="center">
-  <img src="docs/ui_preview.jpg" width="320" alt="享乐播放界面预览" />
+  <img src="docs/ui_preview.png" width="320" alt="享乐播放界面预览" />
 </p>
 
 ---

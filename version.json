@@ -1,0 +1,9 @@
+﻿{
+    "versionCode":  1,
+    "versionName":  "1.0.0",
+    "changelog":  "1.系统通知栏常驻媒体播控卡片与状态栏图标\n2.异型流体界面与双 IP 角色情绪联动\n3.多库组合管理、SAF 配置备份恢复与 Gitee 反馈/双源更新",
+    "apkUrl":  "https://gitee.com/dream-feather-97/xiangyue/releases/download/v1.0.0/xiangyue-v1.0.0-arm64-release.apk",
+    "directDownload":  true,
+    "force":  false,
+    "sha256":  "910f23b2e43e6b8016f23d208efd31c52a2d19124930c86ca19d32eb8d51eab8"
+}
