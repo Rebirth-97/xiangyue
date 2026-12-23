@@ -1,0 +1,33 @@
+享乐 (XiangYue Music) — 享受音乐
+Copyright (c) 2026 Rebirth-97
+
+Original Author / 原作者: Rebirth-97
+Original Repository / 原始开源仓库: https://github.com/Rebirth-97/xiangyue
+
+===============================================================================
+ATTRIBUTION REQUIREMENT FOR DERIVATIVE WORKS / 二次开发与衍生作品署名要求
+===============================================================================
+This product includes software originally developed by Rebirth-97
+at https://github.com/Rebirth-97/xiangyue.
+
+Pursuant to Section 4(c) and Section 4(d) of the Apache License, Version 2.0:
+1. Any fork, modification, redistribution, repackaging, or derivative work
+   based on this project MUST retain this NOTICE file and all original
+   copyright notices intact.
+2. Any secondary development or public distribution MUST prominently credit
+   the original author (Rebirth-97) and include a clear link to the
+   original repository (https://github.com/Rebirth-97/xiangyue) in its README, documentation,
+   and/or application About section.
+
+===============================================================================
+THIRD-PARTY AUDIO SOURCE REPOSITORY CREDITS / 第三方在线音源仓库来源致谢
+===============================================================================
+XiangYue does NOT host, store, or distribute any copyrighted audio files.
+The built-in custom JS audio source browser references the following community
+open plugin source directories (all URLs are user-editable in Settings):
+
+1. MusicFree Community Source Directory (nairocy):
+   https://music.nairocy.com/down
+
+2. LX Music (洛雪音乐) Compatible Quality Source Directory (77f77):
+   https://77f77.48364836.xyz/lx/?dir=V120609-%E5%AE%89%E5%8D%936%E5%85%BC%E5%AE%B9%2F%E4%BC%98%E8%B4%A8%2F

@@ -1,0 +1,35 @@
+{
+    "name": "享乐 · XiangYue Music",
+    "short_name": "享乐",
+    "start_url": ".",
+    "display": "standalone",
+    "background_color": "#EAF2F8",
+    "theme_color": "#26BE63",
+    "description": "享乐 (XiangYue) — 享受音乐 · 高品质异型流体无损音乐播放器",
+    "orientation": "portrait-primary",
+    "prefer_related_applications": false,
+    "icons": [
+        {
+            "src": "icons/Icon-192.png",
+            "sizes": "192x192",
+            "type": "image/png"
+        },
+        {
+            "src": "icons/Icon-512.png",
+            "sizes": "512x512",
+            "type": "image/png"
+        },
+        {
+            "src": "icons/Icon-maskable-192.png",
+            "sizes": "192x192",
+            "type": "image/png",
+            "purpose": "maskable"
+        },
+        {
+            "src": "icons/Icon-maskable-512.png",
+            "sizes": "512x512",
+            "type": "image/png",
+            "purpose": "maskable"
+        }
+    ]
+}

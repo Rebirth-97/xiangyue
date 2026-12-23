@@ -1,0 +1,295 @@
+import 'dart:typed_data';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:xiangyue_music/main.dart';
+import 'package:xiangyue_music/models/audio_format_spec.dart';
+import 'package:xiangyue_music/models/mock_music_data.dart';
+import 'package:xiangyue_music/models/player_settings.dart';
+import 'package:xiangyue_music/services/app_storage_service.dart';
+import 'package:xiangyue_music/services/audio_duration_parser.dart';
+import 'package:xiangyue_music/services/lyrics_adapt_service_io.dart';
+import 'package:xiangyue_music/services/mood_theme_engine.dart';
+import 'package:xiangyue_music/widgets/irregular_islands_painter.dart';
+
+void main() {
+  test('AudioDurationParser parses FLAC STREAMINFO and LyricsAdaptService parses bilingual LRC', () {
+    // 构造 42 字节标准 FLAC STREAMINFO：44100 Hz，共 44100 * 185 = 8,158,500 采样点 = 03:05
+    final flac = Uint8List(42);
+    flac.setRange(0, 4, [0x66, 0x4C, 0x61, 0x43]); // "fLaC"
+    flac[4] = 0x00; // STREAMINFO
+    const sr = 44100;
+    const totalSamples = 44100 * 185; // 185s = 03:05
+    flac[18] = (sr >> 12) & 0xFF;
+    flac[19] = (sr >> 4) & 0xFF;
+    flac[20] = ((sr & 0x0F) << 4);
+    flac[21] = (totalSamples >> 32) & 0x0F;
+    flac[22] = (totalSamples >> 24) & 0xFF;
+    flac[23] = (totalSamples >> 16) & 0xFF;
+    flac[24] = (totalSamples >> 8) & 0xFF;
+    flac[25] = totalSamples & 0xFF;
+    final dur = AudioDurationParser.parseFromHeader(flac, fileName: 'demo.flac');
+    expect(dur.inSeconds, 185);
+
+    final lines = LyricsAdaptService.parseLrc(
+      '[00:12.50]Hello world\n[00:25.00]Second line',
+      translationLrc: '[00:12.50]你好世界',
+    );
+    expect(lines.length, 2);
+    expect(lines.first.text, 'Hello world · 你好世界');
+    expect(lines.first.timestamp.inMilliseconds, 12500);
+  });
+
+  test('AppStorageService persists and restores settings and scanned tracks', () async {
+    SharedPreferences.setMockInitialValues({});
+    final settings = PlayerSettings();
+    settings.librarySources[1] = LibrarySource(
+      id: 'src_nas_sample',
+      name: '我的群晖 SMB',
+      type: LibrarySourceType.lanNas,
+      protocol: 'SMB3',
+      hostOrPath: '192.168.5.88',
+      port: 445,
+      remotePath: '/Music',
+      username: 'nasuser',
+      passwordOrToken: 'secret',
+      enabled: true,
+      trackCount: 1,
+      status: SourceConnectionStatus.connected,
+    );
+    final scannedSong = SongInfo(
+      id: 'smb_track_1',
+      title: '晴天',
+      artist: '周杰伦',
+      quality: AudioQuality.hiRes,
+      duration: const Duration(minutes: 4, seconds: 29),
+      initialPosition: Duration.zero,
+      lyrics: const [],
+      sourceId: 'src_nas_sample',
+      fileUri: 'smb://192.168.5.88/Music/周杰伦 - 晴天.flac',
+      formatCode: 'FLAC',
+    );
+
+    await AppStorageService.save(
+      settings: settings,
+      playlist: [scannedSong],
+      recentlyPlayed: [scannedSong],
+      favoriteSongIds: {'smb_track_1'},
+      loopMode: PlayLoopMode.singleLoop,
+      songIndex: 0,
+    );
+
+    final loaded = await AppStorageService.load();
+    expect(loaded, isNotNull);
+    expect(loaded!.settings.librarySources[1].hostOrPath, '192.168.5.88');
+    expect(loaded.settings.librarySources[1].username, 'nasuser');
+    expect(loaded.settings.librarySources[1].passwordOrToken, 'secret');
+    expect(loaded.playlist.length, 1);
+    expect(loaded.playlist.first.fileUri, 'smb://192.168.5.88/Music/周杰伦 - 晴天.flac');
+    expect(loaded.favoriteSongIds.contains('smb_track_1'), isTrue);
+    expect(loaded.loopMode, PlayLoopMode.singleLoop);
+  });
+
+  test('SVG bottom island paths parse cleanly within 1242x2280 bounds', () {
+    final metrics = IslandLayoutMetrics(const Size(1242, 2280));
+    final charBounds = metrics.buildCharacterArcPath().getBounds();
+    final whiteBounds = metrics.buildWhiteIslandPath().getBounds();
+    final greenBounds = metrics.buildGreenZonePath().getBounds();
+    final smileBounds = metrics.buildSmileArcPath().getBounds();
+
+    expect(charBounds.left, closeTo(0.0, 2.0));
+    expect(charBounds.bottom, closeTo(2280.0, 2.0));
+    expect(whiteBounds.width, greaterThan(600));
+    expect(greenBounds.right, closeTo(1242.0, 2.0));
+    expect(greenBounds.bottom, closeTo(2280.0, 2.0));
+    expect(smileBounds.width, greaterThan(80));
+
+    // 验证镜像布局与上一首/下一首左右槽位正确对调
+    final mirrored = IslandLayoutMetrics(const Size(1242, 2280), isMirrored: true);
+    expect(mirrored.buildCharacterArcPath().getBounds().right, closeTo(1242.0, 2.0));
+    expect(mirrored.buildGreenZonePath().getBounds().left, closeTo(0.0, 2.0));
+    expect(mirrored.prevTrackCenter.dx, lessThan(mirrored.mainPlayCenter.dx));
+    expect(mirrored.nextTrackCenter.dx, greaterThan(mirrored.mainPlayCenter.dx));
+  });
+
+  test('AudioDurationParser classifies 16bit/44.1kHz FLAC as SQ and 24bit/96kHz FLAC as Hi-Res', () {
+    final sq = AudioDurationParser.classifySpec(
+      fileName: 'track.flac',
+      sampleRate: 44100,
+      bitsPerSample: 16,
+    );
+    expect(sq.quality, AudioQuality.sq);
+
+    final hr = AudioDurationParser.classifySpec(
+      fileName: 'master.flac',
+      sampleRate: 96000,
+      bitsPerSample: 24,
+    );
+    expect(hr.quality, AudioQuality.hiRes);
+
+    final hqMp3 = AudioDurationParser.classifySpec(fileName: 'a.mp3', bitrateKbps: 320);
+    expect(hqMp3.quality, AudioQuality.hq);
+
+    final sdMp3 = AudioDurationParser.classifySpec(fileName: 'b.mp3', bitrateKbps: 128);
+    expect(sdMp3.quality, AudioQuality.standard);
+  });
+
+  test('MoodThemeEngine analyzes song moods and produces soft non-garish cover palettes', () {
+    final remixSong = SongInfo(
+      id: '1',
+      title: '若把你 (Remix)',
+      artist: 'DJHZ',
+      quality: AudioQuality.hq,
+      duration: const Duration(minutes: 1, seconds: 9),
+      initialPosition: Duration.zero,
+      lyrics: const [],
+    );
+    expect(MoodThemeEngine.analyzeSong(remixSong), SongMood.energetic);
+
+    final healingSong = SongInfo(
+      id: '2',
+      title: '终会与你同行',
+      artist: '白挺',
+      quality: AudioQuality.sq,
+      duration: const Duration(minutes: 3, seconds: 44),
+      initialPosition: Duration.zero,
+      lyrics: const [],
+    );
+    expect(MoodThemeEngine.analyzeSong(healingSong), SongMood.healing);
+
+    // 即使封面传入极刺眼纯霓虹绿，提取出的柔色主色饱和度也被约束在柔和区间
+    final pal = MoodPalette.fromCoverColor(const Color(0xFF00FF00), SongMood.joyful);
+    final accentHsl = HSLColor.fromColor(pal.accentColor);
+    expect(accentHsl.saturation, lessThanOrEqualTo(0.60));
+
+    // 验证「悲·欢·离·合」实时歌词情绪分析
+    final storySong = SongInfo(
+      id: 'story',
+      title: '终会与你同行',
+      artist: '白挺',
+      quality: AudioQuality.sq,
+      duration: const Duration(minutes: 3, seconds: 44),
+      initialPosition: Duration.zero,
+      lyrics: const [
+        LyricLine(timestamp: Duration(seconds: 0), text: '山风吹耳过 这条路多曲折'),
+        LyricLine(timestamp: Duration(seconds: 20), text: '心痛流泪难过 悲伤碎落'),
+        LyricLine(timestamp: Duration(seconds: 40), text: '阳光灿烂微笑 欢快奔跑'),
+        LyricLine(timestamp: Duration(seconds: 60), text: '终会与你同行 温暖相伴重逢'),
+      ],
+    );
+    expect(MoodThemeEngine.analyzeDramaticEmotion(storySong, activeLyricIndex: 0), DramaticEmotion.parting);
+    expect(MoodThemeEngine.analyzeDramaticEmotion(storySong, activeLyricIndex: 1), DramaticEmotion.sorrow);
+    expect(MoodThemeEngine.analyzeDramaticEmotion(storySong, activeLyricIndex: 2), DramaticEmotion.joy);
+    expect(MoodThemeEngine.analyzeDramaticEmotion(storySong, activeLyricIndex: 3), DramaticEmotion.reunion);
+  });
+
+  testWidgets('Dragging lyrics vertically smoothly seeks song progress without being blocked', (
+    WidgetTester tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final settings = PlayerSettings();
+    final testSong = SongInfo(
+      id: 'drag_test_song',
+      title: '终会与你同行',
+      artist: '白挺',
+      quality: AudioQuality.sq,
+      duration: const Duration(minutes: 3, seconds: 44),
+      initialPosition: Duration.zero,
+      lyrics: const [
+        LyricLine(timestamp: Duration(seconds: 0), text: '第一句起点歌词'),
+        LyricLine(timestamp: Duration(seconds: 15), text: '第二句过渡歌词'),
+        LyricLine(timestamp: Duration(seconds: 35), text: '第三句高潮歌词'),
+        LyricLine(timestamp: Duration(seconds: 65), text: '第四句温暖歌词'),
+        LyricLine(timestamp: Duration(seconds: 95), text: '第五句尾声歌词'),
+      ],
+    );
+    await AppStorageService.save(
+      settings: settings,
+      playlist: [testSong],
+      recentlyPlayed: const [],
+      favoriteSongIds: const {},
+      loopMode: PlayLoopMode.listLoop,
+      songIndex: 0,
+    );
+
+    tester.view.physicalSize = const Size(1242, 2280);
+    tester.view.devicePixelRatio = 3.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(const XiangYueApp());
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pump(const Duration(milliseconds: 250));
+
+    final listFinder = find.byKey(const ValueKey('lyrics_list_view'));
+    expect(listFinder, findsOneWidget);
+
+    // 向上拖动歌词列表，验证未被全屏 CustomPaint 拦截且成功滚动改变进度
+    final ScrollableState scrollable = tester.state(
+      find.descendant(of: listFinder, matching: find.byType(Scrollable)),
+    );
+    final beforeOffset = scrollable.position.pixels;
+    await tester.drag(listFinder, const Offset(0, -140));
+    await tester.pump(const Duration(milliseconds: 120));
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(scrollable.position.pixels, greaterThan(beforeOffset + 20));
+  });
+
+  test('AudioFormatRegistry recognizes unencrypted lossless & standard formats', () {
+    expect(AudioFormatRegistry.detectByPath('/music/demo.flac')?.isLossless, isTrue);
+    expect(AudioFormatRegistry.detectByPath('/music/master.dsf')?.isHiResCapable, isTrue);
+    expect(AudioFormatRegistry.detectByPath('/music/song.wav')?.code, 'WAV');
+    expect(AudioFormatRegistry.detectByPath('/music/song.mp3')?.isLossless, isFalse);
+    expect(AudioFormatRegistry.isSupportedUnencryptedFile('/music/locked.ncm'), isFalse);
+  });
+
+  testWidgets('XiangYue starts paused with empty playlist and opens SettingsSheet', (
+    WidgetTester tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    tester.view.physicalSize = const Size(1242, 2280);
+    tester.view.devicePixelRatio = 3.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(const XiangYueApp());
+    await tester.pump(const Duration(milliseconds: 100));
+
+    // 默认暂停态 + 空曲库状态验证
+    expect(find.text('正在播放 · Now Playing'), findsOneWidget);
+    expect(find.text('暂无播放曲目'), findsOneWidget);
+    expect(find.bySemanticsLabel('播放'), findsOneWidget);
+
+    // 验证空曲库点击播控按钮不崩溃
+    await tester.tap(find.bySemanticsLabel('播放'));
+    await tester.pump(const Duration(milliseconds: 100));
+
+    // 验证打开专业设置中心及 5 大功能模块标签
+    await tester.tap(find.bySemanticsLabel('设置'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+    expect(find.text('享乐 · 专业设置中心'), findsOneWidget);
+    expect(find.text('曲库源'), findsOneWidget);
+    expect(find.text('平台导入'), findsOneWidget);
+    expect(find.text('歌词适配'), findsOneWidget);
+    expect(find.text('音质引擎'), findsOneWidget);
+    expect(find.text('下载管理'), findsOneWidget);
+
+    // 关闭设置中心并验证打开「我的 · 享乐空间」及自定义歌单创建
+    await tester.tap(find.byTooltip('关闭设置'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+
+    await tester.tap(find.bySemanticsLabel('我的'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+    expect(find.text('我的 · 享乐空间'), findsOneWidget);
+    expect(find.text('当前正在使用的曲库'), findsOneWidget);
+    expect(find.text('自定义歌单'), findsOneWidget);
+    expect(find.text('本地曲库'), findsOneWidget);
+    expect(find.text('最近播放'), findsOneWidget);
+    expect(find.text('收藏夹'), findsOneWidget);
+    expect(find.text('下载管理'), findsOneWidget);
+    expect(find.text('平台歌单'), findsOneWidget);
+  });
+}

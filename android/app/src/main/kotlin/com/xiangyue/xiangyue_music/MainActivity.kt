@@ -1,0 +1,900 @@
+package com.xiangyue.xiangyue_music
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.ContentUris
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
+import android.media.MediaScannerConnection
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.util.Size
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+class MainActivity : FlutterActivity() {
+    private val channelName = "com.xiangyue.music/js_runtime"
+    private val localMediaChannelName = "com.xiangyue.music/local_media"
+    private val reqCodeAudioPerm = 20261
+    private lateinit var methodChannel: MethodChannel
+    private lateinit var localMediaChannel: MethodChannel
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var jsWebView: WebView? = null
+    private var webViewReady = false
+    private val pendingScripts = ConcurrentHashMap<String, String>()
+    private val pendingHttpBodies = ConcurrentHashMap<String, String>()
+    private val queuedJsCalls = mutableListOf<String>()
+    private val pendingPermCallbacks = mutableListOf<(Boolean) -> Unit>()
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        methodChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+        methodChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "loadScript" -> {
+                    val scriptId = call.argument<String>("scriptId") ?: ""
+                    val scriptName = call.argument<String>("scriptName") ?: "custom"
+                    val rawScript = call.argument<String>("rawScript") ?: ""
+                    pendingScripts[scriptId] = rawScript
+                    ensureWebViewReady {
+                        val safeId = JSONObject.quote(scriptId)
+                        val safeName = JSONObject.quote(scriptName)
+                        jsWebView?.evaluateJavascript("window.__xiangyueLoad($safeId, $safeName);", null)
+                    }
+                    result.success(true)
+                }
+                "resolveUrl" -> {
+                    val reqId = call.argument<String>("reqId") ?: ""
+                    val scriptId = call.argument<String>("scriptId") ?: ""
+                    val payloadJson = call.argument<String>("payloadJson") ?: "{}"
+                    pendingScripts["payload_$reqId"] = payloadJson
+                    ensureWebViewReady {
+                        val safeReq = JSONObject.quote(reqId)
+                        val safeSid = JSONObject.quote(scriptId)
+                        jsWebView?.evaluateJavascript("window.__xiangyueResolve($safeReq, $safeSid);", null)
+                    }
+                    result.success(true)
+                }
+                "httpResponse" -> {
+                    val httpId = call.argument<String>("httpId") ?: ""
+                    val respJson = call.argument<String>("respJson") ?: "{}"
+                    pendingHttpBodies[httpId] = respJson
+                    val safeHttpId = JSONObject.quote(httpId)
+                    mainHandler.post {
+                        jsWebView?.evaluateJavascript("window.__xiangyueHttpDone($safeHttpId);", null)
+                    }
+                    result.success(true)
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        localMediaChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, localMediaChannelName)
+        localMediaChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "requestAudioPermission" -> {
+                    ensureAudioPermission { granted ->
+                        result.success(granted)
+                    }
+                }
+                "scanLocalAudio" -> {
+                    val path = call.argument<String>("path") ?: "/storage/emulated/0/Music"
+                    val recursive = call.argument<Boolean>("recursive") ?: true
+                    val ignoreShort = call.argument<Boolean>("ignoreShort") ?: true
+                    ensureAudioPermission { granted ->
+                        if (!granted) {
+                            result.success(
+                                JSONObject()
+                                    .put("granted", false)
+                                    .put("error", "未授予「音乐和音频」读取权限，请在系统弹窗或应用权限设置中开启")
+                                    .put("tracks", JSONArray())
+                                    .toString()
+                            )
+                        } else {
+                            Thread {
+                                val payload = scanLocalAudioInternal(path, recursive, ignoreShort)
+                                mainHandler.post { result.success(payload) }
+                            }.start()
+                        }
+                    }
+                }
+                "listLocalFolders" -> {
+                    val path = call.argument<String>("path") ?: "/storage/emulated/0"
+                    ensureAudioPermission { granted ->
+                        Thread {
+                            val payload = listLocalFoldersInternal(path, granted)
+                            mainHandler.post { result.success(payload) }
+                        }.start()
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    private fun requiredAudioPermission(): String {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+    }
+
+    private fun hasAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(this, requiredAudioPermission()) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun ensureAudioPermission(onResult: (Boolean) -> Unit) {
+        mainHandler.post {
+            if (hasAudioPermission()) {
+                onResult(true)
+                return@post
+            }
+            val shouldRequest = pendingPermCallbacks.isEmpty()
+            pendingPermCallbacks.add(onResult)
+            if (shouldRequest) {
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(requiredAudioPermission()),
+                    reqCodeAudioPerm
+                )
+            }
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == reqCodeAudioPerm) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            val cbs = pendingPermCallbacks.toList()
+            pendingPermCallbacks.clear()
+            for (cb in cbs) {
+                cb(granted)
+            }
+        }
+    }
+
+    private val supportedExts = setOf(
+        "flac", "dsf", "dff", "wav", "m4a", "alac", "aiff", "aif",
+        "ape", "wv", "mp3", "aac", "ogg", "opus"
+    )
+
+    private fun normalizeStoragePath(raw: String): String {
+        var p = raw.trim().replace('\\', '/')
+        if (p.startsWith("/sdcard")) {
+            p = "/storage/emulated/0" + p.removePrefix("/sdcard")
+        }
+        while (p.length > 1 && p.endsWith("/")) {
+            p = p.dropLast(1)
+        }
+        if (p.isEmpty()) p = "/storage/emulated/0/Music"
+        // 若仍指向旧版默认的 Music/HiRes 且该子目录不存在，则自动回退到 /storage/emulated/0/Music
+        if (p.equals("/storage/emulated/0/Music/HiRes", ignoreCase = true) && !File(p).exists()) {
+            val fallback = "/storage/emulated/0/Music"
+            if (File(fallback).exists()) p = fallback
+        }
+        return p
+    }
+
+    private fun isSupportedAudioFile(pathOrName: String): Boolean {
+        val dot = pathOrName.lastIndexOf('.')
+        if (dot <= 0 || dot >= pathOrName.length - 1) return false
+        return supportedExts.contains(pathOrName.substring(dot + 1).lowercase())
+    }
+
+    private fun extractAndCacheCover(
+        retriever: MediaMetadataRetriever,
+        albumId: Long,
+        keySeed: String
+    ): String? {
+        val coverDir = File(cacheDir, "covers")
+        if (!coverDir.exists()) coverDir.mkdirs()
+        val hashHex = keySeed.hashCode().toUInt().toString(16)
+        val outFile = File(coverDir, "cov_$hashHex.jpg")
+        if (outFile.exists() && outFile.length() > 512) {
+            return outFile.absolutePath
+        }
+        try {
+            val embedded = retriever.embeddedPicture
+            if (embedded != null && embedded.size > 256) {
+                FileOutputStream(outFile).use { it.write(embedded) }
+                return outFile.absolutePath
+            }
+        } catch (_: Throwable) {}
+
+        if (albumId > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val albumUri = ContentUris.withAppendedId(
+                    MediaStore.Audio.Albums.EXTERNAL_CONTENT_URI,
+                    albumId
+                )
+                val bmp = contentResolver.loadThumbnail(albumUri, Size(512, 512), null)
+                FileOutputStream(outFile).use {
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 88, it)
+                }
+                bmp.recycle()
+                if (outFile.exists() && outFile.length() > 256) {
+                    return outFile.absolutePath
+                }
+            } catch (_: Throwable) {}
+        }
+        return null
+    }
+
+    private fun scanLocalAudioInternal(
+        rawPath: String,
+        recursive: Boolean,
+        ignoreShort: Boolean
+    ): String {
+        val targetPath = normalizeStoragePath(rawPath)
+        val targetLower = targetPath.lowercase()
+        val prefixLower = if (targetLower.endsWith("/")) targetLower else "$targetLower/"
+
+        // 1. 若目标目录可见且有未入库音频，触发一次轻量 MediaScanner 索引
+        try {
+            val dir = File(targetPath)
+            if (dir.exists() && dir.isDirectory) {
+                val toIndex = mutableListOf<String>()
+                val children = dir.listFiles()
+                if (children != null) {
+                    for (f in children) {
+                        if (f.isFile && isSupportedAudioFile(f.name)) {
+                            toIndex.add(f.absolutePath)
+                            if (toIndex.size >= 30) break
+                        }
+                    }
+                }
+                if (toIndex.isNotEmpty()) {
+                    val latch = CountDownLatch(toIndex.size)
+                    MediaScannerConnection.scanFile(
+                        applicationContext,
+                        toIndex.toTypedArray(),
+                        null
+                    ) { _, _ -> latch.countDown() }
+                    latch.await(700, TimeUnit.MILLISECONDS)
+                }
+            }
+        } catch (_: Throwable) {}
+
+        val tracks = JSONArray()
+        val seenPaths = HashSet<String>()
+
+        // 2. 通过 MediaStore.Audio.Media 查询全部音频（Android 11-16 商业级标准方案）
+        val projection = mutableListOf(
+            MediaStore.Audio.Media._ID,
+            MediaStore.Audio.Media.DATA,
+            MediaStore.Audio.Media.DISPLAY_NAME,
+            MediaStore.Audio.Media.TITLE,
+            MediaStore.Audio.Media.ARTIST,
+            MediaStore.Audio.Media.ALBUM,
+            MediaStore.Audio.Media.ALBUM_ID,
+            MediaStore.Audio.Media.DURATION,
+            MediaStore.Audio.Media.SIZE,
+            MediaStore.Audio.Media.MIME_TYPE
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            projection.add(MediaStore.Audio.Media.BITRATE)
+        }
+
+        try {
+            contentResolver.query(
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                projection.toTypedArray(),
+                null,
+                null,
+                "${MediaStore.Audio.Media.DATE_ADDED} DESC"
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndex(MediaStore.Audio.Media._ID)
+                val dataCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
+                val nameCol = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
+                val titleCol = cursor.getColumnIndex(MediaStore.Audio.Media.TITLE)
+                val artistCol = cursor.getColumnIndex(MediaStore.Audio.Media.ARTIST)
+                val albumCol = cursor.getColumnIndex(MediaStore.Audio.Media.ALBUM)
+                val albumIdCol = cursor.getColumnIndex(MediaStore.Audio.Media.ALBUM_ID)
+                val durCol = cursor.getColumnIndex(MediaStore.Audio.Media.DURATION)
+                val sizeCol = cursor.getColumnIndex(MediaStore.Audio.Media.SIZE)
+                val bitrateCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    cursor.getColumnIndex(MediaStore.Audio.Media.BITRATE)
+                } else -1
+
+                while (cursor.moveToNext() && tracks.length() < 800) {
+                    val dataPath = if (dataCol >= 0) cursor.getString(dataCol) ?: "" else ""
+                    if (dataPath.isEmpty()) continue
+                    val normData = dataPath.replace('\\', '/')
+                    val normLower = normData.lowercase()
+
+                    if (targetLower != "/storage/emulated/0" && targetLower != "/") {
+                        if (!normLower.startsWith(prefixLower) && normLower != targetLower) continue
+                        if (!recursive) {
+                            val rel = normLower.removePrefix(prefixLower)
+                            if (rel.contains('/')) continue
+                        }
+                    }
+
+                    if (!isSupportedAudioFile(normData)) continue
+                    if (!seenPaths.add(normLower)) continue
+
+                    val mediaId = if (idCol >= 0) cursor.getLong(idCol) else -1L
+                    var durationMs = if (durCol >= 0) cursor.getLong(durCol) else 0L
+                    if (ignoreShort && durationMs in 1..4999) continue
+
+                    val contentUri = if (mediaId >= 0) {
+                        ContentUris.withAppendedId(
+                            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                            mediaId
+                        )
+                    } else null
+
+                    val displayName = if (nameCol >= 0) cursor.getString(nameCol) ?: "" else ""
+                    var title = if (titleCol >= 0) cursor.getString(titleCol) ?: "" else ""
+                    var artist = if (artistCol >= 0) cursor.getString(artistCol) ?: "" else ""
+                    val album = if (albumCol >= 0) cursor.getString(albumCol) ?: "" else ""
+                    val albumId = if (albumIdCol >= 0) cursor.getLong(albumIdCol) else -1L
+                    val sizeBytes = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
+                    var bitrate = if (bitrateCol >= 0) cursor.getInt(bitrateCol) else 0
+                    var sampleRate = 0
+                    var bitsPerSample = 0
+                    var coverPath: String? = null
+
+                    val retriever = MediaMetadataRetriever()
+                    try {
+                        if (contentUri != null) {
+                            retriever.setDataSource(applicationContext, contentUri)
+                        } else {
+                            retriever.setDataSource(normData)
+                        }
+                        if (durationMs <= 0L) {
+                            durationMs = retriever.extractMetadata(
+                                MediaMetadataRetriever.METADATA_KEY_DURATION
+                            )?.toLongOrNull() ?: 0L
+                        }
+                        if (bitrate <= 0) {
+                            bitrate = retriever.extractMetadata(
+                                MediaMetadataRetriever.METADATA_KEY_BITRATE
+                            )?.toIntOrNull() ?: 0
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            sampleRate = retriever.extractMetadata(
+                                MediaMetadataRetriever.METADATA_KEY_SAMPLERATE
+                            )?.toIntOrNull() ?: 0
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            bitsPerSample = retriever.extractMetadata(
+                                MediaMetadataRetriever.METADATA_KEY_BITS_PER_SAMPLE
+                            )?.toIntOrNull() ?: 0
+                        }
+                        if (title.isBlank() || title.equals("<unknown>", true)) {
+                            title = retriever.extractMetadata(
+                                MediaMetadataRetriever.METADATA_KEY_TITLE
+                            ) ?: ""
+                        }
+                        if (artist.isBlank() || artist.equals("<unknown>", true)) {
+                            artist = retriever.extractMetadata(
+                                MediaMetadataRetriever.METADATA_KEY_ARTIST
+                            ) ?: ""
+                        }
+                        coverPath = extractAndCacheCover(retriever, albumId, normData)
+                    } catch (_: Throwable) {
+                    } finally {
+                        try { retriever.release() } catch (_: Throwable) {}
+                    }
+
+                    val item = JSONObject()
+                        .put("path", normData)
+                        .put("contentUri", contentUri?.toString() ?: "")
+                        .put("displayName", displayName)
+                        .put("title", title)
+                        .put("artist", artist)
+                        .put("album", album)
+                        .put("durationMs", durationMs)
+                        .put("sizeBytes", sizeBytes)
+                        .put("bitrate", bitrate)
+                        .put("sampleRate", sampleRate)
+                        .put("bitsPerSample", bitsPerSample)
+                    if (!coverPath.isNullOrEmpty()) {
+                        item.put("coverPath", coverPath)
+                    }
+                    tracks.put(item)
+                }
+            }
+        } catch (_: Throwable) {}
+
+        // 3. 补充扫描文件系统直读（覆盖刚拷入但尚未进入 MediaStore 的音频文件）
+        try {
+            val rootDir = File(targetPath)
+            if (rootDir.exists() && rootDir.isDirectory) {
+                val seq = if (recursive) rootDir.walkTopDown().maxDepth(5) else rootDir.walkTopDown().maxDepth(1)
+                for (f in seq) {
+                    if (tracks.length() >= 800) break
+                    if (!f.isFile || !isSupportedAudioFile(f.name)) continue
+                    val normData = f.absolutePath.replace('\\', '/')
+                    if (!seenPaths.add(normData.lowercase())) continue
+
+                    var durationMs = 0L
+                    var bitrate = 0
+                    var sampleRate = 0
+                    var bitsPerSample = 0
+                    var title = ""
+                    var artist = ""
+                    var coverPath: String? = null
+                    val retriever = MediaMetadataRetriever()
+                    try {
+                        retriever.setDataSource(normData)
+                        durationMs = retriever.extractMetadata(
+                            MediaMetadataRetriever.METADATA_KEY_DURATION
+                        )?.toLongOrNull() ?: 0L
+                        bitrate = retriever.extractMetadata(
+                            MediaMetadataRetriever.METADATA_KEY_BITRATE
+                        )?.toIntOrNull() ?: 0
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            sampleRate = retriever.extractMetadata(
+                                MediaMetadataRetriever.METADATA_KEY_SAMPLERATE
+                            )?.toIntOrNull() ?: 0
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            bitsPerSample = retriever.extractMetadata(
+                                MediaMetadataRetriever.METADATA_KEY_BITS_PER_SAMPLE
+                            )?.toIntOrNull() ?: 0
+                        }
+                        title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE) ?: ""
+                        artist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST) ?: ""
+                        coverPath = extractAndCacheCover(retriever, -1L, normData)
+                    } catch (_: Throwable) {
+                    } finally {
+                        try { retriever.release() } catch (_: Throwable) {}
+                    }
+                    if (ignoreShort && durationMs in 1..4999) continue
+
+                    val item = JSONObject()
+                        .put("path", normData)
+                        .put("contentUri", "")
+                        .put("displayName", f.name)
+                        .put("title", title)
+                        .put("artist", artist)
+                        .put("album", "")
+                        .put("durationMs", durationMs)
+                        .put("sizeBytes", f.length())
+                        .put("bitrate", bitrate)
+                        .put("sampleRate", sampleRate)
+                        .put("bitsPerSample", bitsPerSample)
+                    if (!coverPath.isNullOrEmpty()) {
+                        item.put("coverPath", coverPath)
+                    }
+                    tracks.put(item)
+                }
+            }
+        } catch (_: Throwable) {}
+
+        return JSONObject()
+            .put("granted", true)
+            .put("resolvedPath", targetPath)
+            .put("tracks", tracks)
+            .toString()
+    }
+
+    private fun listLocalFoldersInternal(rawPath: String, granted: Boolean): String {
+        val targetPath = normalizeStoragePath(rawPath)
+        val prefix = if (targetPath.endsWith("/")) targetPath else "$targetPath/"
+        val prefixLower = prefix.lowercase()
+        val folderCounts = LinkedHashMap<String, Int>()
+        var currentAudioCount = 0
+
+        // 从 MediaStore 汇总每个子目录的真实音频数量
+        if (granted) {
+            try {
+                contentResolver.query(
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                    arrayOf(MediaStore.Audio.Media.DATA),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    val dataCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
+                    while (cursor.moveToNext()) {
+                        val p = (cursor.getString(dataCol) ?: "").replace('\\', '/')
+                        if (p.isEmpty() || !isSupportedAudioFile(p)) continue
+                        val lower = p.lowercase()
+                        if (!lower.startsWith(prefixLower)) continue
+                        val rel = p.substring(prefix.length)
+                        val slash = rel.indexOf('/')
+                        if (slash < 0) {
+                            currentAudioCount++
+                        } else {
+                            val subName = rel.substring(0, slash)
+                            if (subName.isNotEmpty() && !subName.startsWith(".")) {
+                                folderCounts[subName] = (folderCounts[subName] ?: 0) + 1
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+
+        // 合并文件系统子目录列表
+        try {
+            val dir = File(targetPath)
+            val entries = dir.listFiles()
+            if (entries != null) {
+                for (e in entries) {
+                    if (e.isDirectory && !e.name.startsWith(".")) {
+                        folderCounts.putIfAbsent(e.name, 0)
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+
+        val arr = JSONArray()
+        for (name in folderCounts.keys.sortedBy { it.lowercase() }) {
+            arr.put(
+                JSONObject()
+                    .put("name", name)
+                    .put("fullPath", "$prefix$name")
+                    .put("audioFileCount", folderCounts[name] ?: 0)
+            )
+        }
+        return JSONObject()
+            .put("granted", granted)
+            .put("currentPath", targetPath)
+            .put("currentAudioCount", currentAudioCount)
+            .put("folders", arr)
+            .toString()
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun ensureWebViewReady(onReady: () -> Unit) {
+        mainHandler.post {
+            if (webViewReady && jsWebView != null) {
+                onReady()
+                return@post
+            }
+            queuedJsCalls.add("")
+            val action = Runnable { onReady() }
+            if (jsWebView == null) {
+                val wv = WebView(applicationContext)
+                wv.settings.javaScriptEnabled = true
+                wv.settings.domStorageEnabled = true
+                wv.addJavascriptInterface(NativeJsBridge(), "XiangyueNative")
+                wv.webViewClient = object : WebViewClient() {
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        webViewReady = true
+                        action.run()
+                    }
+                }
+                jsWebView = wv
+                wv.loadDataWithBaseURL("https://xiangyue.local/", bootstrapHtml(), "text/html", "UTF-8", null)
+            } else {
+                mainHandler.postDelayed(action, 150)
+            }
+        }
+    }
+
+    inner class NativeJsBridge {
+        @JavascriptInterface
+        fun getPendingScript(id: String): String {
+            return pendingScripts[id] ?: ""
+        }
+
+        @JavascriptInterface
+        fun takeHttpResponse(httpId: String): String {
+            return pendingHttpBodies.remove(httpId) ?: "{}"
+        }
+
+        @JavascriptInterface
+        fun postToDart(eventJson: String) {
+            mainHandler.post {
+                methodChannel.invokeMethod("onJsEvent", eventJson)
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        jsWebView?.destroy()
+        jsWebView = null
+        super.onDestroy()
+    }
+
+    private fun bootstrapHtml(): String = """
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"></head><body>
+<script>
+(function() {
+  window.globalThis = window;
+  var _httpSeq = 0;
+  var _httpCbs = {};
+  var _scripts = {};
+
+  function _post(obj) {
+    try { XiangyueNative.postToDart(JSON.stringify(obj)); } catch (e) {}
+  }
+
+  window.__xiangyueHttp = function(url, opts) {
+    return new Promise(function(resolve, reject) {
+      var id = 'h' + (++_httpSeq);
+      _httpCbs[id] = { resolve: resolve, reject: reject };
+      opts = opts || {};
+      var body = null;
+      if (opts.body !== undefined && opts.body !== null) {
+        body = typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body);
+      } else if (opts.data !== undefined && opts.data !== null) {
+        body = typeof opts.data === 'string' ? opts.data : JSON.stringify(opts.data);
+      } else if (opts.form && typeof opts.form === 'object') {
+        var pairs = [];
+        for (var k in opts.form) {
+          if (Object.prototype.hasOwnProperty.call(opts.form, k)) {
+            pairs.push(encodeURIComponent(k) + '=' + encodeURIComponent(String(opts.form[k])));
+          }
+        }
+        body = pairs.join('&');
+      }
+      var headers = Object.assign({}, opts.headers || {});
+      if (opts.form && !headers['Content-Type'] && !headers['content-type']) {
+        headers['Content-Type'] = 'application/x-www-form-urlencoded';
+      } else if ((opts.body && typeof opts.body === 'object') || (opts.data && typeof opts.data === 'object')) {
+        if (!headers['Content-Type'] && !headers['content-type']) {
+          headers['Content-Type'] = 'application/json';
+        }
+      }
+      var finalUrl = url;
+      if (opts.params && typeof opts.params === 'object') {
+        var q = [];
+        for (var pk in opts.params) {
+          if (Object.prototype.hasOwnProperty.call(opts.params, pk)) {
+            q.push(encodeURIComponent(pk) + '=' + encodeURIComponent(String(opts.params[pk])));
+          }
+        }
+        if (q.length) finalUrl += (finalUrl.indexOf('?') >= 0 ? '&' : '?') + q.join('&');
+      }
+      _post({
+        event: 'httpRequest',
+        httpId: id,
+        url: finalUrl,
+        method: (opts.method || 'GET').toUpperCase(),
+        headers: headers,
+        body: body,
+        timeoutMs: opts.timeout || 12000
+      });
+    });
+  };
+
+  window.__xiangyueHttpDone = function(httpId) {
+    var cb = _httpCbs[httpId];
+    delete _httpCbs[httpId];
+    if (!cb) return;
+    try {
+      var raw = XiangyueNative.takeHttpResponse(httpId);
+      var r = JSON.parse(raw);
+      if (r.error) {
+        cb.reject(new Error(r.error));
+        return;
+      }
+      var parsed = r.body;
+      try { parsed = JSON.parse(r.body); } catch (_) {}
+      cb.resolve({ statusCode: r.statusCode || 200, status: r.statusCode || 200, headers: r.headers || {}, body: parsed, data: parsed, rawBody: r.body });
+    } catch (e) {
+      cb.reject(e);
+    }
+  };
+
+  // 纯 JS MD5 实现（零外部依赖，兼容洛雪与 MusicFree 签名）
+  function md5(str) {
+    function cmn(q,a,b,x,s,t){a=add32(add32(a,q),add32(x,t));return add32((a<<s)|(a>>>(32-s)),b);}
+    function ff(a,b,c,d,x,s,t){return cmn((b&c)|((~b)&d),a,b,x,s,t);}
+    function gg(a,b,c,d,x,s,t){return cmn((b&d)|(c&(~d)),a,b,x,s,t);}
+    function hh(a,b,c,d,x,s,t){return cmn(b^c^d,a,b,x,s,t);}
+    function ii(a,b,c,d,x,s,t){return cmn(c^(b|(~d)),a,b,x,s,t);}
+    function add32(a,b){return (a+b)&0xFFFFFFFF;}
+    function md5blk(s){var b=[],i;for(i=0;i<64;i+=4){b[i>>2]=s.charCodeAt(i)+(s.charCodeAt(i+1)<<8)+(s.charCodeAt(i+2)<<16)+(s.charCodeAt(i+3)<<24);}return b;}
+    function md5cycle(x,k){
+      var a=x[0],b=x[1],c=x[2],d=x[3];
+      a=ff(a,b,c,d,k[0],7,-680876936);d=ff(d,a,b,c,k[1],12,-389564586);c=ff(c,d,a,b,k[2],17,606105819);b=ff(b,c,d,a,k[3],22,-1044525330);
+      a=ff(a,b,c,d,k[4],7,-176418897);d=ff(d,a,b,c,k[5],12,1200080426);c=ff(c,d,a,b,k[6],17,-1473231341);b=ff(b,c,d,a,k[7],22,-45705983);
+      a=ff(a,b,c,d,k[8],7,1770035416);d=ff(d,a,b,c,k[9],12,-1958414417);c=ff(c,d,a,b,k[10],17,-42063);b=ff(b,c,d,a,k[11],22,-1990404162);
+      a=ff(a,b,c,d,k[12],7,1804603682);d=ff(d,a,b,c,k[13],12,-40341101);c=ff(c,d,a,b,k[14],17,-1502002290);b=ff(b,c,d,a,k[15],22,1236535329);
+      a=gg(a,b,c,d,k[1],5,-165796510);d=gg(d,a,b,c,k[6],9,-1069501632);c=gg(c,d,a,b,k[11],14,643717713);b=gg(b,c,d,a,k[0],20,-373897302);
+      a=gg(a,b,c,d,k[5],5,-701558691);d=gg(d,a,b,c,k[10],9,38016083);c=gg(c,d,a,b,k[15],14,-660478335);b=gg(b,c,d,a,k[4],20,-405537848);
+      a=gg(a,b,c,d,k[9],5,568446438);d=gg(d,a,b,c,k[14],9,-1019803690);c=gg(c,d,a,b,k[3],14,-187363961);b=gg(b,c,d,a,k[8],20,1163531501);
+      a=gg(a,b,c,d,k[13],5,-1444681467);d=gg(d,a,b,c,k[2],9,-51403784);c=gg(c,d,a,b,k[7],14,1735328473);b=gg(b,c,d,a,k[12],20,-1926607734);
+      a=hh(a,b,c,d,k[5],4,-378558);d=hh(d,a,b,c,k[8],11,-2022574463);c=hh(c,d,a,b,k[11],16,1839030562);b=hh(b,c,d,a,k[14],23,-35309556);
+      a=hh(a,b,c,d,k[1],4,-1530992060);d=hh(d,a,b,c,k[4],11,1272893353);c=hh(c,d,a,b,k[7],16,-155497632);b=hh(b,c,d,a,k[10],23,-1094730640);
+      a=hh(a,b,c,d,k[13],4,681279174);d=hh(d,a,b,c,k[0],11,-358537222);c=hh(c,d,a,b,k[3],16,-722521979);b=hh(b,c,d,a,k[6],23,76029189);
+      a=hh(a,b,c,d,k[9],4,-640364487);d=hh(d,a,b,c,k[12],11,-421815835);c=hh(c,d,a,b,k[15],16,530742520);b=hh(b,c,d,a,k[2],23,-995338651);
+      a=ii(a,b,c,d,k[0],6,-198630844);d=ii(d,a,b,c,k[7],10,1126891415);c=ii(c,d,a,b,k[14],15,-1416354905);b=ii(b,c,d,a,k[5],21,-57434055);
+      a=ii(a,b,c,d,k[12],6,1700485571);d=ii(d,a,b,c,k[3],10,-1894986606);c=ii(c,d,a,b,k[10],15,-1051523);b=ii(b,c,d,a,k[1],21,-2054922799);
+      a=ii(a,b,c,d,k[8],6,1873313359);d=ii(d,a,b,c,k[15],10,-30611744);c=ii(c,d,a,b,k[6],15,-1560198380);b=ii(b,c,d,a,k[13],21,1309151649);
+      a=ii(a,b,c,d,k[4],6,-145523070);d=ii(d,a,b,c,k[11],10,-1120210379);c=ii(c,d,a,b,k[2],15,718787259);b=ii(b,c,d,a,k[9],21,-343485551);
+      x[0]=add32(a,x[0]);x[1]=add32(b,x[1]);x[2]=add32(c,x[2]);x[3]=add32(d,x[3]);
+    }
+    var s = unescape(encodeURIComponent(String(str)));
+    var n = s.length, state = [1732584193,-271733879,-1732584194,271733878], i;
+    for (i=64;i<=n;i+=64) md5cycle(state, md5blk(s.substring(i-64,i)));
+    s = s.substring(i-64);
+    var tail = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+    for (i=0;i<s.length;i++) tail[i>>2] |= s.charCodeAt(i) << ((i%4)<<3);
+    tail[i>>2] |= 0x80 << ((i%4)<<3);
+    if (i>55){md5cycle(state,tail);for(i=0;i<16;i++)tail[i]=0;}
+    tail[14]=n*8;
+    md5cycle(state,tail);
+    var hex = '0123456789abcdef', out = '';
+    for (i=0;i<4;i++) for (var j=0;j<4;j++) out += hex.charAt((state[i]>>(j*8+4))&15) + hex.charAt((state[i]>>(j*8))&15);
+    return out;
+  }
+
+  function makeAxios() {
+    var fn = function(cfg) {
+      if (typeof cfg === 'string') return window.__xiangyueHttp(cfg, { method: 'GET' });
+      return window.__xiangyueHttp(cfg.url, cfg);
+    };
+    fn.get = function(url, cfg) { return window.__xiangyueHttp(url, Object.assign({}, cfg, { method: 'GET' })); };
+    fn.post = function(url, data, cfg) { return window.__xiangyueHttp(url, Object.assign({}, cfg, { method: 'POST', data: data })); };
+    fn.create = function() { return makeAxios(); };
+    fn.defaults = { headers: { common: {} } };
+    return fn;
+  }
+
+  var cryptoJsShim = {
+    MD5: function(s) { return { toString: function() { return md5(s); } }; },
+    enc: {
+      Utf8: { parse: function(s) { return String(s); }, stringify: function(s) { return String(s); } },
+      Base64: { parse: function(s) { return atob(String(s)); }, stringify: function(s) { return btoa(String(s)); } }
+    }
+  };
+  var heShim = { decode: function(s) { return String(s||'').replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&#39;/g,"'"); } };
+  var qsShim = {
+    stringify: function(o) {
+      var arr = [];
+      for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) arr.push(encodeURIComponent(k)+'='+encodeURIComponent(o[k]));
+      return arr.join('&');
+    }
+  };
+
+  window.__xiangyueLoad = function(scriptId, scriptName) {
+    try {
+      var code = XiangyueNative.getPendingScript(scriptId);
+      var reqHandler = null;
+      var initedInfo = null;
+
+      window.lx = {
+        EVENT_NAMES: { request: 'request', inited: 'inited', updateAlert: 'updateAlert' },
+        version: '2.0.0',
+        env: 'mobile',
+        currentScriptInfo: { name: scriptName, rawScript: code },
+        on: function(ev, fn) { if (ev === 'request') reqHandler = fn; },
+        send: function(ev, data) { if (ev === 'inited') initedInfo = data; },
+        request: function(url, opts, cb) {
+          if (typeof opts === 'function') { cb = opts; opts = {}; }
+          window.__xiangyueHttp(url, opts).then(function(r) {
+            cb && cb(null, r, r.body);
+          }).catch(function(err) {
+            cb && cb(err, null, null);
+          });
+          return function() {};
+        },
+        utils: {
+          buffer: {
+            from: function(s, enc) { return String(s); },
+            bufToString: function(b, enc) { return String(b); }
+          },
+          crypto: {
+            md5: md5,
+            randomBytes: function(n) {
+              var a = new Uint8Array(n);
+              for (var i = 0; i < n; i++) a[i] = Math.floor(Math.random() * 256);
+              return a;
+            }
+          }
+        }
+      };
+
+      var mod = { exports: {} };
+      var reqFn = function(name) {
+        if (name === 'axios') return makeAxios();
+        if (name === 'crypto-js') return cryptoJsShim;
+        if (name === 'he') return heShim;
+        if (name === 'qs') return qsShim;
+        if (name === 'dayjs') return function() { return { format: function() { return ''; }, valueOf: function() { return Date.now(); }, unix: function() { return Math.floor(Date.now()/1000); } }; };
+        return {};
+      };
+
+      var runner = new Function('module', 'exports', 'require', code);
+      runner(mod, mod.exports, reqFn);
+
+      if (reqHandler) {
+        var srcs = initedInfo && initedInfo.sources ? Object.keys(initedInfo.sources) : ['wy','tx','kg','kw'];
+        var qSet = {};
+        if (initedInfo && initedInfo.sources) {
+          for (var sk in initedInfo.sources) {
+            var qs = initedInfo.sources[sk] && initedInfo.sources[sk].qualitys;
+            if (Array.isArray(qs)) {
+              for (var qi = 0; qi < qs.length; qi++) qSet[qs[qi]] = true;
+            }
+          }
+        }
+        var quals = Object.keys(qSet);
+        if (!quals.length) quals = ['128k','320k','flac','flac24bit'];
+        _scripts[scriptId] = { type: 'lx', reqHandler: reqHandler, sources: srcs, qualities: quals };
+        _post({ event: 'scriptLoaded', scriptId: scriptId, ok: true, scriptType: 'lx', sources: srcs, qualities: quals });
+      } else {
+        var plugin = (mod.exports && mod.exports.default) ? mod.exports.default : mod.exports;
+        if (plugin && (typeof plugin.getMediaSource === 'function' || typeof plugin.search === 'function')) {
+          var mfMap = { low: '128k', standard: '320k', high: 'flac', super: 'flac24bit' };
+          var mfQuals = [];
+          if (Array.isArray(plugin.supportedQualities)) {
+            for (var mi = 0; mi < plugin.supportedQualities.length; mi++) {
+              var mapped = mfMap[plugin.supportedQualities[mi]];
+              if (mapped) mfQuals.push(mapped);
+            }
+          }
+          if (!mfQuals.length) mfQuals = ['128k','320k','flac'];
+          _scripts[scriptId] = { type: 'musicfree', plugin: plugin, qualities: mfQuals };
+          _post({ event: 'scriptLoaded', scriptId: scriptId, ok: true, scriptType: 'musicfree', sources: [plugin.platform || 'mf'], qualities: mfQuals });
+        } else {
+          _post({ event: 'scriptLoaded', scriptId: scriptId, ok: false, error: '脚本未注册洛雪(lx)或MusicFree音源接口' });
+        }
+      }
+    } catch (e) {
+      _post({ event: 'scriptLoaded', scriptId: scriptId, ok: false, error: String(e && e.message ? e.message : e) });
+    }
+  };
+
+  window.__xiangyueResolve = function(reqId, scriptId) {
+    var entry = _scripts[scriptId];
+    if (!entry) {
+      _post({ event: 'resolveResult', reqId: reqId, ok: false, error: '音源尚未加载到引擎' });
+      return;
+    }
+    try {
+      var payload = JSON.parse(XiangyueNative.getPendingScript('payload_' + reqId) || '{}');
+      var p;
+      if (entry.type === 'lx') {
+        p = Promise.resolve(entry.reqHandler({
+          source: payload.source || 'tx',
+          action: 'musicUrl',
+          info: {
+            type: payload.quality || '320k',
+            musicInfo: payload.musicInfo || {}
+          }
+        }));
+      } else {
+        var qMap = { '128k': 'low', '320k': 'standard', 'flac': 'high', 'flac24bit': 'super' };
+        p = Promise.resolve(entry.plugin.getMediaSource(payload.musicInfo || {}, qMap[payload.quality] || 'high'))
+          .then(function(res) { return (res && res.url) ? res.url : (typeof res === 'string' ? res : ''); });
+      }
+      p.then(function(url) {
+        if (typeof url === 'string' && url.indexOf('http') === 0) {
+          _post({ event: 'resolveResult', reqId: reqId, ok: true, url: url });
+        } else {
+          _post({ event: 'resolveResult', reqId: reqId, ok: false, error: '音源未返回有效播放直链' });
+        }
+      }).catch(function(err) {
+        _post({ event: 'resolveResult', reqId: reqId, ok: false, error: String(err && err.message ? err.message : err) });
+      });
+    } catch (e) {
+      _post({ event: 'resolveResult', reqId: reqId, ok: false, error: String(e && e.message ? e.message : e) });
+    }
+  };
+})();
+</script>
+</body></html>
+""".trimIndent()
+}

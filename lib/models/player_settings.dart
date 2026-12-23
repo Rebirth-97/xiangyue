@@ -1,0 +1,725 @@
+import 'package:material_ui/material_ui.dart';
+import 'mock_music_data.dart';
+
+/// 曲库源类型：公网服务器 / 局域网 NAS / 本地存储路径
+enum LibrarySourceType {
+  publicServer('公网服务器', 'IP / 域名远程直连'),
+  lanNas('局域网 NAS', '内网高速无损挂载'),
+  localPath('本地路径', '设备本地无损曲库');
+
+  const LibrarySourceType(this.label, this.subtitle);
+
+  final String label;
+  final String subtitle;
+}
+
+/// 曲库连接状态
+enum SourceConnectionStatus {
+  idle('未检测'),
+  checking('连接测试中...'),
+  connected('已连接'),
+  error('连接异常');
+
+  const SourceConnectionStatus(this.label);
+  final String label;
+}
+
+/// 歌曲曲库源配置模型
+class LibrarySource {
+  LibrarySource({
+    required this.id,
+    required this.name,
+    required this.type,
+    required this.protocol,
+    required this.hostOrPath,
+    this.port,
+    this.remotePath = '/',
+    this.username = '',
+    this.passwordOrToken = '',
+    this.useTls = true,
+    this.scanSubfolders = true,
+    this.ignoreShortAudio = true,
+    this.enabled = true,
+    this.trackCount = 0,
+    this.latencyMs,
+    this.status = SourceConnectionStatus.idle,
+  });
+
+  final String id;
+  final String name;
+  final LibrarySourceType type;
+
+  /// 公网支持：WebDAV / Navidrome / Subsonic / Jellyfin / Emby
+  /// 局域网 NAS 支持：SMB3 / SMB2 / WebDAV / NFS / DLNA
+  /// 本地支持：Local FS
+  final String protocol;
+
+  /// 公网 IP/域名、NAS 局域网 IP/主机名、或本地目录绝对路径
+  final String hostOrPath;
+  final int? port;
+  final String remotePath;
+  final String username;
+  final String passwordOrToken;
+  final bool useTls;
+  final bool scanSubfolders;
+  final bool ignoreShortAudio;
+  bool enabled;
+  int trackCount;
+  int? latencyMs;
+  SourceConnectionStatus status;
+
+  String get displayEndpoint {
+    switch (type) {
+      case LibrarySourceType.localPath:
+        return hostOrPath;
+      case LibrarySourceType.publicServer:
+        final scheme = useTls ? 'https' : 'http';
+        final portStr = port != null ? ':$port' : '';
+        return '$scheme://$hostOrPath$portStr$remotePath';
+      case LibrarySourceType.lanNas:
+        final portStr = port != null ? ':$port' : '';
+        return '${protocol.toLowerCase()}://$hostOrPath$portStr$remotePath';
+    }
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'type': type.name,
+        'protocol': protocol,
+        'hostOrPath': hostOrPath,
+        'port': port,
+        'remotePath': remotePath,
+        'username': username,
+        'passwordOrToken': passwordOrToken,
+        'useTls': useTls,
+        'scanSubfolders': scanSubfolders,
+        'ignoreShortAudio': ignoreShortAudio,
+        'enabled': enabled,
+        'trackCount': trackCount,
+        'latencyMs': latencyMs,
+        'status': status.name,
+      };
+
+  factory LibrarySource.fromJson(Map<String, dynamic> json) {
+    final typeName = json['type'] as String?;
+    final statusName = json['status'] as String?;
+    return LibrarySource(
+      id: (json['id'] as String?) ?? 'src_${DateTime.now().millisecondsSinceEpoch}',
+      name: (json['name'] as String?) ?? '未命名曲库',
+      type: LibrarySourceType.values.firstWhere(
+        (e) => e.name == typeName,
+        orElse: () => LibrarySourceType.localPath,
+      ),
+      protocol: (json['protocol'] as String?) ?? 'Local FS',
+      hostOrPath: (json['hostOrPath'] as String?) ?? '',
+      port: (json['port'] as num?)?.toInt(),
+      remotePath: (json['remotePath'] as String?) ?? '/',
+      username: (json['username'] as String?) ?? '',
+      passwordOrToken: (json['passwordOrToken'] as String?) ?? '',
+      useTls: (json['useTls'] as bool?) ?? true,
+      scanSubfolders: (json['scanSubfolders'] as bool?) ?? true,
+      ignoreShortAudio: (json['ignoreShortAudio'] as bool?) ?? true,
+      enabled: (json['enabled'] as bool?) ?? true,
+      trackCount: (json['trackCount'] as num?)?.toInt() ?? 0,
+      latencyMs: (json['latencyMs'] as num?)?.toInt(),
+      status: SourceConnectionStatus.values.firstWhere(
+        (e) => e.name == statusName,
+        orElse: () => SourceConnectionStatus.idle,
+      ),
+    );
+  }
+}
+
+/// 第三方主流音乐平台账号与曲库导入状态
+class ThirdPartyPlatform {
+  ThirdPartyPlatform({
+    required this.id,
+    required this.name,
+    required this.englishName,
+    required this.brandColor,
+    required this.supportedMethods,
+    this.isConnected = false,
+    this.accountHint = '',
+    this.importedCount = 0,
+    this.lastSyncLabel = '未导入',
+  });
+
+  final String id;
+  final String name;
+  final String englishName;
+  final Color brandColor;
+  final List<String> supportedMethods;
+  bool isConnected;
+  String accountHint;
+  int importedCount;
+  String lastSyncLabel;
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'englishName': englishName,
+        'brandColor': brandColor.toARGB32(),
+        'supportedMethods': supportedMethods,
+        'isConnected': isConnected,
+        'accountHint': accountHint,
+        'importedCount': importedCount,
+        'lastSyncLabel': lastSyncLabel,
+      };
+
+  factory ThirdPartyPlatform.fromJson(Map<String, dynamic> json) => ThirdPartyPlatform(
+        id: (json['id'] as String?) ?? '',
+        name: (json['name'] as String?) ?? '',
+        englishName: (json['englishName'] as String?) ?? '',
+        brandColor: Color((json['brandColor'] as num?)?.toInt() ?? 0xFF00C83C),
+        supportedMethods: (json['supportedMethods'] as List<dynamic>? ?? const [])
+            .map((e) => e.toString())
+            .toList(),
+        isConnected: (json['isConnected'] as bool?) ?? false,
+        accountHint: (json['accountHint'] as String?) ?? '',
+        importedCount: (json['importedCount'] as num?)?.toInt() ?? 0,
+        lastSyncLabel: (json['lastSyncLabel'] as String?) ?? '未导入',
+      );
+}
+
+/// 歌词在线自动适配配置
+class LyricsAdaptConfig {
+  LyricsAdaptConfig({
+    this.autoAdaptEnabled = true,
+    this.preferEmbeddedFirst = true,
+    this.enableBilingualTranslation = true,
+    this.enableWordByWordTiming = true,
+    this.cacheToLocal = true,
+    this.offsetSeconds = 0.0,
+    List<String>? enabledSources,
+  }) : enabledSources = enabledSources ??
+            ['内嵌标签 (ID3/FLAC)', '本地同名 .lrc', '网易云歌词库', 'QQ音乐歌词库', 'LRCLIB 开源库'];
+
+  static const List<String> allAvailableSources = [
+    '内嵌标签 (ID3/FLAC)',
+    '本地同名 .lrc',
+    '网易云歌词库',
+    'QQ音乐歌词库',
+    '酷狗 KRC 词库',
+    'LRCLIB 开源库',
+  ];
+
+  bool autoAdaptEnabled;
+  bool preferEmbeddedFirst;
+  bool enableBilingualTranslation;
+  bool enableWordByWordTiming;
+  bool cacheToLocal;
+
+  /// 歌词时间轴全局偏移（秒），范围 -2.0 ~ +2.0，实时作用于主播放器歌词匹配
+  double offsetSeconds;
+  List<String> enabledSources;
+
+  Map<String, dynamic> toJson() => {
+        'autoAdaptEnabled': autoAdaptEnabled,
+        'preferEmbeddedFirst': preferEmbeddedFirst,
+        'enableBilingualTranslation': enableBilingualTranslation,
+        'enableWordByWordTiming': enableWordByWordTiming,
+        'cacheToLocal': cacheToLocal,
+        'offsetSeconds': offsetSeconds,
+        'enabledSources': enabledSources,
+      };
+
+  factory LyricsAdaptConfig.fromJson(Map<String, dynamic> json) => LyricsAdaptConfig(
+        autoAdaptEnabled: (json['autoAdaptEnabled'] as bool?) ?? true,
+        preferEmbeddedFirst: (json['preferEmbeddedFirst'] as bool?) ?? true,
+        enableBilingualTranslation: (json['enableBilingualTranslation'] as bool?) ?? true,
+        enableWordByWordTiming: (json['enableWordByWordTiming'] as bool?) ?? true,
+        cacheToLocal: (json['cacheToLocal'] as bool?) ?? true,
+        offsetSeconds: (json['offsetSeconds'] as num?)?.toDouble() ?? 0.0,
+        enabledSources: (json['enabledSources'] as List<dynamic>?)
+            ?.map((e) => e.toString())
+            .toList(),
+      );
+}
+
+/// 音频输出采样率模式
+enum OutputSampleRateMode {
+  adaptive('自适应源码直通', '按音源原生采样率输出，避免二次重采样'),
+  hz48('48 kHz 标准', '通用系统混音器输出'),
+  hz96('96 kHz 高解析', 'Hi-Res 高采样率输出'),
+  hz192('192 kHz 母带级', '发烧级外置 DAC 推荐');
+
+  const OutputSampleRateMode(this.label, this.subtitle);
+  final String label;
+  final String subtitle;
+}
+
+/// 专业音频引擎与默认播放音质设置
+class AudioEngineConfig {
+  AudioEngineConfig({
+    this.defaultQuality = AudioQuality.hiRes,
+    this.wifiOnlyLossless = false,
+    this.usbDacDirectMode = true,
+    this.gaplessPlayback = true,
+    this.replayGainEnabled = false,
+    this.sampleRateMode = OutputSampleRateMode.adaptive,
+  });
+
+  AudioQuality defaultQuality;
+  bool wifiOnlyLossless;
+  bool usbDacDirectMode;
+  bool gaplessPlayback;
+  bool replayGainEnabled;
+  OutputSampleRateMode sampleRateMode;
+
+  Map<String, dynamic> toJson() => {
+        'defaultQuality': defaultQuality.name,
+        'wifiOnlyLossless': wifiOnlyLossless,
+        'usbDacDirectMode': usbDacDirectMode,
+        'gaplessPlayback': gaplessPlayback,
+        'replayGainEnabled': replayGainEnabled,
+        'sampleRateMode': sampleRateMode.name,
+      };
+
+  factory AudioEngineConfig.fromJson(Map<String, dynamic> json) => AudioEngineConfig(
+        defaultQuality: AudioQuality.fromName(json['defaultQuality'] as String?),
+        wifiOnlyLossless: (json['wifiOnlyLossless'] as bool?) ?? false,
+        usbDacDirectMode: (json['usbDacDirectMode'] as bool?) ?? true,
+        gaplessPlayback: (json['gaplessPlayback'] as bool?) ?? true,
+        replayGainEnabled: (json['replayGainEnabled'] as bool?) ?? false,
+        sampleRateMode: OutputSampleRateMode.values.firstWhere(
+          (e) => e.name == json['sampleRateMode'],
+          orElse: () => OutputSampleRateMode.adaptive,
+        ),
+      );
+}
+
+/// 单条下载任务状态
+enum DownloadStatus {
+  downloading('下载中'),
+  completed('已完成'),
+  paused('已暂停');
+
+  const DownloadStatus(this.label);
+  final String label;
+}
+
+class DownloadTask {
+  DownloadTask({
+    required this.id,
+    required this.title,
+    required this.artist,
+    required this.formatSpec,
+    required this.fileSizeLabel,
+    this.progress = 0.0,
+    this.status = DownloadStatus.downloading,
+  });
+
+  final String id;
+  final String title;
+  final String artist;
+  final String formatSpec;
+  final String fileSizeLabel;
+  double progress;
+  DownloadStatus status;
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'title': title,
+        'artist': artist,
+        'formatSpec': formatSpec,
+        'fileSizeLabel': fileSizeLabel,
+        'progress': progress,
+        'status': status.name,
+      };
+
+  factory DownloadTask.fromJson(Map<String, dynamic> json) => DownloadTask(
+        id: (json['id'] as String?) ?? '',
+        title: (json['title'] as String?) ?? '',
+        artist: (json['artist'] as String?) ?? '',
+        formatSpec: (json['formatSpec'] as String?) ?? '',
+        fileSizeLabel: (json['fileSizeLabel'] as String?) ?? '',
+        progress: (json['progress'] as num?)?.toDouble() ?? 0.0,
+        status: DownloadStatus.values.firstWhere(
+          (e) => e.name == json['status'],
+          orElse: () => DownloadStatus.completed,
+        ),
+      );
+}
+
+/// 下载管理配置
+class DownloadConfig {
+  DownloadConfig({
+    this.saveDirectory = '/storage/emulated/0/Music/XiangYue/Downloads',
+    this.downloadQuality = AudioQuality.hiRes,
+    this.maxConcurrent = 3,
+    this.wifiOnlyDownload = true,
+    this.embedCoverAndLyrics = true,
+    this.alwaysAskDownloadPath = true,
+    List<DownloadTask>? tasks,
+  }) : tasks = tasks ?? [];
+
+  String saveDirectory;
+  AudioQuality downloadQuality;
+  int maxConcurrent;
+  bool wifiOnlyDownload;
+  bool embedCoverAndLyrics;
+
+  /// 是否在每次点击下载时弹窗提醒选择目录与音质（设为永久生效后关闭，可在设置中重新开启）
+  bool alwaysAskDownloadPath;
+  final List<DownloadTask> tasks;
+
+  Map<String, dynamic> toJson() => {
+        'saveDirectory': saveDirectory,
+        'downloadQuality': downloadQuality.name,
+        'maxConcurrent': maxConcurrent,
+        'wifiOnlyDownload': wifiOnlyDownload,
+        'embedCoverAndLyrics': embedCoverAndLyrics,
+        'alwaysAskDownloadPath': alwaysAskDownloadPath,
+        'tasks': tasks.map((t) => t.toJson()).toList(),
+      };
+
+  factory DownloadConfig.fromJson(Map<String, dynamic> json) => DownloadConfig(
+        saveDirectory: (json['saveDirectory'] as String?) ??
+            '/storage/emulated/0/Music/XiangYue/Downloads',
+        downloadQuality: AudioQuality.fromName(json['downloadQuality'] as String?),
+        maxConcurrent: (json['maxConcurrent'] as num?)?.toInt() ?? 3,
+        wifiOnlyDownload: (json['wifiOnlyDownload'] as bool?) ?? true,
+        embedCoverAndLyrics: (json['embedCoverAndLyrics'] as bool?) ?? true,
+        alwaysAskDownloadPath: (json['alwaysAskDownloadPath'] as bool?) ?? true,
+        tasks: (json['tasks'] as List<dynamic>? ?? const [])
+            .whereType<Map<String, dynamic>>()
+            .map(DownloadTask.fromJson)
+            .toList(),
+      );
+}
+
+/// 用户自定义歌单模型
+class CustomPlaylist {
+  CustomPlaylist({
+    required this.id,
+    required this.name,
+    this.description = '',
+    List<SongInfo>? tracks,
+  }) : tracks = tracks ?? [];
+
+  final String id;
+  String name;
+  String description;
+  final List<SongInfo> tracks;
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'description': description,
+        'tracks': tracks.map((t) => t.toJson()).toList(),
+      };
+
+  factory CustomPlaylist.fromJson(Map<String, dynamic> json) => CustomPlaylist(
+        id: (json['id'] as String?) ?? '',
+        name: (json['name'] as String?) ?? '自定义歌单',
+        description: (json['description'] as String?) ?? '',
+        tracks: (json['tracks'] as List<dynamic>? ?? const [])
+            .whereType<Map<String, dynamic>>()
+            .map(SongInfo.fromJson)
+            .toList(),
+      );
+}
+
+/// 在线自定义音源仓库连接配置（支持用户自由修改与新增）
+class AudioSourceRepoConfig {
+  AudioSourceRepoConfig({
+    required this.id,
+    required this.name,
+    required this.url,
+    this.isDefault = false,
+  });
+
+  final String id;
+  String name;
+  String url;
+  final bool isDefault;
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'url': url,
+        'isDefault': isDefault,
+      };
+
+  factory AudioSourceRepoConfig.fromJson(Map<String, dynamic> json) => AudioSourceRepoConfig(
+        id: (json['id'] as String?) ?? 'repo_${DateTime.now().millisecondsSinceEpoch}',
+        name: (json['name'] as String?) ?? '自定义音源库',
+        url: (json['url'] as String?) ?? '',
+        isDefault: (json['isDefault'] as bool?) ?? false,
+      );
+}
+
+/// 自定义 JS 音源脚本模型（兼容洛雪 LX Music & MusicFree 插件）
+class CustomAudioSource {
+  CustomAudioSource({
+    required this.id,
+    required this.name,
+    this.version = '1.0.0',
+    this.author = '',
+    this.description = '',
+    this.sourceUrl = '',
+    this.scriptType = 'lx',
+    List<String>? supportedPlatforms,
+    List<String>? supportedQualities,
+    required this.rawScript,
+    this.enabled = true,
+    this.lastTestStatus = '未测试',
+  })  : supportedPlatforms = supportedPlatforms ?? const ['wy', 'tx', 'kg', 'kw'],
+        supportedQualities = supportedQualities ?? const ['128k', '320k', 'flac', 'flac24bit'];
+
+  final String id;
+  final String name;
+  final String version;
+  final String author;
+  final String description;
+  final String sourceUrl;
+
+  /// 'lx' (洛雪 globalThis.lx) 或 'musicfree' (CommonJS module.exports)
+  final String scriptType;
+  final List<String> supportedPlatforms;
+  final List<String> supportedQualities;
+  final String rawScript;
+  bool enabled;
+  String lastTestStatus;
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'version': version,
+        'author': author,
+        'description': description,
+        'sourceUrl': sourceUrl,
+        'scriptType': scriptType,
+        'supportedPlatforms': supportedPlatforms,
+        'supportedQualities': supportedQualities,
+        'rawScript': rawScript,
+        'enabled': enabled,
+        'lastTestStatus': lastTestStatus,
+      };
+
+  factory CustomAudioSource.fromJson(Map<String, dynamic> json) => CustomAudioSource(
+        id: (json['id'] as String?) ?? 'js_${DateTime.now().millisecondsSinceEpoch}',
+        name: (json['name'] as String?) ?? '自定义 JS 音源',
+        version: (json['version'] as String?) ?? '1.0.0',
+        author: (json['author'] as String?) ?? '',
+        description: (json['description'] as String?) ?? '',
+        sourceUrl: (json['sourceUrl'] as String?) ?? '',
+        scriptType: (json['scriptType'] as String?) ?? 'lx',
+        supportedPlatforms: (json['supportedPlatforms'] as List<dynamic>?)
+            ?.map((e) => e.toString())
+            .toList(),
+        supportedQualities: (json['supportedQualities'] as List<dynamic>?)
+            ?.map((e) => e.toString())
+            .toList(),
+        rawScript: (json['rawScript'] as String?) ?? '',
+        enabled: (json['enabled'] as bool?) ?? true,
+        lastTestStatus: (json['lastTestStatus'] as String?) ?? '未测试',
+      );
+}
+
+/// 《享乐》全局专业设置总模型
+class PlayerSettings {
+  PlayerSettings({
+    List<LibrarySource>? librarySources,
+    List<ThirdPartyPlatform>? platforms,
+    LyricsAdaptConfig? lyrics,
+    AudioEngineConfig? audio,
+    DownloadConfig? download,
+    List<CustomPlaylist>? customPlaylists,
+    List<CustomAudioSource>? customSources,
+    List<AudioSourceRepoConfig>? sourceRepos,
+    this.isBottomLayoutMirrored = false,
+    this.useCoverAsBackground = true,
+  })  : librarySources = librarySources ?? _defaultSources(),
+        platforms = platforms ?? _defaultPlatforms(),
+        lyrics = lyrics ?? LyricsAdaptConfig(),
+        audio = audio ?? AudioEngineConfig(),
+        download = download ?? DownloadConfig(),
+        customPlaylists = customPlaylists ?? [],
+        customSources = customSources ?? [],
+        sourceRepos = sourceRepos ?? _defaultSourceRepos();
+
+  final List<LibrarySource> librarySources;
+  final List<ThirdPartyPlatform> platforms;
+  final LyricsAdaptConfig lyrics;
+  final AudioEngineConfig audio;
+  final DownloadConfig download;
+  final List<CustomPlaylist> customPlaylists;
+  final List<CustomAudioSource> customSources;
+  final List<AudioSourceRepoConfig> sourceRepos;
+  bool isBottomLayoutMirrored;
+  bool useCoverAsBackground;
+
+  static List<AudioSourceRepoConfig> _defaultSourceRepos() => [
+        AudioSourceRepoConfig(
+          id: 'repo_lx_77f77',
+          name: '洛雪优质源 (77f77)',
+          url:
+              'https://77f77.48364836.xyz/lx/?dir=V120609-%E5%AE%89%E5%8D%936%E5%85%BC%E5%AE%B9%2F%E4%BC%98%E8%B4%A8%2F',
+          isDefault: true,
+        ),
+        AudioSourceRepoConfig(
+          id: 'repo_mf_nairocy',
+          name: 'MusicFree (nairocy)',
+          url: 'https://music.nairocy.com/down',
+          isDefault: true,
+        ),
+      ];
+
+  Map<String, dynamic> toJson() => {
+        'librarySources': librarySources.map((s) => s.toJson()).toList(),
+        'platforms': platforms.map((p) => p.toJson()).toList(),
+        'lyrics': lyrics.toJson(),
+        'audio': audio.toJson(),
+        'download': download.toJson(),
+        'customPlaylists': customPlaylists.map((p) => p.toJson()).toList(),
+        'customSources': customSources.map((c) => c.toJson()).toList(),
+        'sourceRepos': sourceRepos.map((r) => r.toJson()).toList(),
+        'isBottomLayoutMirrored': isBottomLayoutMirrored,
+        'useCoverAsBackground': useCoverAsBackground,
+      };
+
+  factory PlayerSettings.fromJson(Map<String, dynamic> json) {
+    final rawSources = (json['librarySources'] as List<dynamic>? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(LibrarySource.fromJson)
+        .toList();
+    final rawPlatforms = (json['platforms'] as List<dynamic>? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(ThirdPartyPlatform.fromJson)
+        .toList();
+    final rawPlaylists = (json['customPlaylists'] as List<dynamic>? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(CustomPlaylist.fromJson)
+        .toList();
+    final rawCustomSources = (json['customSources'] as List<dynamic>? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(CustomAudioSource.fromJson)
+        .toList();
+    final rawRepos = (json['sourceRepos'] as List<dynamic>? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(AudioSourceRepoConfig.fromJson)
+        .toList();
+
+    return PlayerSettings(
+      librarySources: rawSources.isNotEmpty ? rawSources : null,
+      platforms: rawPlatforms.isNotEmpty ? rawPlatforms : null,
+      lyrics: json['lyrics'] is Map<String, dynamic>
+          ? LyricsAdaptConfig.fromJson(json['lyrics'] as Map<String, dynamic>)
+          : null,
+      audio: json['audio'] is Map<String, dynamic>
+          ? AudioEngineConfig.fromJson(json['audio'] as Map<String, dynamic>)
+          : null,
+      download: json['download'] is Map<String, dynamic>
+          ? DownloadConfig.fromJson(json['download'] as Map<String, dynamic>)
+          : null,
+      customPlaylists: rawPlaylists,
+      customSources: rawCustomSources,
+      sourceRepos: rawRepos.isNotEmpty ? rawRepos : null,
+      isBottomLayoutMirrored: (json['isBottomLayoutMirrored'] as bool?) ?? false,
+      useCoverAsBackground: (json['useCoverAsBackground'] as bool?) ?? true,
+    );
+  }
+
+  static List<LibrarySource> _defaultSources() => [
+        LibrarySource(
+          id: 'src_local_default',
+          name: '本机无损曲库',
+          type: LibrarySourceType.localPath,
+          protocol: 'Local FS',
+          hostOrPath: '/storage/emulated/0/Music',
+          enabled: true,
+          trackCount: 0,
+          status: SourceConnectionStatus.idle,
+        ),
+        LibrarySource(
+          id: 'src_nas_sample',
+          name: '家庭群晖 NAS (示例)',
+          type: LibrarySourceType.lanNas,
+          protocol: 'SMB3',
+          hostOrPath: '192.168.5.10',
+          port: 445,
+          remotePath: '/Music/Lossless',
+          username: 'media',
+          enabled: false,
+          trackCount: 0,
+          status: SourceConnectionStatus.idle,
+        ),
+        LibrarySource(
+          id: 'src_public_sample',
+          name: '私有 Navidrome 曲库 (示例)',
+          type: LibrarySourceType.publicServer,
+          protocol: 'Navidrome / Subsonic',
+          hostOrPath: 'music.example.com',
+          port: 443,
+          remotePath: '/rest',
+          username: 'xiangyue',
+          useTls: true,
+          enabled: false,
+          trackCount: 0,
+          status: SourceConnectionStatus.idle,
+        ),
+      ];
+
+  static List<ThirdPartyPlatform> _defaultPlatforms() => [
+        ThirdPartyPlatform(
+          id: 'netease',
+          name: '网易云音乐',
+          englishName: 'NetEase Cloud Music',
+          brandColor: const Color(0xFFE60026),
+          supportedMethods: ['账号 UID / 歌单链接', 'Cookie 授权凭证', '歌单 JSON/M3U8'],
+        ),
+        ThirdPartyPlatform(
+          id: 'qqmusic',
+          name: 'QQ音乐',
+          englishName: 'QQ Music',
+          brandColor: const Color(0xFF00C25E),
+          supportedMethods: ['QQ号 / 歌单分享链接', 'Cookie 授权凭证', '歌单 JSON/M3U8'],
+        ),
+        ThirdPartyPlatform(
+          id: 'kugou',
+          name: '酷狗音乐',
+          englishName: 'KuGou Music',
+          brandColor: const Color(0xFF008CFF),
+          supportedMethods: ['酷狗码 / 歌单链接', '账号授权 Token', '歌单 M3U8/CSV'],
+        ),
+        ThirdPartyPlatform(
+          id: 'qishui',
+          name: '汽水音乐',
+          englishName: 'Qishui Music',
+          brandColor: const Color(0xFF15C5CE),
+          supportedMethods: ['歌单分享链接解析', 'Cookie 授权凭证', '歌单 M3U8'],
+        ),
+        ThirdPartyPlatform(
+          id: 'kuwo',
+          name: '酷我音乐',
+          englishName: 'KuWo Music',
+          brandColor: const Color(0xFFFFA500),
+          supportedMethods: ['账号 ID / 歌单链接', 'Cookie 授权凭证', '歌单 M3U8'],
+        ),
+      ];
+
+  /// 根据平台构建模拟导入的示例无损曲目，便于导入后直接在《享乐》播放列表里试听验证
+  static SongInfo buildImportedSampleSong(ThirdPartyPlatform platform) {
+    final prefix = platform.name;
+    return SongInfo(
+      id: 'imported_${platform.id}_${DateTime.now().millisecondsSinceEpoch}',
+      title: '$prefix精选 · 晨光漫步 (FLAC)',
+      artist: '来自 $prefix 同步歌单',
+      quality: AudioQuality.hiRes,
+      duration: const Duration(minutes: 3, seconds: 56),
+      initialPosition: Duration.zero,
+      lyrics: [
+        LyricLine(timestamp: const Duration(seconds: 0), text: '$prefix歌单同步 · 晨光漫步'),
+        const LyricLine(timestamp: Duration(seconds: 12), text: '已通过享乐无损引擎完成歌词在线自动适配'),
+        const LyricLine(timestamp: Duration(seconds: 26), text: '微风穿过城市的清晨带着清澈透明的光'),
+        const LyricLine(timestamp: Duration(seconds: 40), text: '每一个鼓点都在 24bit/96kHz 空间里舒展'),
+        const LyricLine(timestamp: Duration(seconds: 54), text: '把不同平台的珍藏旋律汇入同一片晴空'),
+        const LyricLine(timestamp: Duration(minutes: 1, seconds: 10), text: '云朵缓缓漂浮在耳机两侧柔和回响'),
+        const LyricLine(timestamp: Duration(minutes: 1, seconds: 26), text: '此刻只需要闭上眼睛享受纯粹的声音'),
+        const LyricLine(timestamp: Duration(minutes: 1, seconds: 44), text: '让无损乐章伴随整段旅程轻盈前行'),
+      ],
+    );
+  }
+}
