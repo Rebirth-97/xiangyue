@@ -184,7 +184,7 @@ void main() {
     expect(MoodThemeEngine.analyzeDramaticEmotion(storySong, activeLyricIndex: 3), DramaticEmotion.reunion);
   });
 
-  testWidgets('Dragging lyrics vertically smoothly seeks song progress without being blocked', (
+  testWidgets('Lyrics ignore short tap/drag and only seek on long-press slide release', (
     WidgetTester tester,
   ) async {
     SharedPreferences.setMockInitialValues({});
@@ -225,13 +225,25 @@ void main() {
     final listFinder = find.byKey(const ValueKey('lyrics_list_view'));
     expect(listFinder, findsOneWidget);
 
-    // 向上拖动歌词列表，验证未被全屏 CustomPaint 拦截且成功滚动改变进度
     final ScrollableState scrollable = tester.state(
       find.descendant(of: listFinder, matching: find.byType(Scrollable)),
     );
     final beforeOffset = scrollable.position.pixels;
+
+    // 1. 普通单击或普通短滑动不触发任何滚动与进度切换
+    await tester.tap(listFinder);
+    await tester.pump(const Duration(milliseconds: 100));
     await tester.drag(listFinder, const Offset(0, -140));
-    await tester.pump(const Duration(milliseconds: 120));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(scrollable.position.pixels, closeTo(beforeOffset, 0.5));
+
+    // 2. 长按后向上滑动并在新歌词行松手，成功触发进度切换
+    final center = tester.getCenter(listFinder);
+    final gesture = await tester.startGesture(center);
+    await tester.pump(const Duration(milliseconds: 620)); // 触发长按
+    await gesture.moveBy(const Offset(0, -130));
+    await tester.pump(const Duration(milliseconds: 80));
+    await gesture.up();
     await tester.pump(const Duration(milliseconds: 500));
     expect(scrollable.position.pixels, greaterThan(beforeOffset + 20));
   });
@@ -265,9 +277,9 @@ void main() {
     await tester.tap(find.bySemanticsLabel('播放'));
     await tester.pump(const Duration(milliseconds: 100));
 
-    // 验证打开专业设置中心及 5 大功能模块标签
+    // 验证单击微笑设置区打开专业设置中心及男孩/女孩 IP 角色切换卡片
     await tester.tap(find.bySemanticsLabel('设置'));
-    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
     await tester.pump(const Duration(milliseconds: 450));
     expect(find.text('享乐 · 专业设置中心'), findsOneWidget);
     expect(find.text('曲库源'), findsOneWidget);
@@ -275,9 +287,22 @@ void main() {
     expect(find.text('歌词适配'), findsOneWidget);
     expect(find.text('音质引擎'), findsOneWidget);
     expect(find.text('下载管理'), findsOneWidget);
+    expect(find.text('男孩角色'), findsOneWidget);
+    expect(find.text('女孩角色'), findsOneWidget);
 
-    // 关闭设置中心并验证打开「我的 · 享乐空间」及自定义歌单创建
+    // 关闭设置中心并验证双击微笑设置区弹出「享乐 · 自定义音源搜索」界面
     await tester.tap(find.byTooltip('关闭设置'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+
+    await tester.tap(find.bySemanticsLabel('设置'));
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.tap(find.bySemanticsLabel('设置'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+    expect(find.text('享乐 · 自定义音源搜索'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('关闭搜索'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
 
@@ -308,6 +333,8 @@ void main() {
       passwordOrToken: 'p@ss',
       enabled: true,
     );
+    settings.characterRole = IpCharacterRole.girl;
+    settings.activeLibraryKey = 'plat:kugou';
     final song = SongInfo(
       id: 's1',
       title: '晴天',
@@ -316,7 +343,14 @@ void main() {
       duration: const Duration(minutes: 4),
       initialPosition: Duration.zero,
       lyrics: const [],
+      onlineSource: 'kg',
     );
+    expect(song.isUndownloadedForLocalLibrary, isTrue);
+    final downloadedSong = song.copyWith(
+      onlineMeta: {'downloadedLocalPath': '/storage/emulated/0/Music/晴天.flac'},
+    );
+    expect(downloadedSong.isUndownloadedForLocalLibrary, isFalse);
+
     final json = await ConfigBackupCodec.encodeBackup(PersistedAppState(
       settings: settings,
       playlist: [song],
@@ -324,9 +358,15 @@ void main() {
       favoriteSongIds: {'s1'},
       loopMode: PlayLoopMode.singleLoop,
       songIndex: 0,
+      libraryCatalog: {'plat:kugou': [song]},
+      favoriteSongs: [song],
     ));
     final restored = await ConfigBackupCodec.decodeBackup('\uFEFF$json');
     expect(restored.settings.librarySources[1].passwordOrToken, 'p@ss');
+    expect(restored.settings.characterRole, IpCharacterRole.girl);
+    expect(restored.settings.activeLibraryKey, 'plat:kugou');
+    expect(restored.libraryCatalog['plat:kugou']?.single.title, '晴天');
+    expect(restored.favoriteSongs.single.title, '晴天');
     expect(restored.playlist.single.title, '晴天');
     expect(restored.favoriteSongIds, contains('s1'));
     expect(restored.loopMode, PlayLoopMode.singleLoop);
@@ -342,4 +382,98 @@ void main() {
     expect(inIslands(const Offset(207, 300)), isFalse);
     expect(inIslands(const Offset(30, 740)), isTrue);
   });
+
+  testWidgets(
+    'Playback playlist sheet displays Favorites and combines multiple playlists & platforms',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final favSearchSong = SongInfo(
+        id: 'search_fav_1',
+        title: '搜索新歌收藏曲',
+        artist: '林俊杰',
+        quality: AudioQuality.hiRes,
+        duration: const Duration(minutes: 4, seconds: 10),
+        initialPosition: Duration.zero,
+        lyrics: const [],
+        onlineSource: 'tx',
+      );
+      final customPlSong = SongInfo(
+        id: 'custom_pl_1',
+        title: '深夜自建专属曲',
+        artist: '陈奕迅',
+        quality: AudioQuality.sq,
+        duration: const Duration(minutes: 3, seconds: 50),
+        initialPosition: Duration.zero,
+        lyrics: const [],
+      );
+      final kugouSong = SongInfo(
+        id: 'kg_plat_1',
+        title: '酷狗平台导入曲',
+        artist: '邓紫棋',
+        quality: AudioQuality.sq,
+        duration: const Duration(minutes: 3, seconds: 35),
+        initialPosition: Duration.zero,
+        lyrics: const [],
+        onlineSource: 'kg',
+        onlineMeta: const {'importPlatform': 'kugou'},
+      );
+
+      final settings = PlayerSettings(
+        customPlaylists: [
+          CustomPlaylist(id: 'pl_night', name: '深夜歌单', tracks: [customPlSong]),
+        ],
+        activeLibraryKeys: ['src:src_local_default'],
+      );
+      final kugouPlat = settings.platforms.firstWhere((p) => p.id == 'kugou');
+      kugouPlat.isConnected = true;
+      kugouPlat.importedCount = 1;
+
+      await AppStorageService.save(
+        settings: settings,
+        playlist: const [],
+        recentlyPlayed: const [],
+        favoriteSongIds: {'search_fav_1'},
+        favoriteSongs: [favSearchSong],
+        libraryCatalog: {
+          'plat:kugou': [kugouSong],
+        },
+        loopMode: PlayLoopMode.listLoop,
+        songIndex: 0,
+      );
+
+      tester.view.physicalSize = const Size(1242, 2280);
+      tester.view.devicePixelRatio = 3.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(const XiangYueApp());
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump(const Duration(milliseconds: 250));
+
+      // 打开播放界面「播放列表」
+      await tester.tap(find.bySemanticsLabel('播放列表'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 450));
+      expect(find.text('享乐 · 播放列表 (0)'), findsOneWidget);
+
+      // 1. 勾选「收藏夹 (1)」，验证从搜索添加进收藏夹的新歌立即在播放界面列表中显示
+      await tester.tap(find.text('收藏夹 (1)'));
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.text('搜索新歌收藏曲'), findsAtLeastNWidgets(1));
+      expect(find.text('享乐 · 播放列表 (1)'), findsOneWidget);
+
+      // 2. 继续叠加勾选「深夜歌单 (1)」与「酷狗音乐 (1)」，验证多歌单+多平台组合显示 3 首歌曲
+      await tester.ensureVisible(find.text('深夜歌单 (1)'));
+      await tester.tap(find.text('深夜歌单 (1)'));
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.ensureVisible(find.text('酷狗音乐 (1)'));
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tap(find.text('酷狗音乐 (1)'));
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.text('享乐 · 播放列表 (3)'), findsOneWidget);
+      expect(find.text('搜索新歌收藏曲'), findsAtLeastNWidgets(1));
+      expect(find.text('深夜自建专属曲'), findsOneWidget);
+      expect(find.text('酷狗平台导入曲'), findsOneWidget);
+    },
+  );
 }

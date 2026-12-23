@@ -1,4 +1,4 @@
-package com.xiangyue.xiangyue_music
+package com.xiangyue.daoyan.music
 
 import android.Manifest
 import android.app.Activity
@@ -36,9 +36,11 @@ class MainActivity : FlutterActivity() {
     private val reqCodeAudioPerm = 20261
     private val reqCodeExportBackup = 20262
     private val reqCodeImportBackup = 20263
+    private val reqCodeInitialPerms = 20264
     private var pendingBackupExportContent: String? = null
     private var pendingBackupExportResult: MethodChannel.Result? = null
     private var pendingBackupImportResult: MethodChannel.Result? = null
+    private val pendingInitialPermCallbacks = mutableListOf<(Boolean) -> Unit>()
     private lateinit var methodChannel: MethodChannel
     private lateinit var localMediaChannel: MethodChannel
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -98,6 +100,16 @@ class MainActivity : FlutterActivity() {
                 "requestAudioPermission" -> {
                     ensureAudioPermission { granted ->
                         result.success(granted)
+                    }
+                }
+                "requestInitialPermissions" -> {
+                    requestInitialAppPermissions { audioGranted ->
+                        result.success(
+                            JSONObject()
+                                .put("audioGranted", audioGranted)
+                                .put("prompted", true)
+                                .toString()
+                        )
                     }
                 }
                 "scanLocalAudio" -> {
@@ -189,6 +201,41 @@ class MainActivity : FlutterActivity() {
             PackageManager.PERMISSION_GRANTED
     }
 
+    private fun allInitialRuntimePermissions(): List<String> {
+        val perms = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.READ_MEDIA_AUDIO)
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            perms.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q) {
+                perms.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            }
+        }
+        return perms
+    }
+
+    private fun requestInitialAppPermissions(onDone: (Boolean) -> Unit) {
+        mainHandler.post {
+            val missing = allInitialRuntimePermissions().filter {
+                ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+            }
+            if (missing.isEmpty()) {
+                onDone(hasAudioPermission())
+                return@post
+            }
+            val shouldLaunch = pendingInitialPermCallbacks.isEmpty()
+            pendingInitialPermCallbacks.add(onDone)
+            if (shouldLaunch) {
+                ActivityCompat.requestPermissions(
+                    this,
+                    missing.toTypedArray(),
+                    reqCodeInitialPerms
+                )
+            }
+        }
+    }
+
     private fun ensureAudioPermission(onResult: (Boolean) -> Unit) {
         mainHandler.post {
             if (hasAudioPermission()) {
@@ -264,6 +311,13 @@ class MainActivity : FlutterActivity() {
             pendingPermCallbacks.clear()
             for (cb in cbs) {
                 cb(granted)
+            }
+        } else if (requestCode == reqCodeInitialPerms) {
+            val audioOk = hasAudioPermission()
+            val cbs = pendingInitialPermCallbacks.toList()
+            pendingInitialPermCallbacks.clear()
+            for (cb in cbs) {
+                cb(audioOk)
             }
         }
     }

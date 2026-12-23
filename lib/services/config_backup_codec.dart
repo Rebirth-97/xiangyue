@@ -20,6 +20,14 @@ class ConfigBackupCodec {
   }
 
   static Future<String> encodeBackup(PersistedAppState state) async {
+    final catalogJson = <String, dynamic>{
+      for (final entry in state.libraryCatalog.entries)
+        entry.key: entry.value.map((s) => s.toJson()).toList(),
+    };
+    int totalTracks = state.playlist.length;
+    for (final list in state.libraryCatalog.values) {
+      totalTracks += list.length;
+    }
     final map = <String, dynamic>{
       'schema': schema,
       'version': 1,
@@ -37,12 +45,14 @@ class ConfigBackupCodec {
         'playlist': state.playlist.map((s) => s.toJson()).toList(),
         'recentlyPlayed': state.recentlyPlayed.map((s) => s.toJson()).toList(),
         'favoriteSongIds': state.favoriteSongIds.toList(),
+        'favoriteSongs': state.favoriteSongs.map((s) => s.toJson()).toList(),
+        'libraryCatalog': catalogJson,
         'loopMode': state.loopMode.name,
         'songIndex': state.songIndex,
       },
     };
     // 先做一次往返规整，确保所有嵌套对象都是纯 JSON 结构，可安全跨 Isolate
-    if (state.playlist.length > 300) {
+    if (totalTracks > 300) {
       final plain = jsonDecode(jsonEncode(map)) as Map<String, dynamic>;
       return compute(_encode, plain);
     }
@@ -82,6 +92,8 @@ class ConfigBackupCodec {
       recentlyPlayed: songs(body['recentlyPlayed']),
       favoriteSongIds:
           (body['favoriteSongIds'] as List<dynamic>? ?? const []).map((e) => e.toString()).toSet(),
+      favoriteSongs: songs(body['favoriteSongs']),
+      libraryCatalog: PersistedAppState.parseOrMigrateCatalog(body['libraryCatalog'], playlist),
       loopMode: PlayLoopMode.fromName(body['loopMode'] as String?),
       songIndex: playlist.isEmpty ? 0 : idx.clamp(0, playlist.length - 1),
     );

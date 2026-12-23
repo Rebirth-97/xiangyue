@@ -14,7 +14,7 @@ if (keystorePropertiesFile.exists()) {
 }
 
 android {
-    namespace = "com.xiangyue.xiangyue_music"
+    namespace = "com.xiangyue.daoyan.music"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = "30.0.16248370"
     if (file("D:/Dev/android-ndk-r30").exists()) {
@@ -27,7 +27,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.xiangyue.xiangyue_music"
+        applicationId = "com.xiangyue.daoyan.music"
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode

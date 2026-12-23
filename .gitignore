@@ -52,3 +52,9 @@ app.*.map.json
 *.keystore
 
 /android/build/
+
+# 本地大型 PSD / 原始图标设计稿（不纳入轻量源码仓库）
+*.psd
+/app图标.png
+/app-icon-low.png
+/界面展示.png

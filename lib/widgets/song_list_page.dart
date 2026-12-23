@@ -6,7 +6,8 @@ import '../models/player_settings.dart';
 /// 通用大歌单曲目页（平台歌单 / 本地曲库 / 收藏等全部曲目）：
 /// - ListView.builder 懒加载，数千首曲目依旧流畅
 /// - 顶部实时搜索过滤
-/// - 每首歌支持：播放、收藏到「我喜欢」、添加到自定义歌单（可当场新建歌单）、下载
+/// - 点击播放停留在当前列表页，绝不强跳回播放主界面
+/// - 本地曲库模式下对尚未下载到本地磁盘的在线歌曲显示「未下载到本地」提示
 class SongListPage extends StatefulWidget {
   const SongListPage({
     super.key,
@@ -21,6 +22,8 @@ class SongListPage extends StatefulWidget {
     required this.onDownloadSong,
     required this.onChanged,
     this.onRemoveAll,
+    this.initialPlayingSongId,
+    this.showLocalUndownloadedHint = false,
   });
 
   final String title;
@@ -34,6 +37,8 @@ class SongListPage extends StatefulWidget {
   final Future<void> Function(SongInfo song, BuildContext dialogContext) onDownloadSong;
   final VoidCallback onChanged;
   final VoidCallback? onRemoveAll;
+  final String? initialPlayingSongId;
+  final bool showLocalUndownloadedHint;
 
   @override
   State<SongListPage> createState() => _SongListPageState();
@@ -48,6 +53,13 @@ class _SongListPageState extends State<SongListPage> {
 
   final TextEditingController _searchCtrl = TextEditingController();
   String _query = '';
+  String? _playingSongId;
+
+  @override
+  void initState() {
+    super.initState();
+    _playingSongId = widget.initialPlayingSongId;
+  }
 
   List<SongInfo> get _filtered {
     if (_query.isEmpty) return widget.songs;
@@ -66,7 +78,7 @@ class _SongListPageState extends State<SongListPage> {
   void _toast(String msg) {
     ScaffoldMessenger.maybeOf(context)
       ?..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(msg), duration: const Duration(milliseconds: 1600)));
+      ..showSnackBar(SnackBar(content: Text(msg), duration: const Duration(milliseconds: 1500)));
   }
 
   Future<void> _addToPlaylist(SongInfo song) async {
@@ -174,7 +186,10 @@ class _SongListPageState extends State<SongListPage> {
       builder: (ctx) => AlertDialog(
         backgroundColor: Colors.white,
         surfaceTintColor: Colors.transparent,
-        title: const Text('新建歌单', style: TextStyle(color: _ink, fontSize: 16, fontWeight: FontWeight.w700)),
+        title: const Text(
+          '新建歌单',
+          style: TextStyle(color: _ink, fontSize: 16, fontWeight: FontWeight.w700),
+        ),
         content: TextField(
           controller: ctrl,
           autofocus: true,
@@ -214,7 +229,10 @@ class _SongListPageState extends State<SongListPage> {
           title: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(widget.title, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: _ink)),
+              Text(
+                widget.title,
+                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: _ink),
+              ),
               Text(
                 '${widget.subtitle} · 共 ${widget.songs.length} 首',
                 style: const TextStyle(fontSize: 11, color: _inkSub),
@@ -237,7 +255,10 @@ class _SongListPageState extends State<SongListPage> {
                         style: const TextStyle(color: _inkSub),
                       ),
                       actions: [
-                        TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
+                        TextButton(
+                          onPressed: () => Navigator.of(ctx).pop(false),
+                          child: const Text('取消'),
+                        ),
                         FilledButton(
                           style: FilledButton.styleFrom(backgroundColor: const Color(0xFFEF4444)),
                           onPressed: () => Navigator.of(ctx).pop(true),
@@ -287,7 +308,7 @@ class _SongListPageState extends State<SongListPage> {
                     )
                   : ListView.builder(
                       padding: const EdgeInsets.fromLTRB(10, 0, 10, 20),
-                      itemExtent: 62,
+                      itemExtent: 64,
                       itemCount: songs.length,
                       itemBuilder: (context, i) => _buildRow(songs[i], i),
                     ),
@@ -300,32 +321,71 @@ class _SongListPageState extends State<SongListPage> {
 
   Widget _buildRow(SongInfo song, int index) {
     final fav = widget.favoriteSongIds.contains(song.id);
+    final isPlayingHere = _playingSongId == song.id;
+    final showUndownloaded =
+        widget.showLocalUndownloadedHint && song.isUndownloadedForLocalLibrary;
     final fmt = song.formatCode != null && !song.isSwitchableOnlineTrack
         ? song.formatCode!
         : song.quality.badgeLabel;
     return InkWell(
       borderRadius: BorderRadius.circular(12),
-      onTap: () => widget.onPlaySong(song),
+      onTap: () {
+        setState(() => _playingSongId = song.id);
+        widget.onPlaySong(song);
+      },
       child: Row(
         children: [
           SizedBox(
             width: 38,
-            child: Text(
-              '${index + 1}',
-              textAlign: TextAlign.center,
-              style: const TextStyle(color: _inkSub, fontSize: 12),
-            ),
+            child: isPlayingHere
+                ? const Icon(Icons.equalizer_rounded, color: _green, size: 19)
+                : Text(
+                    '${index + 1}',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: _inkSub, fontSize: 12),
+                  ),
           ),
           Expanded(
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  song.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: _ink, fontSize: 14, fontWeight: FontWeight.w600),
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        song.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: isPlayingHere ? _green : _ink,
+                          fontSize: 14,
+                          fontWeight: isPlayingHere ? FontWeight.w700 : FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    if (showUndownloaded) ...[
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF59E0B).withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(
+                            color: const Color(0xFFF59E0B).withValues(alpha: 0.45),
+                          ),
+                        ),
+                        child: const Text(
+                          '未下载到本地',
+                          style: TextStyle(
+                            color: Color(0xFFD97706),
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
                 const SizedBox(height: 2),
                 Text(
@@ -359,7 +419,10 @@ class _SongListPageState extends State<SongListPage> {
           IconButton(
             tooltip: '下载',
             visualDensity: VisualDensity.compact,
-            onPressed: () => widget.onDownloadSong(song, context),
+            onPressed: () async {
+              await widget.onDownloadSong(song, context);
+              if (mounted) setState(() {});
+            },
             icon: Icon(Icons.download_rounded, color: widget.brandColor, size: 20),
           ),
         ],

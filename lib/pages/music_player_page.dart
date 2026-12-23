@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:just_audio/just_audio.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../models/mock_music_data.dart';
 import '../models/player_settings.dart';
 import '../services/app_storage_service.dart';
@@ -24,6 +25,7 @@ import '../services/smb_stream_proxy_web.dart'
 import '../widgets/animated_ip_character.dart';
 import '../widgets/bubble_path_animator.dart';
 import '../widgets/circular_progress_ring.dart';
+import '../widgets/custom_source_search_sheet.dart';
 import '../widgets/download_confirm_dialog.dart';
 import '../widgets/irregular_islands_painter.dart';
 import '../widgets/mood_scene_background.dart';
@@ -59,8 +61,13 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
   late final AnimationController _mirrorController;
   PlayerSettings _settings = PlayerSettings();
   final List<SongInfo> _playlist = [];
+  final Map<String, List<SongInfo>> _libraryCatalog = {};
+  final List<SongInfo> _favoriteSongsCatalog = [];
   final List<SongInfo> _recentlyPlayed = [];
   final Set<String> _favoriteSongIds = {};
+
+  /// 搜索试听或跨非当前曲库试听时的临时播放曲目（默认不加入当前正在播放列表 `_playlist`）
+  SongInfo? _ephemeralPlayingSong;
 
   int _songIndex = 0;
   Duration _currentPosition = Duration.zero;
@@ -93,9 +100,17 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
   int _activeLyricIndex = 0;
   double _lyricItemExtent = 30.0;
   bool _isDraggingLyrics = false;
-  bool _isPointerOnLyrics = false;
   int? _previewLyricIndex;
+  int _lyricLongPressStartIndex = 0;
+  Duration _lyricLongPressStartSongPos = Duration.zero;
+  double _lyricLongPressStartGlobalY = 0.0;
+  double _lyricLongPressStartScrollOffset = 0.0;
+  int _volumeFadeEpoch = 0;
   Timer? _playbackTimer;
+
+  // 右下角微笑设置入口：单击进设置、双击进自定义音源搜索
+  Timer? _smileSingleTapTimer;
+  DateTime? _lastSmileTapAt;
 
   AudioPlayer? _audioPlayer;
   StreamSubscription<Duration>? _posSub;
@@ -109,7 +124,8 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
   _ActiveTopPopover _activePopover = _ActiveTopPopover.none;
 
   SongInfo? get _currentSong =>
-      _playlist.isEmpty ? null : _playlist[_songIndex.clamp(0, _playlist.length - 1)];
+      _ephemeralPlayingSong ??
+      (_playlist.isEmpty ? null : _playlist[_songIndex.clamp(0, _playlist.length - 1)]);
 
   /// 返回当前歌曲支持手动切换的在线多档音质列表；本地/NAS/单一格式文件返回空列表（自动按文件真实音质展示）
   List<AudioQuality> _switchableQualitiesFor(SongInfo? song) {
@@ -190,7 +206,14 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
         if (song == null || song.id != _loadedSongId) return;
         if ((song.duration - realDur).abs() > const Duration(milliseconds: 500)) {
           setState(() {
-            _playlist[_songIndex] = song.copyWith(duration: realDur);
+            if (_ephemeralPlayingSong?.id == song.id) {
+              _ephemeralPlayingSong = _ephemeralPlayingSong!.copyWith(duration: realDur);
+            }
+            if (_playlist.isNotEmpty &&
+                _songIndex < _playlist.length &&
+                _playlist[_songIndex].id == song.id) {
+              _playlist[_songIndex] = _playlist[_songIndex].copyWith(duration: realDur);
+            }
           });
           _persistState();
         }
@@ -221,9 +244,16 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     SongInfo song, {
     bool autoPlay = true,
     Duration? resumePosition,
+    bool resetVolumeToFull = true,
   }) async {
     final epoch = ++_loadEpoch;
     final player = _audioPlayer;
+    if (resetVolumeToFull) {
+      ++_volumeFadeEpoch;
+      try {
+        await player?.setVolume(1.0);
+      } catch (_) {}
+    }
 
     // 异步自动在线适配真实歌词（仅当当前歌词不足 5 行且用户开启了歌词在线自动适配）
     if (song.lyrics.length <= 4 && _settings.lyrics.autoAdaptEnabled) {
@@ -358,18 +388,106 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     );
     if (!mounted || adapted == null || adapted.length < 4) return;
     final idx = _playlist.indexWhere((s) => s.id == song.id);
-    if (idx == -1) return;
+    final isEphemeral = _ephemeralPlayingSong?.id == song.id;
+    if (idx == -1 && !isEphemeral) return;
     setState(() {
-      _playlist[idx] = _playlist[idx].copyWith(lyrics: adapted);
-      if (idx == _songIndex) {
+      if (isEphemeral) {
+        _ephemeralPlayingSong = _ephemeralPlayingSong!.copyWith(lyrics: adapted);
+      }
+      if (idx != -1) {
+        _playlist[idx] = _playlist[idx].copyWith(lyrics: adapted);
+      }
+      for (final list in _libraryCatalog.values) {
+        final ci = list.indexWhere((s) => s.id == song.id);
+        if (ci != -1) list[ci] = list[ci].copyWith(lyrics: adapted);
+      }
+      if (_currentSong?.id == song.id) {
         _activeLyricIndex = _findLyricIndexFor(_currentPosition);
       }
     });
     if (_settings.lyrics.cacheToLocal) {
       _persistState();
     }
-    if (idx == _songIndex) {
+    if (_currentSong?.id == song.id) {
       _refreshMoodAndPaletteForCurrentSong();
+    }
+  }
+
+  /// 长按歌词滑动松手后的平滑音量交叉过渡切换：
+  /// 先从当前音量线性减弱至 0 -> 跳转至目标进度 -> 再从 0 音量平滑恢复至正常音量 1.0
+  Future<void> _seekWithVolumeCrossFade(
+    SongInfo song,
+    Duration targetPos,
+    int targetIdx,
+  ) async {
+    final fadeEpoch = ++_volumeFadeEpoch;
+    final player = _audioPlayer;
+
+    if (_hasRealAudioSource && player != null && _loadedSongId == song.id) {
+      setState(() => _isSeeking = true);
+      try {
+        final double startVol = player.volume.clamp(0.05, 1.0);
+        const int outSteps = 6;
+        for (int i = 1; i <= outSteps; i++) {
+          if (!mounted || fadeEpoch != _volumeFadeEpoch) return;
+          final double v = startVol * (1.0 - i / outSteps);
+          await player.setVolume(v.clamp(0.0, 1.0));
+          await Future<void>.delayed(const Duration(milliseconds: 28));
+        }
+        if (!mounted || fadeEpoch != _volumeFadeEpoch) return;
+        await _performAudioSeek(targetPos);
+        if (!mounted || fadeEpoch != _volumeFadeEpoch) return;
+        setState(() {
+          _isSeeking = false;
+          _currentPosition = targetPos;
+          _activeLyricIndex = targetIdx;
+          if (!_isPlaying) _isPlaying = true;
+        });
+        _scrollLyricsToIndex(targetIdx, animated: true);
+        if (!player.playing) {
+          unawaited(player.play());
+        }
+        const int inSteps = 8;
+        for (int i = 1; i <= inSteps; i++) {
+          if (!mounted || fadeEpoch != _volumeFadeEpoch) return;
+          await player.setVolume((i / inSteps).clamp(0.0, 1.0));
+          await Future<void>.delayed(const Duration(milliseconds: 32));
+        }
+      } catch (_) {
+        try {
+          await player.setVolume(1.0);
+        } catch (_) {}
+        if (mounted) setState(() => _isSeeking = false);
+      }
+      return;
+    }
+
+    // 尚未加载真实流（如暂停态首次拖动切进度）或模拟播放态
+    setState(() {
+      _currentPosition = targetPos;
+      _activeLyricIndex = targetIdx;
+      _isPlaying = true;
+      _recordRecentlyPlayed(song);
+    });
+    _scrollLyricsToIndex(targetIdx, animated: true);
+    if ((song.fileUri != null && song.fileUri!.isNotEmpty) || song.isSwitchableOnlineTrack) {
+      try {
+        await player?.setVolume(0.0);
+      } catch (_) {}
+      await _loadAndPlaySong(
+        song,
+        autoPlay: true,
+        resumePosition: targetPos,
+        resetVolumeToFull: false,
+      );
+      if (player != null && mounted && fadeEpoch == _volumeFadeEpoch) {
+        const int inSteps = 8;
+        for (int i = 1; i <= inSteps; i++) {
+          if (!mounted || fadeEpoch != _volumeFadeEpoch) return;
+          await player.setVolume((i / inSteps).clamp(0.0, 1.0));
+          await Future<void>.delayed(const Duration(milliseconds: 32));
+        }
+      }
     }
   }
 
@@ -408,6 +526,14 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
       }
       setState(() {
         _settings = saved.settings;
+        _libraryCatalog
+          ..clear()
+          ..addAll({
+            for (final e in saved.libraryCatalog.entries) e.key: List<SongInfo>.from(e.value),
+          });
+        _favoriteSongsCatalog
+          ..clear()
+          ..addAll(saved.favoriteSongs);
         _playlist
           ..clear()
           ..addAll(saved.playlist);
@@ -435,30 +561,47 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
       });
     }
 
-    // 真机安卓启动时若本地默认曲库尚未扫描过，自动请求音频权限并扫描本机音乐目录
+    // 真机安卓首次打开时一次性弹窗请求应用功能所需的全部运行时权限，随后自动扫描本机曲库
     if (!kIsWeb && Platform.isAndroid && !Platform.environment.containsKey('FLUTTER_TEST')) {
-      unawaited(_autoScanDefaultLocalSourceIfNeeded());
+      unawaited(_runFirstLaunchPermissionsAndAutoScan());
     }
   }
 
+  Future<void> _runFirstLaunchPermissionsAndAutoScan() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      const permFlagKey = 'xiangyue_initial_perms_prompted_v1';
+      final alreadyPrompted = prefs.getBool(permFlagKey) ?? false;
+      if (!alreadyPrompted) {
+        await prefs.setBool(permFlagKey, true);
+        const channel = MethodChannel('com.xiangyue.music/local_media');
+        await channel.invokeMethod<String>('requestInitialPermissions');
+      }
+    } catch (_) {}
+    if (!mounted) return;
+    await _autoScanDefaultLocalSourceIfNeeded();
+  }
+
   Future<void> _autoScanDefaultLocalSourceIfNeeded() async {
+    if (_settings.activeLibraryKey != 'src:src_local_default') return;
     final localSrc = _settings.librarySources
         .where((s) => s.type == LibrarySourceType.localPath && s.enabled)
         .firstOrNull;
     if (localSrc == null) return;
-    final hasLocalInPlaylist = _playlist.any((s) => s.sourceId == localSrc.id);
-    if (hasLocalInPlaylist) return;
+    final key = 'src:${localSrc.id}';
+    if ((_libraryCatalog[key]?.isNotEmpty ?? false) || _playlist.isNotEmpty) return;
 
     final res = await LibraryScannerService.scanSource(localSrc);
     if (!mounted || !res.success || res.songs.isEmpty) return;
-    final wasEmpty = _playlist.isEmpty;
     setState(() {
       localSrc.trackCount = res.songs.length;
       localSrc.latencyMs = res.latencyMs;
       localSrc.status = SourceConnectionStatus.connected;
-      _playlist.removeWhere((s) => s.sourceId == localSrc.id);
-      _playlist.insertAll(0, res.songs);
-      if (wasEmpty) {
+      _libraryCatalog[key] = List<SongInfo>.from(res.songs);
+      if (_settings.activeLibraryKey == key) {
+        _playlist
+          ..clear()
+          ..addAll(res.songs);
         _songIndex = 0;
         _currentPosition = Duration.zero;
         _activeLyricIndex = 0;
@@ -488,9 +631,15 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
         if (resolved != null && resolved.isNotEmpty) {
           cover = resolved;
           final idx = _playlist.indexWhere((s) => s.id == song.id);
-          if (idx >= 0) {
+          final isEph = _ephemeralPlayingSong?.id == song.id;
+          if (idx >= 0 || isEph) {
             setState(() {
-              _playlist[idx] = _playlist[idx].copyWith(coverUri: resolved);
+              if (isEph) {
+                _ephemeralPlayingSong = _ephemeralPlayingSong!.copyWith(coverUri: resolved);
+              }
+              if (idx >= 0) {
+                _playlist[idx] = _playlist[idx].copyWith(coverUri: resolved);
+              }
             });
             _persistState();
           }
@@ -560,11 +709,14 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
       favoriteSongIds: _favoriteSongIds,
       loopMode: _loopMode,
       songIndex: _songIndex,
+      libraryCatalog: _libraryCatalog,
+      favoriteSongs: _favoriteSongsCatalog,
     );
   }
 
   @override
   void dispose() {
+    _smileSingleTapTimer?.cancel();
     if (_persistDebounce?.isActive ?? false) {
       _persistDebounce?.cancel();
       unawaited(_persistNow());
@@ -660,14 +812,177 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     }
   }
 
-  void _playSpecificSong(SongInfo song) {
-    var idx = _playlist.indexWhere((s) => s.id == song.id);
-    setState(() {
-      if (idx == -1) {
-        _playlist.insert(0, song);
-        idx = 0;
+  void _rememberFavoriteSongObject(SongInfo song) {
+    _favoriteSongsCatalog.removeWhere((s) => s.id == song.id);
+    _favoriteSongsCatalog.insert(0, song);
+  }
+
+  /// 获取所有已知曲目的去重池，用于根据 `_favoriteSongIds` 还原完整收藏夹曲目列表
+  List<SongInfo> _collectAllKnownSongs() {
+    final seen = <String>{};
+    final out = <SongInfo>[];
+    void addAllFrom(Iterable<SongInfo> items) {
+      for (final s in items) {
+        if (seen.add(s.id)) out.add(s);
       }
-      _songIndex = idx;
+    }
+
+    addAllFrom(_favoriteSongsCatalog);
+    addAllFrom(_playlist);
+    for (final list in _libraryCatalog.values) {
+      addAllFrom(list);
+    }
+    for (final pl in _settings.customPlaylists) {
+      addAllFrom(pl.tracks);
+    }
+    addAllFrom(_recentlyPlayed);
+    if (_ephemeralPlayingSong != null) addAllFrom([_ephemeralPlayingSong!]);
+    return out;
+  }
+
+  /// 根据单个曲库/歌单/收藏夹 key 解析对应曲目列表
+  List<SongInfo> _resolveSongsForLibraryKey(String key) {
+    if (key == 'fav') {
+      final all = _collectAllKnownSongs();
+      return all.where((s) => _favoriteSongIds.contains(s.id)).toList(growable: false);
+    }
+    if (key.startsWith('pl:')) {
+      final plId = key.substring(3);
+      for (final pl in _settings.customPlaylists) {
+        if (pl.id == plId) return List<SongInfo>.from(pl.tracks);
+      }
+      return const [];
+    }
+    if (key.startsWith('plat:') || key.startsWith('src:')) {
+      return List<SongInfo>.from(_libraryCatalog[key] ?? const []);
+    }
+    return const [];
+  }
+
+  /// 按选中的多个曲库/歌单/收藏夹 key 顺序合并去重生成播放列表
+  List<SongInfo> _buildCombinedSongsForKeys(List<String> keys) {
+    final seen = <String>{};
+    final combined = <SongInfo>[];
+    for (final k in keys) {
+      for (final song in _resolveSongsForLibraryKey(k)) {
+        if (seen.add(song.id)) {
+          combined.add(song);
+        }
+      }
+    }
+    return combined;
+  }
+
+  /// 当某个已激活曲库/收藏夹/歌单内容发生变化时，实时同步刷新当前播放列表
+  void _refreshActivePlaylistInPlace() {
+    final prevId = _currentSong?.id;
+    final combined = _buildCombinedSongsForKeys(_settings.activeLibraryKeys);
+    final keepIdx = prevId == null ? -1 : combined.indexWhere((s) => s.id == prevId);
+    _playlist
+      ..clear()
+      ..addAll(combined);
+    if (keepIdx >= 0) {
+      _songIndex = keepIdx;
+    } else if (_songIndex >= _playlist.length) {
+      _songIndex = 0;
+    }
+  }
+
+  /// 更新当前选中的单个或多个组合曲库/歌单/收藏夹：
+  /// - 只更新内存播放列表 `_playlist`，绝不删除本地或 NAS 远程源文件及其他曲库缓存！
+  /// - 若当前正在播放的歌曲仍包含在新组合列表中（如叠加勾选「收藏夹」），保持音乐无缝续播！
+  void _updateActiveLibraryKeys(List<String> nextKeys, {bool showToast = true}) {
+    final seen = <String>{};
+    final cleanKeys = <String>[
+      for (final raw in nextKeys)
+        if (raw.trim().isNotEmpty && seen.add(raw.trim())) raw.trim(),
+    ];
+
+    final prevPlaying = _currentSong;
+    for (final s in _settings.librarySources) {
+      s.enabled = cleanKeys.contains('src:${s.id}');
+    }
+
+    final combined = _buildCombinedSongsForKeys(cleanKeys);
+    final keepIdx =
+        prevPlaying == null ? -1 : combined.indexWhere((s) => s.id == prevPlaying.id);
+    final bool keepCurrentPlaying = keepIdx >= 0;
+
+    if (!keepCurrentPlaying) {
+      ++_loadEpoch;
+      _hasRealAudioSource = false;
+      _loadedSongId = null;
+      try {
+        unawaited(_audioPlayer?.stop());
+      } catch (_) {}
+    }
+
+    setState(() {
+      _settings.activeLibraryKeys
+        ..clear()
+        ..addAll(cleanKeys);
+      _playlist
+        ..clear()
+        ..addAll(combined);
+      if (keepCurrentPlaying) {
+        _ephemeralPlayingSong = null;
+        _songIndex = keepIdx;
+      } else {
+        _ephemeralPlayingSong = null;
+        _songIndex = 0;
+        _currentPosition = Duration.zero;
+        _activeLyricIndex = 0;
+        _isPlaying = false;
+      }
+    });
+    _persistState();
+    if (!keepCurrentPlaying) {
+      _refreshMoodAndPaletteForCurrentSong();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _scrollLyricsToIndex(0, animated: false);
+      });
+    }
+
+    // 对新勾选但尚未扫描过的本地/NAS/公网曲库源自动触发后台扫描入库
+    final needScanSources = <LibrarySource>[];
+    for (final k in cleanKeys) {
+      if (k.startsWith('src:') && (_libraryCatalog[k]?.isEmpty ?? true)) {
+        final sid = k.substring(4);
+        final src = _settings.librarySources.where((s) => s.id == sid).firstOrNull;
+        if (src != null) needScanSources.add(src);
+      }
+    }
+    for (final src in needScanSources) {
+      unawaited(_scanSourceIntoCatalogAndActivate(src));
+    }
+
+    if (showToast) {
+      if (cleanKeys.isEmpty) {
+        _showStatusToast('已清空播放列表显示（源曲库曲目已完整保留）');
+      } else if (cleanKeys.length == 1) {
+        final name = _settings.describeLibraryKeyName(cleanKeys.first);
+        _showStatusToast(
+          needScanSources.isNotEmpty
+              ? '已切换至「$name」，正在扫描加载曲目...'
+              : '已切换至「$name」（共 ${_playlist.length} 首）',
+        );
+      } else {
+        final summary = cleanKeys.map(_settings.describeLibraryKeyName).join(' + ');
+        _showStatusToast('已组合显示：$summary（共 ${_playlist.length} 首）');
+      }
+    }
+  }
+
+  /// 在「我的」/ 列表页点击播放：若属于当前活动播放列表则定位切换，否则作为独立曲目播放，绝不污染当前曲库列表
+  void _playSpecificSong(SongInfo song) {
+    final idx = _playlist.indexWhere((s) => s.id == song.id);
+    setState(() {
+      if (idx >= 0) {
+        _ephemeralPlayingSong = null;
+        _songIndex = idx;
+      } else {
+        _ephemeralPlayingSong = song;
+      }
       _currentPosition = Duration.zero;
       _currentQuality = _settings.audio.defaultQuality;
       _activeLyricIndex = 0;
@@ -678,6 +993,164 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     _persistState();
     _refreshMoodAndPaletteForCurrentSong();
     unawaited(_loadAndPlaySong(song, autoPlay: true));
+  }
+
+  /// 双击微笑设置弹出的「自定义音源搜索」试听：默认绝不加入正在播放列表 `_playlist`
+  void _playEphemeralSearchSong(SongInfo song) {
+    setState(() {
+      _ephemeralPlayingSong = song;
+      _currentPosition = Duration.zero;
+      _currentQuality = _settings.audio.defaultQuality;
+      _activeLyricIndex = 0;
+      _isPlaying = true;
+      _recordRecentlyPlayed(song);
+    });
+    _scrollLyricsToIndex(0, animated: false);
+    _persistState();
+    _refreshMoodAndPaletteForCurrentSong();
+    unawaited(_loadAndPlaySong(song, autoPlay: true));
+  }
+
+  /// 单一曲库排他切换快捷入口
+  void _switchActiveLibrary(String targetKey) {
+    _updateActiveLibraryKeys([targetKey]);
+  }
+
+  Future<void> _scanSourceIntoCatalogAndActivate(LibrarySource src) async {
+    final key = 'src:${src.id}';
+    src.status = SourceConnectionStatus.checking;
+    final res = await LibraryScannerService.scanSource(src);
+    if (!mounted) return;
+    src.status = res.success ? SourceConnectionStatus.connected : SourceConnectionStatus.error;
+    src.latencyMs = res.latencyMs;
+    if (res.success) {
+      // 保留用户此前从搜索手动加入该本地曲库的在线曲目（未重复部分）
+      final prevAdded = (_libraryCatalog[key] ?? const <SongInfo>[])
+          .where((s) => s.isSwitchableOnlineTrack)
+          .toList();
+      final ids = <String>{for (final s in res.songs) s.id};
+      final merged = <SongInfo>[
+        ...res.songs,
+        ...prevAdded.where((s) => ids.add(s.id)),
+      ];
+      setState(() {
+        _libraryCatalog[key] = merged;
+        src.trackCount = merged.length;
+        if (_settings.isLibraryKeySelected(key)) {
+          _refreshActivePlaylistInPlace();
+        }
+      });
+      _persistState();
+      _refreshMoodAndPaletteForCurrentSong();
+      _showStatusToast('已加载「${src.name}」共 ${merged.length} 首曲目');
+    }
+  }
+
+  /// 将双击搜索界面中的歌曲加入收藏夹 / 现有曲库歌单 / 自定义歌单，并自动刷新对应曲库数量与组合播放列表
+  String _addSearchSongToTarget(SongInfo song, String targetKey) {
+    if (targetKey == 'fav') {
+      final already = _favoriteSongIds.contains(song.id);
+      setState(() {
+        if (already) {
+          _favoriteSongIds.remove(song.id);
+          _favoriteSongsCatalog.removeWhere((s) => s.id == song.id);
+        } else {
+          _favoriteSongIds.add(song.id);
+          _rememberFavoriteSongObject(song);
+        }
+        if (_settings.isLibraryKeySelected('fav')) {
+          _refreshActivePlaylistInPlace();
+        }
+      });
+      _persistState();
+      final showHint = _settings.isLibraryKeySelected('fav')
+          ? ' · 已同步至当前播放列表'
+          : ' · 可在播放列表勾选「收藏夹」显示';
+      return already
+          ? '已从「我喜欢的音乐」移除（当前共 ${_favoriteSongIds.length} 首）'
+          : '已加入「我喜欢的音乐」（共 ${_favoriteSongIds.length} 首$showHint）';
+    }
+
+    if (targetKey.startsWith('src:')) {
+      final sid = targetKey.substring(4);
+      LibrarySource? src;
+      for (final s in _settings.librarySources) {
+        if (s.id == sid) {
+          src = s;
+          break;
+        }
+      }
+      if (src == null) return '未找到目标曲库源';
+      final tagged = song.copyWith(sourceId: src.id);
+      final list = _libraryCatalog.putIfAbsent(targetKey, () => <SongInfo>[]);
+      if (list.any((s) => s.id == tagged.id)) {
+        return '「${src.name}」中已包含该歌曲（共 ${list.length} 首）';
+      }
+      setState(() {
+        list.add(tagged);
+        src!.trackCount = list.length;
+        if (_settings.isLibraryKeySelected(targetKey)) {
+          _refreshActivePlaylistInPlace();
+        }
+      });
+      _persistState();
+      final localHint = src.type == LibrarySourceType.localPath ? ' · 已标记未下载到本地' : '';
+      return '已加入「${src.name}」（曲库共 ${src.trackCount} 首$localHint）';
+    }
+
+    if (targetKey.startsWith('plat:')) {
+      final pid = targetKey.substring(5);
+      ThirdPartyPlatform? plat;
+      for (final p in _settings.platforms) {
+        if (p.id == pid) {
+          plat = p;
+          break;
+        }
+      }
+      if (plat == null) return '未找到目标平台歌单';
+      final tagged = song.copyWith(
+        onlineMeta: {...?song.onlineMeta, 'importPlatform': plat.id},
+      );
+      final list = _libraryCatalog.putIfAbsent(targetKey, () => <SongInfo>[]);
+      if (list.any((s) => s.id == tagged.id)) {
+        return '「${plat.name}歌单」中已包含该歌曲（共 ${list.length} 首）';
+      }
+      setState(() {
+        list.add(tagged);
+        plat!.isConnected = true;
+        plat.importedCount = list.length;
+        if (_settings.isLibraryKeySelected(targetKey)) {
+          _refreshActivePlaylistInPlace();
+        }
+      });
+      _persistState();
+      return '已加入「${plat.name}歌单」（曲库共 ${plat.importedCount} 首）';
+    }
+
+    if (targetKey.startsWith('pl:')) {
+      final plId = targetKey.substring(3);
+      CustomPlaylist? pl;
+      for (final item in _settings.customPlaylists) {
+        if (item.id == plId) {
+          pl = item;
+          break;
+        }
+      }
+      if (pl == null) return '未找到目标自定义歌单';
+      if (pl.tracks.any((s) => s.id == song.id)) {
+        return '歌单「${pl.name}」中已包含该歌曲（共 ${pl.tracks.length} 首）';
+      }
+      setState(() {
+        pl!.tracks.add(song);
+        if (_settings.isLibraryKeySelected(targetKey)) {
+          _refreshActivePlaylistInPlace();
+        }
+      });
+      _persistState();
+      return '已加入歌单「${pl.name}」（共 ${pl.tracks.length} 首）';
+    }
+
+    return '已加入目标歌单';
   }
 
   void _togglePlayPause() {
@@ -724,6 +1197,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
       nextIndex = (_songIndex + delta + total) % total;
     }
     setState(() {
+      _ephemeralPlayingSong = null;
       _songIndex = nextIndex;
       _currentPosition = Duration.zero;
       _currentQuality = _settings.audio.defaultQuality;
@@ -795,8 +1269,13 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     setState(() {
       if (added) {
         _favoriteSongIds.add(song.id);
+        _rememberFavoriteSongObject(song);
       } else {
         _favoriteSongIds.remove(song.id);
+        _favoriteSongsCatalog.removeWhere((s) => s.id == song.id);
+      }
+      if (_settings.isLibraryKeySelected('fav')) {
+        _refreshActivePlaylistInPlace();
       }
       _favoriteBounce = 1.24;
     });
@@ -882,6 +1361,28 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
         },
       );
       if (!mounted) return;
+      // 标记该歌曲已完成本地落盘，使本地曲库中的「未下载到本地」提示自动消退
+      setState(() {
+        SongInfo markDownloaded(SongInfo s) => s.id == song.id
+            ? s.copyWith(onlineMeta: {...?s.onlineMeta, 'downloadedLocalPath': savedPath})
+            : s;
+        for (int i = 0; i < _playlist.length; i++) {
+          _playlist[i] = markDownloaded(_playlist[i]);
+        }
+        for (final list in _libraryCatalog.values) {
+          for (int i = 0; i < list.length; i++) {
+            list[i] = markDownloaded(list[i]);
+          }
+        }
+        for (final pl in _settings.customPlaylists) {
+          for (int i = 0; i < pl.tracks.length; i++) {
+            pl.tracks[i] = markDownloaded(pl.tracks[i]);
+          }
+        }
+        if (_ephemeralPlayingSong?.id == song.id) {
+          _ephemeralPlayingSong = markDownloaded(_ephemeralPlayingSong!);
+        }
+      });
       _persistState();
       _showStatusToast('下载完成：${savedPath.split(RegExp(r'[/\\]')).last}');
     } catch (e) {
@@ -892,8 +1393,237 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     }
   }
 
+  /// 构建播放界面列表抽屉可用的全部歌单 / 收藏夹 / 第三方平台 / 曲库源条目
+  List<({String key, String label, int count, IconData icon, Color color})>
+      _buildAvailablePlaylistSourceEntries() {
+    final entries = <({String key, String label, int count, IconData icon, Color color})>[
+      (
+        key: 'fav',
+        label: '收藏夹',
+        count: _resolveSongsForLibraryKey('fav').length,
+        icon: Icons.favorite_rounded,
+        color: const Color(0xFFFF5C8A),
+      ),
+    ];
+
+    for (final pl in _settings.customPlaylists) {
+      entries.add((
+        key: 'pl:${pl.id}',
+        label: pl.name,
+        count: pl.tracks.length,
+        icon: Icons.queue_music_rounded,
+        color: const Color(0xFF3BF58A),
+      ));
+    }
+
+    for (final p in _settings.platforms) {
+      final key = 'plat:${p.id}';
+      final cnt = _libraryCatalog[key]?.length ?? (p.isConnected ? p.importedCount : 0);
+      if (p.isConnected || cnt > 0 || _settings.isLibraryKeySelected(key)) {
+        entries.add((
+          key: key,
+          label: p.name,
+          count: cnt,
+          icon: Icons.cloud_done_rounded,
+          color: p.brandColor,
+        ));
+      }
+    }
+
+    for (final src in _settings.librarySources) {
+      final key = 'src:${src.id}';
+      final cnt = _libraryCatalog[key]?.length ?? src.trackCount;
+      entries.add((
+        key: key,
+        label: src.name,
+        count: cnt,
+        icon: src.type == LibrarySourceType.localPath
+            ? Icons.folder_special_rounded
+            : Icons.dns_rounded,
+        color: const Color(0xFF38BDF8),
+      ));
+    }
+    return entries;
+  }
+
+  Future<void> _openPlaylistMultiCombineDialog(
+    BuildContext parentCtx,
+    VoidCallback onOuterRefresh,
+  ) async {
+    await showModalBottomSheet<void>(
+      context: parentCtx,
+      backgroundColor: const Color(0xFA102033),
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
+      ),
+      builder: (mctx) => StatefulBuilder(
+        builder: (mctx, setModalState) {
+          final entries = _buildAvailablePlaylistSourceEntries();
+          final activeKeys = _settings.activeLibraryKeys;
+
+          void applyKeys(List<String> next) {
+            _updateActiveLibraryKeys(next, showToast: false);
+            setModalState(() {});
+            onOuterRefresh();
+          }
+
+          return SafeArea(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(mctx).height * 0.74),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(18, 14, 18, 16),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(Icons.layers_rounded, color: Color(0xFF3BF58A), size: 20),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            '歌单与多平台曲库组合 (${activeKeys.length} 项已选)',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 16,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: () {
+                            final nonEmpty = entries
+                                .where((e) => e.count > 0)
+                                .map((e) => e.key)
+                                .toList();
+                            applyKeys(nonEmpty.isNotEmpty ? nonEmpty : [entries.first.key]);
+                          },
+                          child: const Text(
+                            '全选有歌库',
+                            style: TextStyle(
+                              color: Color(0xFF3BF58A),
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const Text(
+                      '可自由勾选收藏夹、多个自定义歌单、多个第三方平台及本地/NAS曲库组合显示；点击右侧「仅看」则单独显示该项',
+                      style: TextStyle(color: Colors.white60, fontSize: 11.5, height: 1.35),
+                    ),
+                    const SizedBox(height: 10),
+                    Flexible(
+                      child: ListView.builder(
+                        shrinkWrap: true,
+                        itemCount: entries.length,
+                        itemBuilder: (context, idx) {
+                          final item = entries[idx];
+                          final checked = activeKeys.contains(item.key);
+                          return InkWell(
+                            borderRadius: BorderRadius.circular(12),
+                            onTap: () {
+                              HapticFeedback.selectionClick();
+                              final next = List<String>.from(activeKeys);
+                              if (checked) {
+                                next.remove(item.key);
+                              } else {
+                                next.add(item.key);
+                              }
+                              applyKeys(next);
+                            },
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 3),
+                              child: Row(
+                                children: [
+                                  Checkbox(
+                                    value: checked,
+                                    activeColor: const Color(0xFF00C83C),
+                                    checkColor: Colors.white,
+                                    side: const BorderSide(color: Colors.white54),
+                                    visualDensity: VisualDensity.compact,
+                                    onChanged: (_) {
+                                      HapticFeedback.selectionClick();
+                                      final next = List<String>.from(activeKeys);
+                                      if (checked) {
+                                        next.remove(item.key);
+                                      } else {
+                                        next.add(item.key);
+                                      }
+                                      applyKeys(next);
+                                    },
+                                  ),
+                                  Icon(item.icon, color: item.color, size: 19),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Text(
+                                      '${item.label} (${item.count} 首)',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: checked ? const Color(0xFF3BF58A) : Colors.white,
+                                        fontSize: 13.5,
+                                        fontWeight: checked ? FontWeight.w700 : FontWeight.w500,
+                                      ),
+                                    ),
+                                  ),
+                                  TextButton(
+                                    style: TextButton.styleFrom(
+                                      foregroundColor: const Color(0xFF3BF58A),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                        vertical: 4,
+                                      ),
+                                      minimumSize: Size.zero,
+                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                    ),
+                                    onPressed: () {
+                                      HapticFeedback.selectionClick();
+                                      applyKeys([item.key]);
+                                      Navigator.of(mctx).pop();
+                                    },
+                                    child: const Text(
+                                      '仅看',
+                                      style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton(
+                        style: FilledButton.styleFrom(backgroundColor: const Color(0xFF00C83C)),
+                        onPressed: () => Navigator.of(mctx).pop(),
+                        child: Text(
+                          '确定（组合共 ${_playlist.length} 首曲目）',
+                          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   void _openPlaylistSheet() {
     setState(() => _isModalSheetOpen = true);
+    final ScrollController listScrollCtrl = ScrollController();
+    const double rowExtent = 64.0;
+    bool didAutoCenter = false;
+
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -902,183 +1632,435 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
         borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
       ),
       builder: (ctx) {
-        final sheetHeight = (MediaQuery.sizeOf(ctx).height * 0.68).clamp(340.0, 660.0);
-        final current = _currentSong;
-        return SizedBox(
-          height: sheetHeight,
-          child: SafeArea(
-            top: false,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(20, 14, 16, 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Center(
-                    child: Container(
-                      width: 40,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: Colors.white24,
-                        borderRadius: BorderRadius.circular(2),
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            final sheetHeight = (MediaQuery.sizeOf(ctx).height * 0.74).clamp(380.0, 720.0);
+            final current = _currentSong;
+            final sourceEntries = _buildAvailablePlaylistSourceEntries();
+            final activeKeys = _settings.activeLibraryKeys;
+            final multiMode = _settings.playlistMultiCombineMode;
+            final int playingIdxInList = current == null
+                ? -1
+                : _playlist.indexWhere((s) => s.id == current.id);
+
+            return SizedBox(
+              height: sheetHeight,
+              child: SafeArea(
+                top: false,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 14, 16, 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Center(
+                        child: Container(
+                          width: 40,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: Colors.white24,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
                       ),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  Text(
-                    '享乐 · 播放列表 (${_playlist.length})',
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 17,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  if (current != null) ...[
-                    const SizedBox(height: 6),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.08),
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
-                      ),
-                      child: Row(
+                      const SizedBox(height: 10),
+                      Row(
                         children: [
-                          const Icon(Icons.dns_outlined, color: Color(0xFF3BF58A), size: 15),
-                          const SizedBox(width: 6),
                           Expanded(
                             child: Text(
-                              '当前播放来源：${describeSongSource(current, _settings)}',
+                              '享乐 · 播放列表 (${_playlist.length})',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
-                                color: Colors.white70,
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w500,
+                                color: Colors.white,
+                                fontSize: 17,
+                                fontWeight: FontWeight.w700,
                               ),
+                            ),
+                          ),
+                          TextButton.icon(
+                            style: TextButton.styleFrom(
+                              foregroundColor: const Color(0xFF3BF58A),
+                              backgroundColor: const Color(0xFF00C83C).withValues(alpha: 0.16),
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              shape: const StadiumBorder(),
+                            ),
+                            onPressed: () => _openPlaylistMultiCombineDialog(
+                              ctx,
+                              () {
+                                if (ctx.mounted) setSheetState(() {});
+                              },
+                            ),
+                            icon: const Icon(Icons.layers_rounded, size: 15),
+                            label: Text(
+                              activeKeys.length > 1
+                                  ? '多库组合(${activeKeys.length})'
+                                  : '组合曲库',
+                              style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
                             ),
                           ),
                         ],
                       ),
-                    ),
-                  ],
-                  const SizedBox(height: 8),
-                  if (_playlist.isEmpty)
-                    Expanded(
-                      child: Center(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
+                      const SizedBox(height: 8),
+
+                      // 收藏夹 / 自定义歌单 / 第三方平台 / 曲库源 快捷单选或多选组合胶囊栏
+                      SizedBox(
+                        height: 32,
+                        child: ListView(
+                          scrollDirection: Axis.horizontal,
+                          physics: const BouncingScrollPhysics(),
                           children: [
-                            const Icon(Icons.queue_music_rounded, color: Colors.white38, size: 40),
-                            const SizedBox(height: 10),
-                            const Text(
-                              '播放列表为空',
-                              style: TextStyle(color: Colors.white70, fontSize: 15),
-                            ),
-                            const SizedBox(height: 6),
-                            const Text(
-                              '请前往设置中心添加曲库源或导入第三方平台歌单',
-                              style: TextStyle(color: Colors.white54, fontSize: 12),
-                            ),
-                            const SizedBox(height: 14),
-                            FilledButton.icon(
-                              style: FilledButton.styleFrom(
-                                backgroundColor: const Color(0xFF00C83C),
-                                foregroundColor: Colors.white,
+                            // 模式切换胶囊：多选组合 ↔ 单选切换
+                            Padding(
+                              padding: const EdgeInsets.only(right: 6),
+                              child: GestureDetector(
+                                onTap: () {
+                                  HapticFeedback.selectionClick();
+                                  setState(() {
+                                    _settings.playlistMultiCombineMode = !multiMode;
+                                  });
+                                  setSheetState(() {});
+                                  _persistState();
+                                },
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 9),
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    color: Colors.white.withValues(alpha: 0.12),
+                                    borderRadius: BorderRadius.circular(999),
+                                    border: Border.all(
+                                      color: const Color(0xFF3BF58A).withValues(alpha: 0.45),
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        multiMode
+                                            ? Icons.checklist_rounded
+                                            : Icons.radio_button_checked_rounded,
+                                        size: 13,
+                                        color: const Color(0xFF3BF58A),
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        multiMode ? '多选组合' : '单选切换',
+                                        style: const TextStyle(
+                                          color: Color(0xFF3BF58A),
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
                               ),
-                              onPressed: () {
-                                Navigator.of(ctx).pop();
-                                _openSettingsSheet();
-                              },
-                              icon: const Icon(Icons.add_circle_outline_rounded, size: 18),
-                              label: const Text('前往导入曲库'),
                             ),
+                            ...sourceEntries.map((entry) {
+                              final isSelected = activeKeys.contains(entry.key);
+                              return Padding(
+                                padding: const EdgeInsets.only(right: 6),
+                                child: GestureDetector(
+                                  onTap: () {
+                                    HapticFeedback.selectionClick();
+                                    List<String> next;
+                                    if (multiMode) {
+                                      next = List<String>.from(activeKeys);
+                                      if (isSelected) {
+                                        next.remove(entry.key);
+                                      } else {
+                                        next.add(entry.key);
+                                      }
+                                    } else {
+                                      next = [entry.key];
+                                    }
+                                    _updateActiveLibraryKeys(next, showToast: false);
+                                    setSheetState(() {});
+                                  },
+                                  onLongPress: () {
+                                    // 长按任意胶囊快捷单独显示该收藏夹/歌单/曲库
+                                    HapticFeedback.mediumImpact();
+                                    _updateActiveLibraryKeys([entry.key], showToast: false);
+                                    setSheetState(() {});
+                                  },
+                                  child: AnimatedContainer(
+                                    duration: const Duration(milliseconds: 160),
+                                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                                    alignment: Alignment.center,
+                                    decoration: BoxDecoration(
+                                      color: isSelected
+                                          ? const Color(0xFF00C83C)
+                                          : Colors.white.withValues(alpha: 0.08),
+                                      borderRadius: BorderRadius.circular(999),
+                                      border: Border.all(
+                                        color: isSelected
+                                            ? const Color(0xFF3BF58A)
+                                            : Colors.white.withValues(alpha: 0.16),
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          isSelected ? Icons.check_rounded : entry.icon,
+                                          size: 13,
+                                          color: isSelected ? Colors.white : entry.color,
+                                        ),
+                                        const SizedBox(width: 4),
+                                        Text(
+                                          '${entry.label} (${entry.count})',
+                                          style: TextStyle(
+                                            color: isSelected ? Colors.white : Colors.white70,
+                                            fontSize: 11.5,
+                                            fontWeight:
+                                                isSelected ? FontWeight.w700 : FontWeight.w500,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              );
+                            }),
                           ],
                         ),
                       ),
-                    )
-                  else
-                    Expanded(
-                      child: ListView.builder(
-                        physics: const BouncingScrollPhysics(),
-                        itemCount: _playlist.length,
-                        itemBuilder: (context, i) {
-                          final song = _playlist[i];
-                          final selected = i == _songIndex;
-                          final srcTag = shortSongSourceTag(song, _settings);
-                          final fmtLabel = (song.formatCode != null && song.formatCode != srcTag)
-                              ? song.formatCode!
-                              : song.quality.badgeLabel;
-                          return ListTile(
-                            contentPadding: EdgeInsets.zero,
-                            leading: Icon(
-                              selected ? Icons.equalizer_rounded : Icons.music_note_rounded,
-                              color: selected ? const Color(0xFF00E03C) : Colors.white54,
-                            ),
-                            title: Text(
-                              song.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: selected ? const Color(0xFF3BF58A) : Colors.white,
-                                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+
+                      if (current != null) ...[
+                        const SizedBox(height: 8),
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.08),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(Icons.dns_outlined, color: Color(0xFF3BF58A), size: 15),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  '当前播放来源：${describeSongSource(current, _settings)}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: Colors.white70,
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
                               ),
-                            ),
-                            subtitle: Text(
-                              '${song.artist} · $fmtLabel · $srcTag',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(color: Colors.white60, fontSize: 11.5),
-                            ),
-                            trailing: Row(
+                            ],
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 8),
+                      if (_playlist.isEmpty)
+                        Expanded(
+                          child: Center(
+                            child: Column(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Text(
-                                  MockMusicData.formatTrackDuration(song),
-                                  style: const TextStyle(color: Colors.white54, fontSize: 11.5),
+                                const Icon(
+                                  Icons.queue_music_rounded,
+                                  color: Colors.white38,
+                                  size: 40,
                                 ),
-                                const SizedBox(width: 2),
-                                IconButton(
-                                  tooltip: '下载此曲目',
-                                  padding: EdgeInsets.zero,
-                                  constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
-                                  onPressed: () {
-                                    unawaited(_triggerSongDownload(song, dialogContext: ctx));
-                                  },
-                                  icon: const Icon(
-                                    Icons.download_rounded,
-                                    color: Color(0xFF3BF58A),
-                                    size: 19,
+                                const SizedBox(height: 10),
+                                Text(
+                                  activeKeys.isEmpty ? '暂未勾选任何歌单或曲库' : '当前所选歌单/曲库为空',
+                                  style: const TextStyle(color: Colors.white70, fontSize: 15),
+                                ),
+                                const SizedBox(height: 6),
+                                const Text(
+                                  '可点击上方「收藏夹 / 歌单 / 平台」胶囊勾选组合，或前往设置导入曲库',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(color: Colors.white54, fontSize: 12),
+                                ),
+                                const SizedBox(height: 14),
+                                FilledButton.icon(
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: const Color(0xFF00C83C),
+                                    foregroundColor: Colors.white,
                                   ),
+                                  onPressed: () {
+                                    Navigator.of(ctx).pop();
+                                    _openSettingsSheet();
+                                  },
+                                  icon: const Icon(Icons.add_circle_outline_rounded, size: 18),
+                                  label: const Text('前往导入曲库'),
                                 ),
                               ],
                             ),
-                            onTap: () {
-                              Navigator.of(ctx).pop();
-                              setState(() {
-                                _songIndex = i;
-                                _currentPosition = Duration.zero;
-                                _currentQuality = song.quality;
-                                _activeLyricIndex = 0;
-                                _isPlaying = true;
-                                _recordRecentlyPlayed(song);
-                              });
-                              _scrollLyricsToIndex(0, animated: false);
-                              _persistState();
-                              _refreshMoodAndPaletteForCurrentSong();
-                              unawaited(_loadAndPlaySong(song, autoPlay: true));
+                          ),
+                        )
+                      else
+                        Expanded(
+                          child: LayoutBuilder(
+                            builder: (context, listBox) {
+                              if (!didAutoCenter && playingIdxInList >= 0) {
+                                didAutoCenter = true;
+                                WidgetsBinding.instance.addPostFrameCallback((_) {
+                                  if (listScrollCtrl.hasClients) {
+                                    final double target = playingIdxInList * rowExtent -
+                                        (listBox.maxHeight - rowExtent) * 0.5;
+                                    listScrollCtrl.jumpTo(
+                                      target.clamp(0.0, listScrollCtrl.position.maxScrollExtent),
+                                    );
+                                  }
+                                });
+                              }
+                              return ListView.builder(
+                                controller: listScrollCtrl,
+                                itemExtent: rowExtent,
+                                physics: const BouncingScrollPhysics(),
+                                itemCount: _playlist.length,
+                                itemBuilder: (context, i) {
+                                  final song = _playlist[i];
+                                  final selected = current?.id == song.id;
+                                  final isFav = _favoriteSongIds.contains(song.id);
+                                  final srcTag = shortSongSourceTag(song, _settings);
+                                  final fmtLabel =
+                                      (song.formatCode != null && song.formatCode != srcTag)
+                                          ? song.formatCode!
+                                          : song.quality.badgeLabel;
+                                  final showUndownloaded =
+                                      _settings.shouldShowLocalUndownloadedFor(song);
+                                  return ListTile(
+                                    contentPadding: EdgeInsets.zero,
+                                    leading: Icon(
+                                      selected
+                                          ? Icons.equalizer_rounded
+                                          : Icons.music_note_rounded,
+                                      color:
+                                          selected ? const Color(0xFF00E03C) : Colors.white54,
+                                    ),
+                                    title: Row(
+                                      children: [
+                                        Flexible(
+                                          child: Text(
+                                            song.title,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              color: selected
+                                                  ? const Color(0xFF3BF58A)
+                                                  : Colors.white,
+                                              fontWeight:
+                                                  selected ? FontWeight.w700 : FontWeight.w500,
+                                            ),
+                                          ),
+                                        ),
+                                        if (isFav) ...[
+                                          const SizedBox(width: 5),
+                                          const Icon(
+                                            Icons.favorite_rounded,
+                                            color: Color(0xFFFF5C8A),
+                                            size: 13,
+                                          ),
+                                        ],
+                                        if (showUndownloaded) ...[
+                                          const SizedBox(width: 6),
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 6,
+                                              vertical: 1.5,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color: const Color(0xFFF59E0B)
+                                                  .withValues(alpha: 0.22),
+                                              borderRadius: BorderRadius.circular(6),
+                                              border: Border.all(
+                                                color: const Color(0xFFFBBF24)
+                                                    .withValues(alpha: 0.65),
+                                              ),
+                                            ),
+                                            child: const Text(
+                                              '未下载到本地',
+                                              style: TextStyle(
+                                                color: Color(0xFFFCD34D),
+                                                fontSize: 10,
+                                                fontWeight: FontWeight.w700,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                    subtitle: Text(
+                                      '${song.artist} · $fmtLabel · $srcTag',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: Colors.white60,
+                                        fontSize: 11.5,
+                                      ),
+                                    ),
+                                    trailing: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          MockMusicData.formatTrackDuration(song),
+                                          style: const TextStyle(
+                                            color: Colors.white54,
+                                            fontSize: 11.5,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 2),
+                                        IconButton(
+                                          tooltip: '下载此曲目',
+                                          padding: EdgeInsets.zero,
+                                          constraints: const BoxConstraints(
+                                            minWidth: 34,
+                                            minHeight: 34,
+                                          ),
+                                          onPressed: () async {
+                                            await _triggerSongDownload(song, dialogContext: ctx);
+                                            if (ctx.mounted) setSheetState(() {});
+                                          },
+                                          icon: const Icon(
+                                            Icons.download_rounded,
+                                            color: Color(0xFF3BF58A),
+                                            size: 19,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    onTap: () {
+                                      setState(() {
+                                        _ephemeralPlayingSong = null;
+                                        _songIndex = i;
+                                        _currentPosition = Duration.zero;
+                                        _currentQuality = song.quality;
+                                        _activeLyricIndex = 0;
+                                        _isPlaying = true;
+                                        _recordRecentlyPlayed(song);
+                                      });
+                                      setSheetState(() {});
+                                      _scrollLyricsToIndex(0, animated: false);
+                                      _persistState();
+                                      _refreshMoodAndPaletteForCurrentSong();
+                                      unawaited(_loadAndPlaySong(song, autoPlay: true));
+                                    },
+                                  );
+                                },
+                              );
                             },
-                          );
-                        },
-                      ),
-                    ),
-                ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
               ),
-            ),
-          ),
+            );
+          },
         );
       },
     ).whenComplete(() {
+      listScrollCtrl.dispose();
       if (mounted) setState(() => _isModalSheetOpen = false);
     });
   }
@@ -1092,15 +2074,26 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
       builder: (ctx) => ProfileSheet(
         settings: _settings,
         playlist: _playlist,
+        libraryCatalog: _libraryCatalog,
+        favoriteSongsCatalog: _favoriteSongsCatalog,
         recentlyPlayed: _recentlyPlayed,
         favoriteSongIds: _favoriteSongIds,
+        initialPlayingSongId: _currentSong?.id,
         onPlaySong: _playSpecificSong,
+        onSwitchActiveLibrary: _switchActiveLibrary,
+        onUpdateActiveLibraryKeys: _updateActiveLibraryKeys,
         onToggleFavoriteById: (songId) {
           setState(() {
             if (_favoriteSongIds.contains(songId)) {
               _favoriteSongIds.remove(songId);
+              _favoriteSongsCatalog.removeWhere((s) => s.id == songId);
             } else {
               _favoriteSongIds.add(songId);
+              final found = _collectAllKnownSongs().where((s) => s.id == songId).firstOrNull;
+              if (found != null) _rememberFavoriteSongObject(found);
+            }
+            if (_settings.isLibraryKeySelected('fav')) {
+              _refreshActivePlaylistInPlace();
             }
           });
           _persistState();
@@ -1110,18 +2103,26 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
           _persistState();
         },
         onSettingsChanged: () {
-          setState(() {});
+          setState(() {
+            _refreshActivePlaylistInPlace();
+          });
           _persistState();
         },
         onOpenSettings: _openSettingsSheet,
         onDownloadSong: (song, dialogCtx) =>
             _triggerSongDownload(song, dialogContext: dialogCtx),
-        onRemoveSongs: (ids) {
+        onRemovePlatformSongs: (platformId) {
+          final key = 'plat:$platformId';
           setState(() {
-            final current = _currentSong;
-            _playlist.removeWhere((s) => ids.contains(s.id));
-            final idx = current == null ? -1 : _playlist.indexWhere((s) => s.id == current.id);
-            _songIndex = idx >= 0 ? idx : 0;
+            _libraryCatalog.remove(key);
+            if (_settings.isLibraryKeySelected(key)) {
+              final remaining = List<String>.from(_settings.activeLibraryKeys)..remove(key);
+              if (remaining.isEmpty) remaining.add('src:src_local_default');
+              _settings.activeLibraryKeys
+                ..clear()
+                ..addAll(remaining);
+              _refreshActivePlaylistInPlace();
+            }
           });
           _persistState();
         },
@@ -1138,6 +2139,10 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
         favoriteSongIds: Set<String>.from(_favoriteSongIds),
         loopMode: _loopMode,
         songIndex: _songIndex,
+        libraryCatalog: {
+          for (final e in _libraryCatalog.entries) e.key: List<SongInfo>.from(e.value),
+        },
+        favoriteSongs: List<SongInfo>.from(_favoriteSongsCatalog),
       );
 
   Future<void> _applyRestoredAppState(PersistedAppState restored) async {
@@ -1150,6 +2155,15 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     if (!mounted) return;
     setState(() {
       _settings = restored.settings;
+      _ephemeralPlayingSong = null;
+      _libraryCatalog
+        ..clear()
+        ..addAll({
+          for (final e in restored.libraryCatalog.entries) e.key: List<SongInfo>.from(e.value),
+        });
+      _favoriteSongsCatalog
+        ..clear()
+        ..addAll(restored.favoriteSongs);
       _playlist
         ..clear()
         ..addAll(restored.playlist);
@@ -1178,6 +2192,48 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     );
   }
 
+  /// 右下角（或镜像左下角）微笑设置区：单击进入设置，双击弹出自定义音源搜索界面
+  void _handleSmileCornerTap() {
+    final now = DateTime.now();
+    if (_lastSmileTapAt != null && now.difference(_lastSmileTapAt!).inMilliseconds <= 260) {
+      _smileSingleTapTimer?.cancel();
+      _lastSmileTapAt = null;
+      HapticFeedback.mediumImpact();
+      _openCustomSourceSearchSheet();
+      return;
+    }
+    _lastSmileTapAt = now;
+    _smileSingleTapTimer?.cancel();
+    _smileSingleTapTimer = Timer(const Duration(milliseconds: 240), () {
+      _lastSmileTapAt = null;
+      if (mounted && !_isModalSheetOpen) {
+        _openSettingsSheet();
+      }
+    });
+  }
+
+  void _openCustomSourceSearchSheet() {
+    setState(() => _isModalSheetOpen = true);
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => CustomSourceSearchSheet(
+        settings: _settings,
+        libraryCatalog: _libraryCatalog,
+        favoriteSongIds: _favoriteSongIds,
+        initialPlayingSongId: _currentSong?.id,
+        onPlayEphemeralSong: _playEphemeralSearchSong,
+        onAddSongToTarget: _addSearchSongToTarget,
+        onDownloadSong: (song, dialogCtx) =>
+            _triggerSongDownload(song, dialogContext: dialogCtx),
+        onOpenSettings: _openSettingsSheet,
+      ),
+    ).whenComplete(() {
+      if (mounted) setState(() => _isModalSheetOpen = false);
+    });
+  }
+
   void _openSettingsSheet() {
     setState(() => _isModalSheetOpen = true);
     showModalBottomSheet<void>(
@@ -1187,6 +2243,30 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
       builder: (ctx) => SettingsSheet(
         settings: _settings,
         currentSong: _currentSong,
+        favoriteSongIds: _favoriteSongIds,
+        getPlatformSongs: (pid) =>
+            List<SongInfo>.unmodifiable(_libraryCatalog['plat:$pid'] ?? const <SongInfo>[]),
+        onSwitchActiveLibrary: _switchActiveLibrary,
+        onToggleFavoriteById: (songId) {
+          setState(() {
+            if (_favoriteSongIds.contains(songId)) {
+              _favoriteSongIds.remove(songId);
+              _favoriteSongsCatalog.removeWhere((s) => s.id == songId);
+            } else {
+              _favoriteSongIds.add(songId);
+              for (final list in _libraryCatalog.values) {
+                final hit = list.where((s) => s.id == songId).firstOrNull;
+                if (hit != null) {
+                  _rememberFavoriteSongObject(hit);
+                  break;
+                }
+              }
+            }
+          });
+          _persistState();
+        },
+        onDownloadSong: (song, dialogCtx) =>
+            _triggerSongDownload(song, dialogContext: dialogCtx),
         onSettingsChanged: () {
           setState(() {
             _currentQuality = _settings.audio.defaultQuality;
@@ -1195,56 +2275,69 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
           _persistState();
         },
         onSourceSongsScanned: (source, songs, message) {
-          final wasEmpty = _playlist.isEmpty;
+          final key = 'src:${source.id}';
+          final prevOnline = (_libraryCatalog[key] ?? const <SongInfo>[])
+              .where((s) => s.isSwitchableOnlineTrack)
+              .toList();
+          final ids = <String>{for (final s in songs) s.id};
+          final merged = <SongInfo>[
+            ...songs,
+            ...prevOnline.where((s) => ids.add(s.id)),
+          ];
           setState(() {
-            _playlist.removeWhere((s) => s.sourceId == source.id);
-            _playlist.addAll(songs);
-            if (_playlist.isEmpty) {
-              _songIndex = 0;
-            } else if (wasEmpty || _songIndex >= _playlist.length) {
-              _songIndex = 0;
-              _currentPosition = Duration.zero;
-              _activeLyricIndex = 0;
+            for (final s in _settings.librarySources) {
+              s.enabled = s.id == source.id;
             }
+            source.trackCount = merged.length;
+            _libraryCatalog[key] = merged;
+            _settings.activeLibraryKey = key;
+            _ephemeralPlayingSong = null;
+            // 切换为该曲库源：只清空当前播放列表中的旧曲库歌曲，不删除任何本地或远程文件与其他曲库记录
+            _playlist
+              ..clear()
+              ..addAll(merged);
+            _songIndex = 0;
+            _currentPosition = Duration.zero;
+            _activeLyricIndex = 0;
           });
           _persistState();
           _refreshMoodAndPaletteForCurrentSong();
-          if (wasEmpty && _playlist.isNotEmpty) {
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              _scrollLyricsToIndex(0, animated: false);
-            });
-          }
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _scrollLyricsToIndex(0, animated: false);
+          });
           _showStatusToast(message);
         },
         onPlatformSongsImported: (songs, platform) {
-          final wasEmpty = _playlist.isEmpty;
-          // 按 id 去重合并（重复导入同一歌单不会产生重复曲目）
-          final existing = <String>{for (final s in _playlist) s.id};
+          final key = 'plat:${platform.id}';
+          final prevList = _libraryCatalog[key] ?? const <SongInfo>[];
+          final existing = <String>{for (final s in prevList) s.id};
           final fresh = songs.where((s) => existing.add(s.id)).toList(growable: false);
+          final merged = <SongInfo>[...prevList, ...fresh];
           setState(() {
-            _playlist.addAll(fresh);
-            if (wasEmpty && _playlist.isNotEmpty) {
-              _songIndex = 0;
-              _currentPosition = Duration.zero;
-              _activeLyricIndex = 0;
-            }
+            _libraryCatalog[key] = merged;
+            // 导入第三方平台歌单后自动将「我的 → 当前正在使用的曲库」切换为该第三方平台曲库，并清空播放列表中的旧曲库列表加载该平台曲目
+            _settings.activeLibraryKey = key;
+            _ephemeralPlayingSong = null;
+            _playlist
+              ..clear()
+              ..addAll(merged);
+            _songIndex = 0;
+            _currentPosition = Duration.zero;
+            _activeLyricIndex = 0;
           });
           _persistState();
           _refreshMoodAndPaletteForCurrentSong();
-          if (wasEmpty && _playlist.isNotEmpty) {
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              _scrollLyricsToIndex(0, animated: false);
-            });
-          }
-          final platformTotal =
-              _playlist.where((s) => s.importPlatformId == platform.id).length;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _scrollLyricsToIndex(0, animated: false);
+          });
+          final platformTotal = merged.length;
           _showStatusToast(
-            '已导入 ${songs.length} 首（新增 ${fresh.length} 首），${platform.name}共 $platformTotal 首',
+            '已切换至${platform.name}曲库：导入 ${songs.length} 首（新增 ${fresh.length} 首，共 $platformTotal 首）',
           );
           return platformTotal;
         },
         onPlayOnlineSong: (song) {
-          Navigator.of(ctx).pop();
+          // 在设置页点击播放/试听歌曲后一直停留在当前列表页面，绝不跳回播放主界面
           _playSpecificSong(song);
         },
         onCaptureAppState: _captureCurrentAppState,
@@ -1920,35 +3013,33 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
                     final int displayIndex = _isDraggingLyrics
                         ? (_previewLyricIndex ?? _activeLyricIndex)
                         : _activeLyricIndex;
+                    final Duration previewTimestamp = (_isDraggingLyrics &&
+                            _previewLyricIndex != null &&
+                            _previewLyricIndex! >= 0 &&
+                            _previewLyricIndex! < activeSong.lyrics.length)
+                        ? activeSong.lyrics[_previewLyricIndex!].timestamp
+                        : _currentPosition;
 
-                    void commitLyricDragSeek() {
+                    void finishLongPressLyricSeek() {
                       if (!_isDraggingLyrics) return;
                       final int maxIdx = activeSong.lyrics.length - 1;
-                      final int targetIdx = (_previewLyricIndex ??
-                              (_lyricsController.hasClients && _lyricItemExtent > 0
-                                  ? (_lyricsController.offset / _lyricItemExtent).round()
-                                  : _activeLyricIndex))
-                          .clamp(0, maxIdx);
+                      final int targetIdx =
+                          (_previewLyricIndex ?? _lyricLongPressStartIndex).clamp(0, maxIdx);
                       final Duration targetPos = activeSong.lyrics[targetIdx].timestamp;
+
+                      // 若松手时进度仍停留在开始长按拖动时的原进度，则不做任何进度切换与音量过渡效果
+                      final bool unchanged = targetIdx == _lyricLongPressStartIndex ||
+                          (targetPos - _lyricLongPressStartSongPos).abs() <
+                              const Duration(milliseconds: 120);
                       setState(() {
                         _isDraggingLyrics = false;
                         _previewLyricIndex = null;
-                        _currentPosition = targetPos;
-                        _activeLyricIndex = targetIdx;
                       });
-                      if (_hasRealAudioSource && _loadedSongId == activeSong.id) {
-                        unawaited(_performAudioSeek(targetPos));
-                      } else if ((activeSong.fileUri != null && activeSong.fileUri!.isNotEmpty) ||
-                          activeSong.isSwitchableOnlineTrack) {
-                        unawaited(_loadAndPlaySong(
-                          activeSong,
-                          autoPlay: _isPlaying,
-                          resumePosition: targetPos,
-                        ));
+                      if (unchanged) {
+                        _scrollLyricsToIndex(_activeLyricIndex, animated: true);
+                        return;
                       }
-                      WidgetsBinding.instance.addPostFrameCallback((_) {
-                        if (mounted) _scrollLyricsToIndex(targetIdx, animated: true);
-                      });
+                      unawaited(_seekWithVolumeCrossFade(activeSong, targetPos, targetIdx));
                     }
 
                     return Align(
@@ -1958,21 +3049,46 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
                         child: Stack(
                           alignment: Alignment.center,
                           children: [
-                            Listener(
-                              behavior: HitTestBehavior.translucent,
-                              onPointerDown: (_) => _isPointerOnLyrics = true,
-                              onPointerUp: (_) {
-                                _isPointerOnLyrics = false;
-                                if (_isDraggingLyrics &&
-                                    _lyricsController.hasClients &&
-                                    !_lyricsController.position.isScrollingNotifier.value) {
-                                  commitLyricDragSeek();
+                            // 歌词区域：点击/短触无任何事件，仅支持长按滑动后松手触发音量渐变切换进度
+                            GestureDetector(
+                              key: const ValueKey('lyrics_long_press_detector'),
+                              behavior: HitTestBehavior.opaque,
+                              onLongPressStart: (details) {
+                                HapticFeedback.mediumImpact();
+                                _lyricLongPressStartIndex = _activeLyricIndex;
+                                _lyricLongPressStartSongPos = _currentPosition;
+                                _lyricLongPressStartGlobalY = details.globalPosition.dy;
+                                _lyricLongPressStartScrollOffset = _lyricsController.hasClients
+                                    ? _lyricsController.offset
+                                    : (_activeLyricIndex * itemExtent);
+                                setState(() {
+                                  _isDraggingLyrics = true;
+                                  _previewLyricIndex = _activeLyricIndex;
+                                });
+                              },
+                              onLongPressMoveUpdate: (details) {
+                                if (!_isDraggingLyrics ||
+                                    !_lyricsController.hasClients ||
+                                    _lyricItemExtent <= 0) {
+                                  return;
+                                }
+                                final double dy =
+                                    details.globalPosition.dy - _lyricLongPressStartGlobalY;
+                                final double nextOffset = (_lyricLongPressStartScrollOffset - dy)
+                                    .clamp(0.0, _lyricsController.position.maxScrollExtent);
+                                _lyricsController.jumpTo(nextOffset);
+                                final int maxIdx = activeSong.lyrics.length - 1;
+                                final int candidate =
+                                    (nextOffset / _lyricItemExtent).round().clamp(0, maxIdx);
+                                if (candidate != _previewLyricIndex) {
+                                  HapticFeedback.selectionClick();
+                                  setState(() {
+                                    _previewLyricIndex = candidate;
+                                  });
                                 }
                               },
-                              onPointerCancel: (_) {
-                                _isPointerOnLyrics = false;
-                                if (_isDraggingLyrics) commitLyricDragSeek();
-                              },
+                              onLongPressEnd: (_) => finishLongPressLyricSeek(),
+                              onLongPressCancel: finishLongPressLyricSeek,
                               child: ShaderMask(
                                 shaderCallback: (bounds) => const LinearGradient(
                                   begin: Alignment.topCenter,
@@ -1986,55 +3102,14 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
                                   stops: [0.0, 0.12, 0.88, 1.0],
                                 ).createShader(bounds),
                                 blendMode: BlendMode.dstIn,
-                                child: NotificationListener<ScrollNotification>(
-                                  onNotification: (notification) {
-                                    if (notification is ScrollStartNotification &&
-                                        (_isPointerOnLyrics || notification.dragDetails != null)) {
-                                      if (!_isDraggingLyrics) {
-                                        setState(() {
-                                          _isDraggingLyrics = true;
-                                          _previewLyricIndex = _activeLyricIndex;
-                                        });
-                                      }
-                                    } else if (notification is ScrollUpdateNotification &&
-                                        _lyricItemExtent > 0) {
-                                      if (!_isDraggingLyrics &&
-                                          (_isPointerOnLyrics || notification.dragDetails != null)) {
-                                        _isDraggingLyrics = true;
-                                        _previewLyricIndex = _activeLyricIndex;
-                                      }
-                                      if (_isDraggingLyrics) {
-                                        final int maxIdx = activeSong.lyrics.length - 1;
-                                        final int candidate =
-                                            (_lyricsController.offset / _lyricItemExtent)
-                                                .round()
-                                                .clamp(0, maxIdx);
-                                        if (candidate != _previewLyricIndex) {
-                                          HapticFeedback.selectionClick();
-                                          setState(() {
-                                            _previewLyricIndex = candidate;
-                                            _currentPosition =
-                                                activeSong.lyrics[candidate].timestamp;
-                                          });
-                                        }
-                                      }
-                                    } else if (notification is ScrollEndNotification &&
-                                        _isDraggingLyrics &&
-                                        !_isPointerOnLyrics) {
-                                      commitLyricDragSeek();
-                                    }
-                                    return false;
-                                  },
-                                  child: ListView.builder(
-                                    key: const ValueKey('lyrics_list_view'),
-                                    controller: _lyricsController,
-                                    physics: const BouncingScrollPhysics(
-                                      parent: AlwaysScrollableScrollPhysics(),
-                                    ),
-                                    padding: EdgeInsets.symmetric(vertical: itemExtent * 2.0),
-                                    itemExtent: itemExtent,
-                                    itemCount: activeSong.lyrics.length,
-                                    itemBuilder: (context, index) {
+                                child: ListView.builder(
+                                  key: const ValueKey('lyrics_list_view'),
+                                  controller: _lyricsController,
+                                  physics: const NeverScrollableScrollPhysics(),
+                                  padding: EdgeInsets.symmetric(vertical: itemExtent * 2.0),
+                                  itemExtent: itemExtent,
+                                  itemCount: activeSong.lyrics.length,
+                                  itemBuilder: (context, index) {
                                       final line = activeSong.lyrics[index];
                                       final dist = (index - displayIndex).abs();
                                       final isCurrent = dist == 0;
@@ -2147,12 +3222,11 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
                                           ),
                                         ),
                                       );
-                                    },
-                                  ),
+                                  },
                                 ),
                               ),
                             ),
-                            // 拖动歌词预览进度时显示居中时间定位标尺
+                            // 长按滑动歌词预览进度时显示居中时间定位标尺
                             if (_isDraggingLyrics)
                               Positioned(
                                 right: 4,
@@ -2168,7 +3242,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
                                       ),
                                     ),
                                     child: Text(
-                                      MockMusicData.formatDuration(_currentPosition),
+                                      MockMusicData.formatDuration(previewTimestamp),
                                       style: const TextStyle(
                                         color: Colors.white,
                                         fontSize: 11,
@@ -2328,6 +3402,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
             palette: palette,
             isPlaying: _isPlaying,
             isMirrored: false, // 镜像由外层 Transform 统一控制，保证内部表情坐标 100% 锁定
+            role: _settings.characterRole,
           ),
     );
   }
@@ -2633,7 +3708,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
               backgroundColor: Colors.transparent,
               showElevation: false,
               semanticLabel: '设置',
-              onTap: _openSettingsSheet,
+              onTap: _handleSmileCornerTap,
               icon: const SizedBox.shrink(),
             ),
           ),

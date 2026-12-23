@@ -20,6 +20,7 @@ import 'download_confirm_dialog.dart';
 import 'lan_scanner_web.dart'
     if (dart.library.io) 'lan_scanner_io.dart';
 import 'local_directory_picker.dart';
+import 'song_list_page.dart';
 
 /// 《享乐》专业级全功能设置中心 BottomSheet。
 /// 涵盖五大专业模块：
@@ -39,6 +40,11 @@ class SettingsSheet extends StatefulWidget {
     this.onPlayOnlineSong,
     this.onCaptureAppState,
     this.onRestoreAppState,
+    this.onSwitchActiveLibrary,
+    this.getPlatformSongs,
+    this.favoriteSongIds,
+    this.onToggleFavoriteById,
+    this.onDownloadSong,
   });
 
   final PlayerSettings settings;
@@ -50,6 +56,11 @@ class SettingsSheet extends StatefulWidget {
   final ValueChanged<SongInfo>? onPlayOnlineSong;
   final PersistedAppState Function()? onCaptureAppState;
   final Future<void> Function(PersistedAppState restored)? onRestoreAppState;
+  final ValueChanged<String>? onSwitchActiveLibrary;
+  final List<SongInfo> Function(String platformId)? getPlatformSongs;
+  final Set<String>? favoriteSongIds;
+  final ValueChanged<String>? onToggleFavoriteById;
+  final Future<void> Function(SongInfo song, BuildContext dialogContext)? onDownloadSong;
 
   @override
   State<SettingsSheet> createState() => _SettingsSheetState();
@@ -554,6 +565,8 @@ class _SettingsSheetState extends State<SettingsSheet> {
         ],
         ..._settings.librarySources.map(_buildLibrarySourceCard),
         const SizedBox(height: 6),
+        _buildIpCharacterSwitchCard(),
+        const SizedBox(height: 10),
         _buildConfigBackupRestoreCard(),
         const SizedBox(height: 6),
         _infoTipCard(
@@ -561,6 +574,124 @@ class _SettingsSheetState extends State<SettingsSheet> {
           text: '支持规范连接协议：公网（WebDAV / Navidrome / Subsonic / Jellyfin / Emby + HTTPS/Token），局域网 NAS（SMB3 / SMB2 / WebDAV / NFS / DLNA），本地路径自动识别非加密无损音频。',
         ),
       ],
+    );
+  }
+
+  Widget _buildIpCharacterSwitchCard() {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: _cardBg,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: _borderSoft),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.face_retouching_natural_rounded, color: _accentGreen, size: 20),
+              SizedBox(width: 8),
+              Text(
+                '听歌陪伴 IP 角色切换',
+                style: TextStyle(color: _inkPrimary, fontSize: 15, fontWeight: FontWeight.w700),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          const Text(
+            '男孩与女孩角色均支持颈部轻微摇摆、呼吸微动及随歌曲情绪「悲·欢·离·合」连续五官变化',
+            style: TextStyle(color: _inkSecondary, fontSize: 11.5, height: 1.35),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: IpCharacterRole.values.map((role) {
+              final selected = _settings.characterRole == role;
+              final asset = role == IpCharacterRole.girl
+                  ? 'assets/images/girl_character.png'
+                  : 'assets/images/boy_character.png';
+              return Expanded(
+                child: Padding(
+                  padding: EdgeInsets.only(
+                    right: role == IpCharacterRole.boy ? 6 : 0,
+                    left: role == IpCharacterRole.girl ? 6 : 0,
+                  ),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(14),
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      _settings.characterRole = role;
+                      _notifyChanged();
+                    },
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 200),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                      decoration: BoxDecoration(
+                        color: selected
+                            ? _accentGreen.withValues(alpha: 0.10)
+                            : const Color(0xFFF6FAFD),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                          color: selected ? _accentGreen : _borderSoft,
+                          width: selected ? 1.6 : 1.0,
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          SizedBox(
+                            width: 42,
+                            height: 52,
+                            child: Image.asset(asset, fit: BoxFit.contain),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Flexible(
+                                      child: Text(
+                                        role.label,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          color: selected ? _accentGreen : _inkPrimary,
+                                          fontSize: 13.5,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
+                                    if (selected) ...[
+                                      const SizedBox(width: 4),
+                                      const Icon(
+                                        Icons.check_circle_rounded,
+                                        color: _accentGreen,
+                                        size: 15,
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  role.subtitle,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(color: _inkSecondary, fontSize: 10.5),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }).toList(),
+          ),
+        ],
+      ),
     );
   }
 
@@ -614,11 +745,33 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 ),
               ),
               const SizedBox(width: 8),
+              if (_settings.isLibraryKeySelected('src:${src.id}'))
+                Container(
+                  margin: const EdgeInsets.only(right: 6),
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: _accentGreen.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: const Text(
+                    '当前使用',
+                    style: TextStyle(
+                      color: _accentGreen,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
               Switch(
-                value: src.enabled,
+                value: _settings.isLibraryKeySelected('src:${src.id}'),
                 activeThumbColor: _accentGreen,
                 onChanged: (v) {
-                  src.enabled = v;
+                  if (v) {
+                    src.enabled = true;
+                    widget.onSwitchActiveLibrary?.call('src:${src.id}');
+                  } else {
+                    src.enabled = false;
+                  }
                   _notifyChanged();
                 },
               ),
@@ -2136,6 +2289,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
   }
 
   Widget _buildPlatformCard(ThirdPartyPlatform platform) {
+    final pSongs = widget.getPlatformSongs?.call(platform.id) ?? const <SongInfo>[];
+    final isCurrentLib = _settings.isLibraryKeySelected('plat:${platform.id}');
+    final count = pSongs.isNotEmpty ? pSongs.length : platform.importedCount;
+
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.all(14),
@@ -2143,91 +2300,165 @@ class _SettingsSheetState extends State<SettingsSheet> {
         color: _cardBg,
         borderRadius: BorderRadius.circular(18),
         border: Border.all(
-          color: platform.isConnected
-              ? platform.brandColor.withValues(alpha: 0.45)
-              : _borderSoft,
+          color: isCurrentLib
+              ? platform.brandColor.withValues(alpha: 0.75)
+              : (platform.isConnected
+                    ? platform.brandColor.withValues(alpha: 0.38)
+                    : _borderSoft),
         ),
       ),
-      child: Row(
+      child: Column(
         children: [
-          Container(
-            width: 44,
-            height: 44,
-            decoration: BoxDecoration(
-              color: platform.brandColor.withValues(alpha: 0.14),
-              borderRadius: BorderRadius.circular(14),
-            ),
-            alignment: Alignment.center,
-            child: Text(
-              platform.name.substring(0, 1),
-              style: TextStyle(
-                color: platform.brandColor,
-                fontSize: 20,
-                fontWeight: FontWeight.w800,
+          Row(
+            children: [
+              Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: platform.brandColor.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                alignment: Alignment.center,
+                child: Text(
+                  platform.name.substring(0, 1),
+                  style: TextStyle(
+                    color: platform.brandColor,
+                    fontSize: 20,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
               ),
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      platform.name,
-                      style: const TextStyle(
-                        color: _inkPrimary,
-                        fontSize: 15,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    if (platform.isConnected)
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                        decoration: BoxDecoration(
-                          color: _accentGreen.withValues(alpha: 0.14),
-                          borderRadius: BorderRadius.circular(999),
-                        ),
-                        child: Text(
-                          '已同步 ${platform.importedCount} 首',
+                    Row(
+                      children: [
+                        Text(
+                          platform.name,
                           style: const TextStyle(
-                            color: _accentGreen,
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w600,
+                            color: _inkPrimary,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
                           ),
                         ),
-                      ),
+                        const SizedBox(width: 6),
+                        if (platform.isConnected)
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: _accentGreen.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Text(
+                              '已同步 $count 首${isCurrentLib ? ' · 当前使用' : ''}',
+                              style: const TextStyle(
+                                color: _accentGreen,
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      platform.isConnected
+                          ? '账号/凭证：${platform.accountHint} · ${platform.lastSyncLabel}'
+                          : platform.supportedMethods.join(' / '),
+                      style: const TextStyle(color: _inkSecondary, fontSize: 11.5),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ],
                 ),
-                const SizedBox(height: 3),
-                Text(
-                  platform.isConnected
-                      ? '账号/凭证：${platform.accountHint} · ${platform.lastSyncLabel}'
-                      : platform.supportedMethods.join(' / '),
-                  style: const TextStyle(color: _inkSecondary, fontSize: 11.5),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+              ),
+              const SizedBox(width: 8),
+              FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: platform.isConnected ? const Color(0xFFEDF5FC) : _accentGreen,
+                  foregroundColor: platform.isConnected ? _inkPrimary : Colors.white,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  minimumSize: Size.zero,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                ),
+                onPressed: () => _openPlatformImportDialog(platform),
+                child: Text(
+                  platform.isConnected ? '重新同步' : '导入曲库',
+                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                ),
+              ),
+            ],
+          ),
+          if (platform.isConnected && pSongs.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                if (!isCurrentLib)
+                  TextButton.icon(
+                    style: TextButton.styleFrom(
+                      foregroundColor: platform.brandColor,
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: () {
+                      widget.onSwitchActiveLibrary?.call('plat:${platform.id}');
+                      _notifyChanged();
+                    },
+                    icon: const Icon(Icons.library_music_outlined, size: 15),
+                    label: const Text(
+                      '切换为当前曲库',
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                const SizedBox(width: 6),
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: _accentGreen,
+                    side: BorderSide(color: _accentGreen.withValues(alpha: 0.45)),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => SongListPage(
+                          title: '${platform.name} · 已导入歌单',
+                          subtitle: platform.accountHint,
+                          songs: pSongs,
+                          settings: _settings,
+                          favoriteSongIds: widget.favoriteSongIds ?? <String>{},
+                          brandColor: platform.brandColor,
+                          initialPlayingSongId: widget.currentSong?.id,
+                          onPlaySong: (song) {
+                            widget.onPlayOnlineSong?.call(song);
+                            if (mounted) setState(() {});
+                          },
+                          onToggleFavoriteById: (id) {
+                            widget.onToggleFavoriteById?.call(id);
+                            if (mounted) setState(() {});
+                          },
+                          onDownloadSong: (song, dctx) async {
+                            await widget.onDownloadSong?.call(song, dctx);
+                          },
+                          onChanged: _notifyChanged,
+                        ),
+                      ),
+                    );
+                  },
+                  icon: const Icon(Icons.queue_music_rounded, size: 15),
+                  label: Text(
+                    '查看歌曲列表 (${pSongs.length})',
+                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                  ),
                 ),
               ],
             ),
-          ),
-          const SizedBox(width: 8),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: platform.isConnected ? const Color(0xFFEDF5FC) : _accentGreen,
-              foregroundColor: platform.isConnected ? _inkPrimary : Colors.white,
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              minimumSize: Size.zero,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-            ),
-            onPressed: () => _openPlatformImportDialog(platform),
-            child: Text(
-              platform.isConnected ? '重新同步' : '导入曲库',
-              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-            ),
-          ),
+          ],
         ],
       ),
     );
@@ -2430,6 +2661,8 @@ class _SettingsSheetState extends State<SettingsSheet> {
           title: '歌词在线自动适配',
           subtitle: '按声纹/元数据精准匹配多词库时间轴，支持双语与实时偏移校准',
         ),
+        const SizedBox(height: 10),
+        _buildIpCharacterSwitchCard(),
         const SizedBox(height: 10),
         _cardWrapper(
           child: Column(

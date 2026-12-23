@@ -116,10 +116,21 @@ class SongInfo {
   /// 是否为支持切换音质的第三方/在线平台歌曲（本地/NAS 固定格式文件返回 false）
   bool get isSwitchableOnlineTrack => onlineSource != null && onlineSource!.isNotEmpty;
 
+  /// 在本地曲库歌单中是否尚未下载到本地磁盘（远程/NAS/平台曲库无需提示，仅本地曲库展示提示）
+  bool get isUndownloadedForLocalLibrary {
+    if (!isSwitchableOnlineTrack) {
+      final u = fileUri?.trim() ?? '';
+      return u.isEmpty || u.startsWith('http://') || u.startsWith('https://');
+    }
+    final localSaved = onlineMeta?['downloadedLocalPath']?.toString().trim() ?? '';
+    return localSaved.isEmpty;
+  }
+
   SongInfo copyWith({
     Duration? duration,
     List<LyricLine>? lyrics,
     AudioQuality? quality,
+    String? sourceId,
     String? fileUri,
     String? formatCode,
     Map<String, dynamic>? onlineMeta,
@@ -134,7 +145,7 @@ class SongInfo {
       duration: duration ?? this.duration,
       initialPosition: initialPosition,
       lyrics: lyrics ?? this.lyrics,
-      sourceId: sourceId,
+      sourceId: sourceId ?? this.sourceId,
       fileUri: fileUri ?? this.fileUri,
       formatCode: formatCode ?? this.formatCode,
       fileSizeBytes: fileSizeBytes,

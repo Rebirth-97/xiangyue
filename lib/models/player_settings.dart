@@ -1,6 +1,24 @@
 import 'package:material_ui/material_ui.dart';
 import 'mock_music_data.dart';
 
+/// 播放页左下/右下陪伴 IP 角色性别类型
+enum IpCharacterRole {
+  boy('男孩角色', '温暖少年 · 轻快聆听'),
+  girl('女孩角色', '治愈少女 · 灵动相伴');
+
+  const IpCharacterRole(this.label, this.subtitle);
+
+  final String label;
+  final String subtitle;
+
+  static IpCharacterRole fromName(String? name) {
+    for (final v in IpCharacterRole.values) {
+      if (v.name == name) return v;
+    }
+    return IpCharacterRole.boy;
+  }
+}
+
 /// 曲库源类型：公网服务器 / 局域网 NAS / 本地存储路径
 enum LibrarySourceType {
   publicServer('公网服务器', 'IP / 域名远程直连'),
@@ -531,6 +549,10 @@ class PlayerSettings {
     List<AudioSourceRepoConfig>? sourceRepos,
     this.isBottomLayoutMirrored = false,
     this.useCoverAsBackground = true,
+    this.characterRole = IpCharacterRole.boy,
+    String activeLibraryKey = 'src:src_local_default',
+    List<String>? activeLibraryKeys,
+    this.playlistMultiCombineMode = true,
   })  : librarySources = librarySources ?? _defaultSources(),
         platforms = platforms ?? _defaultPlatforms(),
         lyrics = lyrics ?? LyricsAdaptConfig(),
@@ -538,7 +560,8 @@ class PlayerSettings {
         download = download ?? DownloadConfig(),
         customPlaylists = customPlaylists ?? [],
         customSources = customSources ?? [],
-        sourceRepos = sourceRepos ?? _defaultSourceRepos();
+        sourceRepos = sourceRepos ?? _defaultSourceRepos(),
+        activeLibraryKeys = _normalizeKeys(activeLibraryKeys, fallback: activeLibraryKey);
 
   final List<LibrarySource> librarySources;
   final List<ThirdPartyPlatform> platforms;
@@ -550,6 +573,94 @@ class PlayerSettings {
   final List<AudioSourceRepoConfig> sourceRepos;
   bool isBottomLayoutMirrored;
   bool useCoverAsBackground;
+  IpCharacterRole characterRole;
+
+  /// 当前正在组合/显示的一个或多个曲库/歌单标识列表（支持单选或多库组合）：
+  /// - `fav`：收藏夹（我喜欢的音乐）
+  /// - `pl:<playlistId>`：用户自定义歌单
+  /// - `plat:<platformId>`：第三方音乐平台导入曲库（酷狗 / QQ / 网易云 / 汽水 / 酷我）
+  /// - `src:<sourceId>`：本地路径 / 局域网 NAS / 公网服务器曲库源
+  final List<String> activeLibraryKeys;
+
+  /// 播放列表顶部胶囊点击模式：`true` 为多选叠加组合，`false` 为单选排他切换
+  bool playlistMultiCombineMode;
+
+  static List<String> _normalizeKeys(List<String>? keys, {required String fallback}) {
+    final seen = <String>{};
+    final out = <String>[];
+    if (keys != null) {
+      for (final raw in keys) {
+        final k = raw.trim();
+        if (k.isNotEmpty && seen.add(k)) out.add(k);
+      }
+    }
+    if (out.isEmpty && fallback.trim().isNotEmpty) {
+      out.add(fallback.trim());
+    }
+    return out;
+  }
+
+  /// 主曲库标识（兼容单曲库读取；赋新值时切换为仅该单一曲库）
+  String get activeLibraryKey =>
+      activeLibraryKeys.isNotEmpty ? activeLibraryKeys.first : 'src:src_local_default';
+
+  set activeLibraryKey(String value) {
+    activeLibraryKeys
+      ..clear()
+      ..add(value);
+  }
+
+  bool isLibraryKeySelected(String key) => activeLibraryKeys.contains(key);
+
+  /// 判断当前是否仅选中了本地路径曲库
+  bool get isActiveLibraryLocal {
+    if (activeLibraryKeys.isEmpty) return false;
+    for (final key in activeLibraryKeys) {
+      if (!key.startsWith('src:')) return false;
+      final sid = key.substring(4);
+      final src = librarySources.where((s) => s.id == sid).firstOrNull;
+      if (src == null || src.type != LibrarySourceType.localPath) return false;
+    }
+    return true;
+  }
+
+  /// 判断播放列表中的某首歌曲是否需要显示「未下载到本地」提示（本地曲库曲目未落盘时提示，远程/平台曲目不提示）
+  bool shouldShowLocalUndownloadedFor(SongInfo song) {
+    if (!song.isUndownloadedForLocalLibrary) return false;
+    if (isActiveLibraryLocal) return true;
+    final sid = song.sourceId;
+    if (sid != null && activeLibraryKeys.contains('src:$sid')) {
+      final src = librarySources.where((s) => s.id == sid).firstOrNull;
+      return src != null && src.type == LibrarySourceType.localPath;
+    }
+    return false;
+  }
+
+  /// 返回单个曲库/歌单 key 的简短可读名称
+  String describeLibraryKeyName(String key) {
+    if (key == 'fav') return '收藏夹';
+    if (key.startsWith('pl:')) {
+      final id = key.substring(3);
+      for (final pl in customPlaylists) {
+        if (pl.id == id) return pl.name;
+      }
+      return '自定义歌单';
+    }
+    if (key.startsWith('plat:')) {
+      final id = key.substring(5);
+      for (final p in platforms) {
+        if (p.id == id) return p.name;
+      }
+      return '平台曲库';
+    }
+    if (key.startsWith('src:')) {
+      final id = key.substring(4);
+      for (final s in librarySources) {
+        if (s.id == id) return s.name;
+      }
+    }
+    return '曲库';
+  }
 
   static List<AudioSourceRepoConfig> _defaultSourceRepos() => [
         AudioSourceRepoConfig(
@@ -578,6 +689,10 @@ class PlayerSettings {
         'sourceRepos': sourceRepos.map((r) => r.toJson()).toList(),
         'isBottomLayoutMirrored': isBottomLayoutMirrored,
         'useCoverAsBackground': useCoverAsBackground,
+        'characterRole': characterRole.name,
+        'activeLibraryKey': activeLibraryKey,
+        'activeLibraryKeys': activeLibraryKeys,
+        'playlistMultiCombineMode': playlistMultiCombineMode,
       };
 
   factory PlayerSettings.fromJson(Map<String, dynamic> json) {
@@ -619,6 +734,14 @@ class PlayerSettings {
       sourceRepos: rawRepos.isNotEmpty ? rawRepos : null,
       isBottomLayoutMirrored: (json['isBottomLayoutMirrored'] as bool?) ?? false,
       useCoverAsBackground: (json['useCoverAsBackground'] as bool?) ?? true,
+      characterRole: IpCharacterRole.fromName(json['characterRole'] as String?),
+      activeLibraryKey: (json['activeLibraryKey'] as String?)?.isNotEmpty == true
+          ? (json['activeLibraryKey'] as String)
+          : 'src:src_local_default',
+      activeLibraryKeys: (json['activeLibraryKeys'] as List<dynamic>?)
+          ?.map((e) => e.toString())
+          .toList(),
+      playlistMultiCombineMode: (json['playlistMultiCombineMode'] as bool?) ?? true,
     );
   }
 
