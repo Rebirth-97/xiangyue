@@ -2,7 +2,9 @@ package com.xiangyue.daoyan.music
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityManager
 import android.content.Intent
+import android.net.Uri
 import android.annotation.SuppressLint
 import android.content.ContentUris
 import android.content.pm.PackageManager
@@ -19,6 +21,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -182,6 +185,20 @@ class MainActivity : FlutterActivity() {
                         pendingBackupImportResult = null
                         result.success(JSONObject().put("ok", false).put("error", e.message ?: "无法打开系统文件选择器").toString())
                     }
+                }
+                "getDeviceDiagnostics" -> {
+                    Thread {
+                        val payload = collectDeviceDiagnosticsInternal()
+                        mainHandler.post { result.success(payload) }
+                    }.start()
+                }
+                "installApk" -> {
+                    val filePath = call.argument<String>("filePath") ?: ""
+                    result.success(installApkInternal(filePath))
+                }
+                "openExternalUrl" -> {
+                    val url = call.argument<String>("url") ?: ""
+                    result.success(openExternalUrlInternal(url))
                 }
                 else -> result.notImplemented()
             }
@@ -1044,4 +1061,92 @@ class MainActivity : FlutterActivity() {
 </script>
 </body></html>
 """.trimIndent()
+
+    private fun collectDeviceDiagnosticsInternal(): String {
+        val obj = JSONObject()
+        try {
+            val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+            val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                pkgInfo.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                pkgInfo.versionCode.toLong()
+            }
+            obj.put("packageName", packageName)
+            obj.put("appVersionName", pkgInfo.versionName ?: "1.0.3")
+            obj.put("appVersionCode", versionCode)
+        } catch (_: Exception) {
+            obj.put("packageName", packageName)
+        }
+
+        obj.put("manufacturer", Build.MANUFACTURER ?: "Unknown")
+        obj.put("brand", Build.BRAND ?: "Unknown")
+        obj.put("model", Build.MODEL ?: "Unknown")
+        obj.put("device", Build.DEVICE ?: "Unknown")
+        obj.put("androidRelease", Build.VERSION.RELEASE ?: "Unknown")
+        obj.put("sdkInt", Build.VERSION.SDK_INT)
+        obj.put("abis", Build.SUPPORTED_ABIS?.joinToString(", ") ?: "unknown")
+
+        try {
+            val am = getSystemService(ACTIVITY_SERVICE) as? ActivityManager
+            if (am != null) {
+                val mi = ActivityManager.MemoryInfo()
+                am.getMemoryInfo(mi)
+                obj.put("totalMemMb", mi.totalMem / (1024 * 1024))
+                obj.put("availMemMb", mi.availMem / (1024 * 1024))
+            }
+        } catch (_: Exception) {}
+
+        try {
+            val pid = android.os.Process.myPid().toString()
+            val proc = ProcessBuilder("logcat", "-d", "-v", "time", "-t", "80", "--pid=$pid")
+                .redirectErrorStream(true)
+                .start()
+            val text = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            proc.waitFor(2, TimeUnit.SECONDS)
+            val trimmed = if (text.length > 6000) text.takeLast(6000) else text
+            obj.put("recentLogcat", trimmed)
+        } catch (_: Exception) {
+            obj.put("recentLogcat", "")
+        }
+
+        return obj.toString()
+    }
+
+    private fun installApkInternal(filePath: String): String {
+        return try {
+            val file = File(filePath)
+            if (!file.exists()) {
+                return JSONObject().put("ok", false).put("error", "安装包文件不存在").toString()
+            }
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(intent)
+            JSONObject().put("ok", true).toString()
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("error", e.message ?: "无法调起安装器").toString()
+        }
+    }
+
+    private fun openExternalUrlInternal(url: String): Boolean {
+        return try {
+            if (url.isBlank()) return false
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
 }

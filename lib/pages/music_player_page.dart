@@ -10,11 +10,14 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/mock_music_data.dart';
 import '../models/player_settings.dart';
+import '../services/app_log_service.dart';
 import '../services/app_storage_service.dart';
 import '../services/custom_audio_source_service_web.dart'
     if (dart.library.io) '../services/custom_audio_source_service_io.dart';
 import '../services/download_service_web.dart'
     if (dart.library.io) '../services/download_service_io.dart';
+import '../services/gitee_feedback_update_service_web.dart'
+    if (dart.library.io) '../services/gitee_feedback_update_service_io.dart';
 import '../services/library_scanner_web.dart'
     if (dart.library.io) '../services/library_scanner_io.dart';
 import '../services/lyrics_adapt_service_web.dart'
@@ -27,6 +30,7 @@ import '../widgets/bubble_path_animator.dart';
 import '../widgets/circular_progress_ring.dart';
 import '../widgets/custom_source_search_sheet.dart';
 import '../widgets/download_confirm_dialog.dart';
+import '../widgets/gitee_feedback_update_panel.dart';
 import '../widgets/irregular_islands_painter.dart';
 import '../widgets/mood_scene_background.dart';
 import '../widgets/profile_sheet.dart';
@@ -564,6 +568,37 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     // 真机安卓首次打开时一次性弹窗请求应用功能所需的全部运行时权限，随后自动扫描本机曲库
     if (!kIsWeb && Platform.isAndroid && !Platform.environment.containsKey('FLUTTER_TEST')) {
       unawaited(_runFirstLaunchPermissionsAndAutoScan());
+      unawaited(_checkGiteeUpdateOnLaunchIfNeeded());
+    }
+  }
+
+  Future<void> _checkGiteeUpdateOnLaunchIfNeeded() async {
+    final gitee = _settings.gitee;
+    if (!gitee.autoCheckUpdateOnLaunch || !gitee.hasValidRepo) return;
+    await Future<void>.delayed(const Duration(seconds: 2));
+    if (!mounted) return;
+    final res = await GiteeFeedbackUpdateService.checkLatestRelease(config: gitee);
+    if (!mounted) return;
+    gitee.lastCheckedAt = DateTime.now().toIso8601String();
+    final release = res.release;
+    if (release != null) {
+      gitee.lastKnownLatestVersion = release.tagName;
+      _persistState();
+    }
+    if (!res.ok || release == null || !release.hasNewerVersion) return;
+    if (gitee.ignoredVersion == release.version) return;
+    AppLogService.instance.log('Update', '启动检测到 Gitee 新版本 ${release.tagName}');
+    if (gitee.enableUpdatePushDialog) {
+      await GiteeUpdatePushDialog.show(
+        context,
+        release: release,
+        onIgnoreVersion: () {
+          gitee.ignoredVersion = release.version;
+          _persistState();
+        },
+      );
+    } else {
+      _showStatusToast('发现新版本 ${release.tagName}，可在设置 → 更新推送中升级');
     }
   }
 

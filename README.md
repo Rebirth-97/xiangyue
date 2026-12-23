@@ -17,6 +17,10 @@
   <img src="https://img.shields.io/badge/License-Apache--2.0-blue" alt="License" />
 </p>
 
+<p align="center">
+  📖 <a href="docs/USER_GUIDE.md"><strong>完整 App 使用教程（手势 / 曲库 / 音源 / 反馈 / 更新全攻略）</strong></a>
+</p>
+
 ---
 
 ## ✨ 项目亮点与核心功能
@@ -43,6 +47,12 @@
 - **零卡顿 SMB2/SMB3 流式代理 & 多平台大歌单同步**：后台 Isolate 持久会话 + 24MB LRU 块缓存秒播局域网 NAS 无损母带；支持酷狗码/链接（含数千首大歌单分页）、QQ音乐、网易云、汽水、酷我与本地 `.m3u8/.json`。
 - **SAF 跨卸载重装配置备份与恢复**：设置中心内置 `.json` 配置文件导出/导入（基于 Android 原生 Storage Access Framework 系统文件选择器）及剪贴板配置码备份恢复，即使卸载旧版重装新版也能一键完整恢复全部曲库源、NAS 凭证、JS 音源脚本、平台歌单、收藏夹、角色及多库组合状态。
 
+### 5. Gitee 需求反馈自动归档与双源版本更新推送
+- **功能开发与问题反馈一键归档**：设置中心新增「反馈需求」模块，支持按功能需求 / Bug 反馈 / 体验优化分类提交，自动采集当前设备必要参数（机型、Android 版本/SDK、CPU ABI、屏幕参数、内存占用与曲库概要）及脱敏后的 App 运行时日志与 Android 进程 Logcat 节选，支持提交前全文预览，一键创建独立 `.md` 文档归档至 Gitee 仓库指定文件夹（默认 `feedback/`）。
+- **`version.json` + Gitee Releases 双源更新推送**：设置中心新增「更新推送」模块，启动时可静默检测远端版本并主动弹窗推送；优先解析仓库根目录 `version.json`（完整支持 `versionCode`、`versionName`、`changelog`、`apkUrl`、`directDownload`、`force`、`sha256`），无 `version.json` 时自动回退 Gitee Releases，并支持 Android 端内带进度下载 APK 后通过 `FileProvider` 直接拉起系统安装器。
+
+> 详细操作指南请查阅：[`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)
+
 ---
 
 ## 🎨 界面参考
@@ -55,7 +65,13 @@
 
 ## 📋 版本更新记录（Changelog）
 
-### v1.0.2（当前版本）
+### v1.0.3（当前版本）
+- **设置中心 8 模块扩展**：升级为 2×4 等宽模块网格，新增 **「反馈需求」** 与 **「更新推送」** 两大模块。
+- **Gitee 功能开发与反馈自动归档**：新增全局运行时日志环形采集器（`AppLogService`，自动脱敏敏感令牌与凭证）及 Android 原生设备诊断通道（机型、系统、ABI、内存与进程 Logcat 节选）；提交反馈时自动生成结构化 Markdown 文档并写入 Gitee 仓库 `feedback/` 文件夹。
+- **Gitee 双源版本更新推送与端内安装**：优先读取仓库根目录 `version.json` 并兼容回退 Gitee Releases，支持启动静默检测、新版本更新推送弹窗（含 `force` 强制更新与 `directDownload` 策略）以及 Android `FileProvider` 端内下载拉起安装。
+- **新增完整使用教程文档**：新增 [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)，覆盖全部手势交互、多库组合、自定义音源、备份恢复、反馈归档与更新配置说明。
+
+### v1.0.2
 - **包名规范化**：Android `namespace` 与 `applicationId` 正式统一更新为 `com.xiangyue.daoyan.music`。
 - **播放列表收藏夹展示与多歌单/多平台多库组合**：升级播放界面「播放列表」抽屉与「我的 → 当前正在使用的曲库」，支持单独查看或自由多选叠加组合**收藏夹（含搜索新加入收藏的曲目）、多个自定义歌单、多个第三方音乐平台曲库及本地/NAS/公网曲库源**，叠加组合时保持当前播放歌曲无缝续播。
 - **全新品牌图标**：更新全尺寸 Android 启动图标、Adaptive Icon 安全区前景/深空底色与 Web 图标。

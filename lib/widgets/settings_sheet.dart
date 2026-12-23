@@ -17,6 +17,7 @@ import '../services/library_scanner_web.dart'
 import '../services/platform_playlist_importer_web.dart'
     if (dart.library.io) '../services/platform_playlist_importer_io.dart';
 import 'download_confirm_dialog.dart';
+import 'gitee_feedback_update_panel.dart';
 import 'lan_scanner_web.dart'
     if (dart.library.io) 'lan_scanner_io.dart';
 import 'local_directory_picker.dart';
@@ -81,6 +82,8 @@ class _SettingsSheetState extends State<SettingsSheet> {
     (label: '歌词适配', icon: Icons.subtitles_rounded),
     (label: '音质引擎', icon: Icons.graphic_eq_rounded),
     (label: '下载管理', icon: Icons.download_for_offline_rounded),
+    (label: '反馈需求', icon: Icons.feedback_outlined),
+    (label: '更新推送', icon: Icons.system_update_rounded),
   ];
 
   int _selectedTab = 0;
@@ -199,14 +202,14 @@ class _SettingsSheetState extends State<SettingsSheet> {
               ),
             ),
 
-            // 6 大专业模块 2 行 × 3 列等宽网格（左右外边距 16 与下方曲库源卡片总宽完全对齐，行间距与列间距均为 8）
+            // 8 大专业模块 2 行 × 4 列等宽网格
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16),
               child: Column(
                 children: [
-                  _buildSettingsTabRow(0, 3, gap: 8.0),
+                  _buildSettingsTabRow(0, 4, gap: 6.0),
                   const SizedBox(height: 8.0),
-                  _buildSettingsTabRow(3, 6, gap: 8.0),
+                  _buildSettingsTabRow(4, 8, gap: 6.0),
                 ],
               ),
             ),
@@ -223,7 +226,16 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   2 => _buildPlatformImportTab(),
                   3 => _buildLyricsAdaptTab(),
                   4 => _buildAudioEngineTab(),
-                  _ => _buildDownloadManagerTab(),
+                  5 => _buildDownloadManagerTab(),
+                  6 => GiteeFeedbackTab(
+                      settings: _settings,
+                      currentSong: widget.currentSong,
+                      onSettingsChanged: _notifyChanged,
+                    ),
+                  _ => GiteeUpdateTab(
+                      settings: _settings,
+                      onSettingsChanged: _notifyChanged,
+                    ),
                 },
               ),
             ),

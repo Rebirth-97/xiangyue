@@ -1,9 +1,11 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'pages/music_player_page.dart';
+import 'services/app_log_service.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  AppLogService.installGlobalHooks();
   SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   SystemChrome.setSystemUIOverlayStyle(
     const SystemUiOverlayStyle(

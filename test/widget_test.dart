@@ -4,11 +4,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xiangyue_music/main.dart';
 import 'package:xiangyue_music/models/audio_format_spec.dart';
+import 'package:xiangyue_music/models/gitee_service_models.dart';
 import 'package:xiangyue_music/models/mock_music_data.dart';
 import 'package:xiangyue_music/models/player_settings.dart';
+import 'package:xiangyue_music/services/app_log_service.dart';
 import 'package:xiangyue_music/services/app_storage_service.dart';
 import 'package:xiangyue_music/services/audio_duration_parser.dart';
 import 'package:xiangyue_music/services/config_backup_codec.dart';
+import 'package:xiangyue_music/services/gitee_feedback_update_service_io.dart';
 import 'package:xiangyue_music/services/lyrics_adapt_service_io.dart';
 import 'package:xiangyue_music/services/mood_theme_engine.dart';
 import 'package:xiangyue_music/widgets/irregular_islands_painter.dart';
@@ -476,4 +479,99 @@ void main() {
       expect(find.text('酷狗平台导入曲'), findsOneWidget);
     },
   );
+
+  test('Gitee feedback payload sanitizes logs and parses Gitee release versions', () {
+    AppLogService.instance.clear();
+    AppLogService.instance.log('Test', 'request access_token=secret123456 ok');
+    final exported = AppLogService.instance.exportRecentLogs();
+    expect(exported.contains('secret123456'), isFalse);
+    expect(exported.contains('access_token=***'), isTrue);
+
+    const diag = DeviceDiagnosticInfo(
+      appName: AppVersionMeta.appName,
+      appVersion: '1.0.3',
+      buildNumber: '4',
+      packageName: AppVersionMeta.packageName,
+      platform: 'android',
+      osVersion: 'Android 15 (SDK 35)',
+      manufacturer: 'Xiaomi',
+      brand: 'Xiaomi',
+      model: '23116PN5BC',
+      device: 'shennong',
+      supportedAbis: 'arm64-v8a',
+      screenMetrics: '412×915 dp (DPR 3.00)',
+      memorySummary: '可用 6200 MB / 总计 16384 MB',
+      appStateSummary: '曲库源 1/3',
+      collectedAtIso: '2026-12-24T12:00:00Z',
+    );
+    final payload = FeedbackSubmissionPayload(
+      category: FeedbackCategory.featureRequest,
+      title: '增加锁屏歌词',
+      description: '希望支持锁屏状态展示滚动歌词',
+      deviceInfo: diag,
+      runtimeLogs: exported,
+    );
+    final body = payload.buildIssueBody();
+    expect(payload.buildIssueTitle(), '[功能开发需求] 增加锁屏歌词');
+    expect(body.contains('23116PN5BC'), isTrue);
+    expect(body.contains('App 运行时日志'), isTrue);
+
+    expect(SemVerUtils.compare('v1.0.10', '1.0.3'), greaterThan(0));
+    expect(SemVerUtils.compare('1.0.3', 'v1.0.3'), equals(0));
+
+    final rel = GiteeFeedbackUpdateService.parseReleaseJson(
+      {
+        'tag_name': 'v1.0.4',
+        'name': '享乐 v1.0.4',
+        'body': '新增 Gitee 反馈与更新推送',
+        'html_url': 'https://gitee.com/dream-feather-97/xiangyue/releases/tag/v1.0.4',
+        'assets': [
+          {
+            'name': 'xiangyue-v1.0.4-arm64-release.apk',
+            'browser_download_url':
+                'https://gitee.com/dream-feather-97/xiangyue/releases/download/v1.0.4/xiangyue-v1.0.4-arm64-release.apk',
+            'size': 12582912,
+          },
+        ],
+      },
+      currentVersion: '1.0.3',
+      fallbackHtmlUrl: 'https://gitee.com/dream-feather-97/xiangyue/releases',
+    );
+    expect(rel.hasNewerVersion, isTrue);
+    expect(rel.apkFileName, 'xiangyue-v1.0.4-arm64-release.apk');
+    expect(rel.apkSizeLabel, '12.0 MB');
+
+    final cfg = GiteeConfig();
+    expect(cfg.accessToken, GiteeConfig.defaultAccessToken);
+    expect(cfg.normalizedFeedbackDir, 'feedback');
+    final fbPath = GiteeFeedbackUpdateService.buildFeedbackRepoFilePath(
+      feedbackDir: cfg.normalizedFeedbackDir,
+      category: FeedbackCategory.featureRequest,
+      title: '增加 锁屏歌词/桌面组件',
+      now: DateTime(2026, 12, 24, 15, 30, 0),
+    );
+    expect(fbPath, 'feedback/20261224_153000_feature_增加_锁屏歌词_桌面组件.md');
+
+    final vJson = GiteeFeedbackUpdateService.parseVersionJson(
+      {
+        'versionCode': 5,
+        'versionName': '1.0.4',
+        'changelog': '1.UI重构\n2.新增功能',
+        'apkUrl':
+            'https://gitee.com/dream-feather-97/xiangyue/releases/download/v1.0.4/xiangyue-v1.0.4-arm64-release.apk',
+        'directDownload': true,
+        'force': false,
+        'sha256': '',
+      },
+      currentVersion: '1.0.3',
+      currentBuildNumber: 4,
+      fallbackHtmlUrl: 'https://gitee.com/dream-feather-97/xiangyue/releases',
+    );
+    expect(vJson.hasNewerVersion, isTrue);
+    expect(vJson.versionCode, 5);
+    expect(vJson.directDownload, isTrue);
+    expect(vJson.forceUpdate, isFalse);
+    expect(vJson.sourceType, 'version.json');
+    expect(vJson.apkFileName, 'xiangyue-v1.0.4-arm64-release.apk');
+  });
 }

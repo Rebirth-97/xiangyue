@@ -1,4 +1,5 @@
 import 'package:material_ui/material_ui.dart';
+import 'gitee_service_models.dart';
 import 'mock_music_data.dart';
 
 /// 播放页左下/右下陪伴 IP 角色性别类型
@@ -544,6 +545,7 @@ class PlayerSettings {
     LyricsAdaptConfig? lyrics,
     AudioEngineConfig? audio,
     DownloadConfig? download,
+    GiteeConfig? gitee,
     List<CustomPlaylist>? customPlaylists,
     List<CustomAudioSource>? customSources,
     List<AudioSourceRepoConfig>? sourceRepos,
@@ -558,6 +560,7 @@ class PlayerSettings {
         lyrics = lyrics ?? LyricsAdaptConfig(),
         audio = audio ?? AudioEngineConfig(),
         download = download ?? DownloadConfig(),
+        gitee = gitee ?? GiteeConfig(),
         customPlaylists = customPlaylists ?? [],
         customSources = customSources ?? [],
         sourceRepos = sourceRepos ?? _defaultSourceRepos(),
@@ -568,6 +571,7 @@ class PlayerSettings {
   final LyricsAdaptConfig lyrics;
   final AudioEngineConfig audio;
   final DownloadConfig download;
+  final GiteeConfig gitee;
   final List<CustomPlaylist> customPlaylists;
   final List<CustomAudioSource> customSources;
   final List<AudioSourceRepoConfig> sourceRepos;
@@ -684,6 +688,7 @@ class PlayerSettings {
         'lyrics': lyrics.toJson(),
         'audio': audio.toJson(),
         'download': download.toJson(),
+        'gitee': gitee.toJson(),
         'customPlaylists': customPlaylists.map((p) => p.toJson()).toList(),
         'customSources': customSources.map((c) => c.toJson()).toList(),
         'sourceRepos': sourceRepos.map((r) => r.toJson()).toList(),
@@ -728,6 +733,9 @@ class PlayerSettings {
           : null,
       download: json['download'] is Map<String, dynamic>
           ? DownloadConfig.fromJson(json['download'] as Map<String, dynamic>)
+          : null,
+      gitee: json['gitee'] is Map<String, dynamic>
+          ? GiteeConfig.fromJson(json['gitee'] as Map<String, dynamic>)
           : null,
       customPlaylists: rawPlaylists,
       customSources: rawCustomSources,
