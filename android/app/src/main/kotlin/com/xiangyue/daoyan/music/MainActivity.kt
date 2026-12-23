@@ -36,6 +36,7 @@ import java.util.concurrent.TimeUnit
 class MainActivity : FlutterActivity() {
     private val channelName = "com.xiangyue.music/js_runtime"
     private val localMediaChannelName = "com.xiangyue.music/local_media"
+    private val mediaNotificationChannelName = "com.xiangyue.music/media_notification"
     private val reqCodeAudioPerm = 20261
     private val reqCodeExportBackup = 20262
     private val reqCodeImportBackup = 20263
@@ -46,6 +47,7 @@ class MainActivity : FlutterActivity() {
     private val pendingInitialPermCallbacks = mutableListOf<(Boolean) -> Unit>()
     private lateinit var methodChannel: MethodChannel
     private lateinit var localMediaChannel: MethodChannel
+    private lateinit var mediaNotificationChannel: MethodChannel
     private val mainHandler = Handler(Looper.getMainLooper())
     private var jsWebView: WebView? = null
     private var webViewReady = false
@@ -199,6 +201,62 @@ class MainActivity : FlutterActivity() {
                 "openExternalUrl" -> {
                     val url = call.argument<String>("url") ?: ""
                     result.success(openExternalUrlInternal(url))
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        mediaNotificationChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            mediaNotificationChannelName
+        )
+        MediaPlaybackService.onMediaAction = { action, seekMs ->
+            mainHandler.post {
+                val args = mutableMapOf<String, Any>("action" to action)
+                if (seekMs != null) {
+                    args["positionMs"] = seekMs
+                }
+                mediaNotificationChannel.invokeMethod("onMediaAction", args)
+            }
+        }
+        mediaNotificationChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "updatePlayback" -> {
+                    val intent = Intent(this, MediaPlaybackService::class.java).apply {
+                        action = MediaPlaybackService.ACTION_UPDATE
+                        putExtra(MediaPlaybackService.EXTRA_SONG_ID, call.argument<String>("songId") ?: "")
+                        putExtra(MediaPlaybackService.EXTRA_TITLE, call.argument<String>("title") ?: "享乐")
+                        putExtra(MediaPlaybackService.EXTRA_ARTIST, call.argument<String>("artist") ?: "")
+                        putExtra(MediaPlaybackService.EXTRA_COVER_URI, call.argument<String>("coverUri") ?: "")
+                        putExtra(MediaPlaybackService.EXTRA_AUDIO_URI, call.argument<String>("audioUri") ?: "")
+                        putExtra(MediaPlaybackService.EXTRA_IS_PLAYING, call.argument<Boolean>("isPlaying") ?: false)
+                        putExtra(MediaPlaybackService.EXTRA_POSITION_MS, (call.argument<Number>("positionMs") ?: 0L).toLong())
+                        putExtra(MediaPlaybackService.EXTRA_DURATION_MS, (call.argument<Number>("durationMs") ?: 0L).toLong())
+                    }
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            ContextCompat.startForegroundService(this, intent)
+                        } else {
+                            startService(intent)
+                        }
+                        result.success(true)
+                    } catch (_: Exception) {
+                        try {
+                            startService(intent)
+                            result.success(true)
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
+                    }
+                }
+                "clear" -> {
+                    try {
+                        val intent = Intent(this, MediaPlaybackService::class.java).apply {
+                            action = MediaPlaybackService.ACTION_CLEAR
+                        }
+                        startService(intent)
+                    } catch (_: Exception) {}
+                    result.success(true)
                 }
                 else -> result.notImplemented()
             }

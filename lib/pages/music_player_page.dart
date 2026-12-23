@@ -22,6 +22,7 @@ import '../services/library_scanner_web.dart'
     if (dart.library.io) '../services/library_scanner_io.dart';
 import '../services/lyrics_adapt_service_web.dart'
     if (dart.library.io) '../services/lyrics_adapt_service_io.dart';
+import '../services/media_notification_service.dart';
 import '../services/mood_theme_engine.dart';
 import '../services/smb_stream_proxy_web.dart'
     if (dart.library.io) '../services/smb_stream_proxy_io.dart';
@@ -180,10 +181,65 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
       if (_currentSong != null) {
         _scrollLyricsToIndex(_activeLyricIndex, animated: false);
       }
+      _syncMediaNotification(force: true);
     });
     _startPlaybackTimer();
     _initAudioPlayer();
+    MediaNotificationService.instance.init(_handleMediaNotificationAction);
     unawaited(_restorePersistedState());
+  }
+
+  void _handleMediaNotificationAction(String action, Duration? seekPosition) {
+    if (!mounted) return;
+    switch (action) {
+      case 'play':
+        if (!_isPlaying) _togglePlayPause();
+        break;
+      case 'pause':
+        if (_isPlaying) _togglePlayPause();
+        break;
+      case 'toggle':
+        _togglePlayPause();
+        break;
+      case 'previous':
+        _switchSong(-1, autoPlay: true);
+        break;
+      case 'next':
+        _switchSong(1, autoPlay: true);
+        break;
+      case 'seek':
+        final song = _currentSong;
+        if (song != null && seekPosition != null) {
+          final maxMs = song.duration.inMilliseconds > 0 ? song.duration.inMilliseconds : 0;
+          final clampedMs = maxMs > 0
+              ? seekPosition.inMilliseconds.clamp(0, maxMs)
+              : seekPosition.inMilliseconds.clamp(0, 1 << 30);
+          final target = Duration(milliseconds: clampedMs);
+          _updatePosition(target, animateLyrics: false);
+          unawaited(_performAudioSeek(target));
+          _syncMediaNotification(force: true);
+        }
+        break;
+      case 'stop':
+        if (_isPlaying) _togglePlayPause();
+        break;
+    }
+  }
+
+  void _syncMediaNotification({bool force = false}) {
+    final song = _currentSong;
+    if (song == null) {
+      unawaited(MediaNotificationService.instance.showIdle(force: force));
+      return;
+    }
+    unawaited(
+      MediaNotificationService.instance.updatePlayback(
+        song: song,
+        isPlaying: _isPlaying,
+        position: _currentPosition,
+        force: force,
+      ),
+    );
   }
 
   void _initAudioPlayer() {
@@ -220,6 +276,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
             }
           });
           _persistState();
+          _syncMediaNotification(force: true);
         }
       });
 
@@ -237,6 +294,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
             state.processingState != ProcessingState.loading &&
             state.processingState != ProcessingState.buffering) {
           setState(() => _isPlaying = state.playing);
+          _syncMediaNotification(force: true);
         }
       });
     } catch (_) {
@@ -564,6 +622,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
         }
       });
     }
+    _syncMediaNotification(force: true);
 
     // 真机安卓首次打开时一次性弹窗请求应用功能所需的全部运行时权限，随后自动扫描本机曲库
     if (!kIsWeb && Platform.isAndroid && !Platform.environment.containsKey('FLUTTER_TEST')) {
@@ -614,7 +673,9 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
       }
     } catch (_) {}
     if (!mounted) return;
+    _syncMediaNotification(force: true);
     await _autoScanDefaultLocalSourceIfNeeded();
+    if (mounted) _syncMediaNotification(force: true);
   }
 
   Future<void> _autoScanDefaultLocalSourceIfNeeded() async {
@@ -1027,6 +1088,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     _scrollLyricsToIndex(0, animated: false);
     _persistState();
     _refreshMoodAndPaletteForCurrentSong();
+    _syncMediaNotification(force: true);
     unawaited(_loadAndPlaySong(song, autoPlay: true));
   }
 
@@ -1043,6 +1105,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     _scrollLyricsToIndex(0, animated: false);
     _persistState();
     _refreshMoodAndPaletteForCurrentSong();
+    _syncMediaNotification(force: true);
     unawaited(_loadAndPlaySong(song, autoPlay: true));
   }
 
@@ -1202,6 +1265,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
       }
     });
     _persistState();
+    _syncMediaNotification(force: true);
 
     if ((song.fileUri != null && song.fileUri!.isNotEmpty) || song.isSwitchableOnlineTrack) {
       if (willPlay) {
@@ -1248,6 +1312,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     _persistState();
     final nextSong = _currentSong;
     _refreshMoodAndPaletteForCurrentSong();
+    _syncMediaNotification(force: true);
     if (nextSong != null) {
       unawaited(_loadAndPlaySong(nextSong, autoPlay: autoPlay));
     }

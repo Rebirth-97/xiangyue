@@ -2,8 +2,8 @@
 class AppVersionMeta {
   static const String appName = '享乐 (XiangYue)';
   static const String packageName = 'com.xiangyue.daoyan.music';
-  static const String currentVersion = '1.0.3';
-  static const int currentBuildNumber = 4;
+  static const String currentVersion = '1.0.0';
+  static const int currentBuildNumber = 1;
 }
 
 /// Gitee 反馈与更新推送配置模型（持久化在 PlayerSettings 中）

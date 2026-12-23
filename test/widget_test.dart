@@ -13,6 +13,7 @@ import 'package:xiangyue_music/services/audio_duration_parser.dart';
 import 'package:xiangyue_music/services/config_backup_codec.dart';
 import 'package:xiangyue_music/services/gitee_feedback_update_service_io.dart';
 import 'package:xiangyue_music/services/lyrics_adapt_service_io.dart';
+import 'package:xiangyue_music/services/media_notification_service.dart';
 import 'package:xiangyue_music/services/mood_theme_engine.dart';
 import 'package:xiangyue_music/widgets/irregular_islands_painter.dart';
 
@@ -573,5 +574,36 @@ void main() {
     expect(vJson.forceUpdate, isFalse);
     expect(vJson.sourceType, 'version.json');
     expect(vJson.apkFileName, 'xiangyue-v1.0.4-arm64-release.apk');
+  });
+
+  test('MediaNotificationPayload maps song metadata and clamps position within duration', () {
+    const song = SongInfo(
+      id: 'track_notif_1',
+      title: '遗失的心跳',
+      artist: '萧亚轩',
+      quality: AudioQuality.sq,
+      duration: Duration(minutes: 3, seconds: 36),
+      initialPosition: Duration.zero,
+      lyrics: [],
+      coverUri: 'https://example.com/cover.jpg',
+      fileUri: '/storage/emulated/0/Music/heartbeat.flac',
+    );
+    final payload = MediaNotificationPayload.fromSong(
+      song: song,
+      isPlaying: true,
+      position: const Duration(minutes: 5),
+    );
+    final args = payload.toChannelArgs();
+    expect(args['title'], '遗失的心跳');
+    expect(args['artist'], '萧亚轩');
+    expect(args['isPlaying'], isTrue);
+    expect(args['durationMs'], 216000);
+    expect(args['positionMs'], 216000);
+    expect(args['coverUri'], 'https://example.com/cover.jpg');
+
+    final idle = MediaNotificationPayload.idle().toChannelArgs();
+    expect(idle['songId'], 'xiangyue_idle');
+    expect(idle['isPlaying'], isFalse);
+    expect(idle['title'], '享乐 · 享受音乐');
   });
 }
