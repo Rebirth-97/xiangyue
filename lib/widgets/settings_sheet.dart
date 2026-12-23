@@ -5,6 +5,9 @@ import 'package:flutter/services.dart';
 import '../models/audio_format_spec.dart';
 import '../models/mock_music_data.dart';
 import '../models/player_settings.dart';
+import '../services/app_storage_service.dart';
+import '../services/config_backup_service_web.dart'
+    if (dart.library.io) '../services/config_backup_service_io.dart';
 import '../services/custom_audio_source_service_web.dart'
     if (dart.library.io) '../services/custom_audio_source_service_io.dart';
 import '../services/download_service_web.dart'
@@ -34,6 +37,8 @@ class SettingsSheet extends StatefulWidget {
     required this.onPlatformSongsImported,
     this.onSourceSongsScanned,
     this.onPlayOnlineSong,
+    this.onCaptureAppState,
+    this.onRestoreAppState,
   });
 
   final PlayerSettings settings;
@@ -43,6 +48,8 @@ class SettingsSheet extends StatefulWidget {
   final void Function(LibrarySource source, List<SongInfo> songs, String message)?
       onSourceSongsScanned;
   final ValueChanged<SongInfo>? onPlayOnlineSong;
+  final PersistedAppState Function()? onCaptureAppState;
+  final Future<void> Function(PersistedAppState restored)? onRestoreAppState;
 
   @override
   State<SettingsSheet> createState() => _SettingsSheetState();
@@ -159,6 +166,19 @@ class _SettingsSheetState extends State<SettingsSheet> {
                       ],
                     ),
                   ),
+                  TextButton.icon(
+                    style: TextButton.styleFrom(
+                      foregroundColor: _accentGreen,
+                      backgroundColor: _accentGreen.withValues(alpha: 0.10),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      shape: const StadiumBorder(),
+                    ),
+                    onPressed: _openConfigBackupRestoreDialog,
+                    icon: const Icon(Icons.settings_backup_restore_rounded, size: 16),
+                    label: const Text('备份/恢复', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                  ),
                   IconButton(
                     tooltip: '关闭设置',
                     onPressed: () => Navigator.of(context).pop(),
@@ -199,6 +219,207 @@ class _SettingsSheetState extends State<SettingsSheet> {
           ],
         ),
       ),
+      ),
+    );
+  }
+
+  // ===================== 应用配置备份与恢复 =====================
+  String? _backupBannerText;
+  bool _backupBannerSuccess = true;
+  bool _isBackupBusy = false;
+
+  final ValueNotifier<int> _backupTick = ValueNotifier<int>(0);
+
+  void _setBusy(bool v) {
+    if (!mounted) return;
+    setState(() => _isBackupBusy = v);
+    _backupTick.value++;
+  }
+
+  void _setBackupBanner(String text, bool ok) {
+    if (!mounted) return;
+    setState(() {
+      _backupBannerText = text;
+      _backupBannerSuccess = ok;
+    });
+    _backupTick.value++;
+  }
+
+  Future<void> _runBackupExport() async {
+    final capture = widget.onCaptureAppState;
+    if (capture == null || _isBackupBusy) return;
+    _setBusy(true);
+    final res = await ConfigBackupService.exportBackupFile(capture());
+    if (!mounted) return;
+    _setBusy(false);
+    if (!res.cancelled) _setBackupBanner(res.message, res.ok);
+  }
+
+  Future<void> _applyRestore(PersistedAppState restored) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dctx) => AlertDialog(
+        title: const Text('确认恢复配置？'),
+        content: Text(
+          '将用备份覆盖当前全部配置：\n'
+          '${restored.settings.librarySources.length} 个曲库源 · ${restored.settings.customSources.length} 个自定义音源\n'
+          '${restored.settings.customPlaylists.length} 个自建歌单 · ${restored.playlist.length} 首曲目 · ${restored.favoriteSongIds.length} 首收藏',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(dctx).pop(false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.of(dctx).pop(true), child: const Text('恢复')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    await widget.onRestoreAppState?.call(restored);
+  }
+
+  Future<void> _runBackupImportFile() async {
+    if (_isBackupBusy) return;
+    _setBusy(true);
+    final res = await ConfigBackupService.importBackupFile();
+    if (!mounted) return;
+    _setBusy(false);
+    if (res.ok && res.state != null) {
+      await _applyRestore(res.state!);
+    } else if (!res.cancelled || res.message.contains('粘贴')) {
+      _setBackupBanner(res.message, false);
+    }
+  }
+
+  Future<void> _copyBackupToClipboard() async {
+    final capture = widget.onCaptureAppState;
+    if (capture == null) return;
+    final text = await ConfigBackupService.exportToJsonText(capture());
+    await Clipboard.setData(ClipboardData(text: text));
+    _setBackupBanner('配置码已复制到剪贴板（${(text.length / 1024).toStringAsFixed(1)} KB）', true);
+  }
+
+  Future<void> _restoreFromClipboard() async {
+    final data = await Clipboard.getData('text/plain');
+    final text = data?.text ?? '';
+    if (text.trim().isEmpty) {
+      _setBackupBanner('剪贴板为空，请先复制配置备份内容', false);
+      return;
+    }
+    try {
+      final state = await ConfigBackupService.importFromJsonText(text);
+      await _applyRestore(state);
+    } on FormatException catch (e) {
+      _setBackupBanner(e.message, false);
+    }
+  }
+
+  Widget _buildConfigBackupRestoreCard() {
+    Widget action(IconData icon, String label, VoidCallback onTap, {bool primary = false}) {
+      return Expanded(
+        child: primary
+            ? FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: _accentGreen,
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                ),
+                onPressed: _isBackupBusy ? null : onTap,
+                icon: Icon(icon, size: 16),
+                label: Text(label, style: const TextStyle(fontSize: 12.5)),
+              )
+            : OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: _inkPrimary,
+                  side: const BorderSide(color: _borderSoft),
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                ),
+                onPressed: _isBackupBusy ? null : onTap,
+                icon: Icon(icon, size: 16, color: _accentGreen),
+                label: Text(label, style: const TextStyle(fontSize: 12.5)),
+              ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: _cardBg,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: _borderSoft),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.settings_backup_restore_rounded, color: _accentGreen, size: 20),
+              const SizedBox(width: 8),
+              const Text(
+                '应用配置备份与恢复',
+                style: TextStyle(color: _inkPrimary, fontSize: 15, fontWeight: FontWeight.w700),
+              ),
+              const Spacer(),
+              if (_isBackupBusy)
+                const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(strokeWidth: 2, color: _accentGreen),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '当前：${_settings.librarySources.length} 个曲库源 · ${_settings.customSources.length} 个音源 · ${_settings.customPlaylists.length} 个自建歌单\n'
+            '包含曲库源与 NAS 账号、JS 音源脚本、音源仓库、导入歌单与曲目、收藏、歌词/音质/下载/布局偏好。重装 App 后可导入备份一键恢复。',
+            style: const TextStyle(color: _inkSecondary, fontSize: 11.5, height: 1.4),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              action(Icons.save_alt_rounded, '备份配置文件', _runBackupExport, primary: true),
+              const SizedBox(width: 8),
+              action(Icons.restore_page_outlined, '恢复配置', _runBackupImportFile, primary: true),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              action(Icons.copy_rounded, '复制配置码', _copyBackupToClipboard),
+              const SizedBox(width: 8),
+              action(Icons.content_paste_rounded, '粘贴配置码恢复', _restoreFromClipboard),
+            ],
+          ),
+          if (_backupBannerText != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              _backupBannerText!,
+              style: TextStyle(
+                color: _backupBannerSuccess ? _accentGreen : const Color(0xFFB91C1C),
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  void _openConfigBackupRestoreDialog() {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      isScrollControlled: true,
+      builder: (bctx) => StatefulBuilder(
+        builder: (bctx, setLocal) => Container(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+          decoration: const BoxDecoration(
+            color: _bgSurface,
+            borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+          ),
+          child: SafeArea(
+            top: false,
+            child: ValueListenableBuilder<int>(valueListenable: _backupTick, builder: (_, _, _) => _buildConfigBackupRestoreCard()),
+          ),
+        ),
       ),
     );
   }
@@ -332,6 +553,8 @@ class _SettingsSheetState extends State<SettingsSheet> {
           ),
         ],
         ..._settings.librarySources.map(_buildLibrarySourceCard),
+        const SizedBox(height: 6),
+        _buildConfigBackupRestoreCard(),
         const SizedBox(height: 6),
         _infoTipCard(
           icon: Icons.verified_user_outlined,

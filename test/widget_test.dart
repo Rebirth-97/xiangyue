@@ -8,6 +8,7 @@ import 'package:xiangyue_music/models/mock_music_data.dart';
 import 'package:xiangyue_music/models/player_settings.dart';
 import 'package:xiangyue_music/services/app_storage_service.dart';
 import 'package:xiangyue_music/services/audio_duration_parser.dart';
+import 'package:xiangyue_music/services/config_backup_codec.dart';
 import 'package:xiangyue_music/services/lyrics_adapt_service_io.dart';
 import 'package:xiangyue_music/services/mood_theme_engine.dart';
 import 'package:xiangyue_music/widgets/irregular_islands_painter.dart';
@@ -291,5 +292,54 @@ void main() {
     expect(find.text('收藏夹'), findsOneWidget);
     expect(find.text('下载管理'), findsOneWidget);
     expect(find.text('平台歌单'), findsOneWidget);
+  });
+
+  test('ConfigBackupCodec round-trips full app state and rejects invalid JSON', () async {
+    final settings = PlayerSettings();
+    settings.librarySources[1] = LibrarySource(
+      id: 'nas1',
+      name: 'NAS',
+      type: LibrarySourceType.lanNas,
+      protocol: 'SMB3',
+      hostOrPath: '192.168.5.88',
+      port: 445,
+      remotePath: '/Music',
+      username: 'u',
+      passwordOrToken: 'p@ss',
+      enabled: true,
+    );
+    final song = SongInfo(
+      id: 's1',
+      title: '晴天',
+      artist: '周杰伦',
+      quality: AudioQuality.sq,
+      duration: const Duration(minutes: 4),
+      initialPosition: Duration.zero,
+      lyrics: const [],
+    );
+    final json = await ConfigBackupCodec.encodeBackup(PersistedAppState(
+      settings: settings,
+      playlist: [song],
+      recentlyPlayed: const [],
+      favoriteSongIds: {'s1'},
+      loopMode: PlayLoopMode.singleLoop,
+      songIndex: 0,
+    ));
+    final restored = await ConfigBackupCodec.decodeBackup('\uFEFF$json');
+    expect(restored.settings.librarySources[1].passwordOrToken, 'p@ss');
+    expect(restored.playlist.single.title, '晴天');
+    expect(restored.favoriteSongIds, contains('s1'));
+    expect(restored.loopMode, PlayLoopMode.singleLoop);
+    expect(() => ConfigBackupCodec.decodeBackup('{"foo":1}'), throwsFormatException);
+  });
+
+  test('Double-tap zone: lyrics area is outside bottom islands, island body is inside', () {
+    final m = IslandLayoutMetrics(const Size(414, 760));
+    bool inIslands(Offset p) =>
+        m.buildCharacterArcPath().contains(p) ||
+        m.buildWhiteIslandPath().contains(p) ||
+        m.buildGreenZonePath().contains(p);
+    expect(inIslands(const Offset(207, 300)), isFalse);
+    expect(inIslands(const Offset(30, 740)), isTrue);
   });
 }

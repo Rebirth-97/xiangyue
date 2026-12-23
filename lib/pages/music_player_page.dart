@@ -1131,6 +1131,53 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     });
   }
 
+  PersistedAppState _captureCurrentAppState() => PersistedAppState(
+        settings: _settings,
+        playlist: List<SongInfo>.from(_playlist),
+        recentlyPlayed: List<SongInfo>.from(_recentlyPlayed),
+        favoriteSongIds: Set<String>.from(_favoriteSongIds),
+        loopMode: _loopMode,
+        songIndex: _songIndex,
+      );
+
+  Future<void> _applyRestoredAppState(PersistedAppState restored) async {
+    ++_loadEpoch;
+    _hasRealAudioSource = false;
+    _loadedSongId = null;
+    try {
+      await _audioPlayer?.stop();
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() {
+      _settings = restored.settings;
+      _playlist
+        ..clear()
+        ..addAll(restored.playlist);
+      _recentlyPlayed
+        ..clear()
+        ..addAll(restored.recentlyPlayed);
+      _favoriteSongIds
+        ..clear()
+        ..addAll(restored.favoriteSongIds);
+      _loopMode = restored.loopMode;
+      _songIndex = _playlist.isEmpty ? 0 : restored.songIndex.clamp(0, _playlist.length - 1);
+      _currentQuality = _settings.audio.defaultQuality;
+      _isMirrored = _settings.isBottomLayoutMirrored;
+      _mirrorController.value = _isMirrored ? 1.0 : 0.0;
+      _currentPosition = Duration.zero;
+      _activeLyricIndex = 0;
+      _isPlaying = false;
+    });
+    _persistState();
+    _refreshMoodAndPaletteForCurrentSong();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _scrollLyricsToIndex(0, animated: false);
+    });
+    _showStatusToast(
+      '已恢复配置：${_settings.librarySources.length} 个曲库源 · ${_settings.customSources.length} 个音源 · ${_playlist.length} 首曲目',
+    );
+  }
+
   void _openSettingsSheet() {
     setState(() => _isModalSheetOpen = true);
     showModalBottomSheet<void>(
@@ -1199,6 +1246,11 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
         onPlayOnlineSong: (song) {
           Navigator.of(ctx).pop();
           _playSpecificSong(song);
+        },
+        onCaptureAppState: _captureCurrentAppState,
+        onRestoreAppState: (restored) async {
+          await _applyRestoredAppState(restored);
+          if (ctx.mounted) Navigator.of(ctx).pop();
         },
       ),
     ).whenComplete(() {
@@ -1271,13 +1323,21 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     return false;
   }
 
+  /// 仅底部三块异型岛屿（角色区 / 白色操控岛 / 功能区）的非按钮区域可双击切换布局
+  bool _isPointOnBottomNonButtonIsland(Offset pos, IslandLayoutMetrics m) {
+    if (_isPointOnControlButton(pos, m)) return false;
+    return m.buildCharacterArcPath().contains(pos) ||
+        m.buildWhiteIslandPath().contains(pos) ||
+        m.buildGreenZonePath().contains(pos);
+  }
+
   void _handleStackPointerDown(PointerDownEvent e, IslandLayoutMetrics currentMetrics) {
     if (_isModalSheetOpen || _activePopover != _ActiveTopPopover.none) {
       _pointerDownPos = null;
       _lastNonButtonTapAt = null;
       return;
     }
-    if (_isPointOnControlButton(e.localPosition, currentMetrics)) {
+    if (!_isPointOnBottomNonButtonIsland(e.localPosition, currentMetrics)) {
       _pointerDownPos = null;
       _lastNonButtonTapAt = null;
       return;
@@ -1298,7 +1358,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     // 排除滑动/长按，仅识别干脆的点击
     if (now.difference(downAt).inMilliseconds > 260) return;
     if ((e.localPosition - downPos).distance > 18.0) return;
-    if (_isPointOnControlButton(e.localPosition, currentMetrics)) {
+    if (!_isPointOnBottomNonButtonIsland(e.localPosition, currentMetrics)) {
       _lastNonButtonTapAt = null;
       return;
     }
@@ -2052,15 +2112,8 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
                                         };
                                       }
 
-                                      return GestureDetector(
-                                        behavior: HitTestBehavior.opaque,
-                                        onTap: () {
-                                          HapticFeedback.selectionClick();
-                                          _updatePosition(line.timestamp);
-                                          if (_hasRealAudioSource) {
-                                            unawaited(_performAudioSeek(line.timestamp));
-                                          }
-                                        },
+                                      // 歌词区仅支持上下拖动滚动调整进度，不响应点击/双击
+                                      return SizedBox.expand(
                                         child: Center(
                                           child: Padding(
                                             padding: EdgeInsets.symmetric(horizontal: 12 * s),

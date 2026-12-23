@@ -1,6 +1,8 @@
 package com.xiangyue.xiangyue_music
 
 import android.Manifest
+import android.app.Activity
+import android.content.Intent
 import android.annotation.SuppressLint
 import android.content.ContentUris
 import android.content.pm.PackageManager
@@ -32,6 +34,11 @@ class MainActivity : FlutterActivity() {
     private val channelName = "com.xiangyue.music/js_runtime"
     private val localMediaChannelName = "com.xiangyue.music/local_media"
     private val reqCodeAudioPerm = 20261
+    private val reqCodeExportBackup = 20262
+    private val reqCodeImportBackup = 20263
+    private var pendingBackupExportContent: String? = null
+    private var pendingBackupExportResult: MethodChannel.Result? = null
+    private var pendingBackupImportResult: MethodChannel.Result? = null
     private lateinit var methodChannel: MethodChannel
     private lateinit var localMediaChannel: MethodChannel
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -123,6 +130,47 @@ class MainActivity : FlutterActivity() {
                         }.start()
                     }
                 }
+                "exportBackupFile" -> {
+                    val fileName = call.argument<String>("fileName") ?: "XiangYue_Backup.json"
+                    val content = call.argument<String>("content") ?: ""
+                    pendingBackupExportResult?.success(
+                        JSONObject().put("ok", false).put("error", "已有正在进行的导出操作").toString()
+                    )
+                    pendingBackupExportContent = content
+                    pendingBackupExportResult = result
+                    try {
+                        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "application/json"
+                            putExtra(Intent.EXTRA_TITLE, fileName)
+                        }
+                        startActivityForResult(intent, reqCodeExportBackup)
+                    } catch (e: Exception) {
+                        pendingBackupExportResult = null
+                        pendingBackupExportContent = null
+                        result.success(JSONObject().put("ok", false).put("error", e.message ?: "无法打开系统文件保存器").toString())
+                    }
+                }
+                "importBackupFile" -> {
+                    pendingBackupImportResult?.success(
+                        JSONObject().put("ok", false).put("error", "已有正在进行的导入操作").toString()
+                    )
+                    pendingBackupImportResult = result
+                    try {
+                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                            putExtra(
+                                Intent.EXTRA_MIME_TYPES,
+                                arrayOf("application/json", "text/plain", "application/octet-stream")
+                            )
+                        }
+                        startActivityForResult(intent, reqCodeImportBackup)
+                    } catch (e: Exception) {
+                        pendingBackupImportResult = null
+                        result.success(JSONObject().put("ok", false).put("error", e.message ?: "无法打开系统文件选择器").toString())
+                    }
+                }
                 else -> result.notImplemented()
             }
         }
@@ -155,6 +203,51 @@ class MainActivity : FlutterActivity() {
                     arrayOf(requiredAudioPermission()),
                     reqCodeAudioPerm
                 )
+            }
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == reqCodeExportBackup) {
+            val res = pendingBackupExportResult
+            val body = pendingBackupExportContent ?: ""
+            pendingBackupExportResult = null
+            pendingBackupExportContent = null
+            val uri = data?.data
+            if (resultCode == Activity.RESULT_OK && uri != null) {
+                Thread {
+                    val payload = try {
+                        val out = contentResolver.openOutputStream(uri, "wt") ?: contentResolver.openOutputStream(uri)
+                        out?.use { it.write(body.toByteArray(Charsets.UTF_8)); it.flush() }
+                        JSONObject().put("ok", true).put("uri", uri.toString()).toString()
+                    } catch (e: Exception) {
+                        JSONObject().put("ok", false).put("error", e.message ?: "写入失败").toString()
+                    }
+                    mainHandler.post { res?.success(payload) }
+                }.start()
+            } else {
+                res?.success(JSONObject().put("ok", false).put("cancelled", true).toString())
+            }
+        } else if (requestCode == reqCodeImportBackup) {
+            val res = pendingBackupImportResult
+            pendingBackupImportResult = null
+            val uri = data?.data
+            if (resultCode == Activity.RESULT_OK && uri != null) {
+                Thread {
+                    val payload = try {
+                        val text = contentResolver.openInputStream(uri)?.use {
+                            it.bufferedReader(Charsets.UTF_8).readText()
+                        } ?: ""
+                        JSONObject().put("ok", true).put("content", text).toString()
+                    } catch (e: Exception) {
+                        JSONObject().put("ok", false).put("error", e.message ?: "读取失败").toString()
+                    }
+                    mainHandler.post { res?.success(payload) }
+                }.start()
+            } else {
+                res?.success(JSONObject().put("ok", false).put("cancelled", true).toString())
             }
         }
     }
