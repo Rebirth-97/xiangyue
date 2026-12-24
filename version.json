@@ -1,9 +1,9 @@
-﻿{
-    "versionCode":  1,
-    "versionName":  "1.0.0",
-    "changelog":  "1.系统通知栏常驻媒体播控卡片与状态栏图标\n2.异型流体界面与双 IP 角色情绪联动\n3.多库组合管理、SAF 配置备份恢复与 Gitee 反馈/双源更新",
-    "apkUrl":  "https://gitee.com/dream-feather-97/xiangyue/releases/download/v1.0.0/xiangyue-v1.0.0-arm64-release.apk",
-    "directDownload":  true,
-    "force":  false,
-    "sha256":  "910f23b2e43e6b8016f23d208efd31c52a2d19124930c86ca19d32eb8d51eab8"
+{
+  "versionCode": 1,
+  "versionName": "1.0.0",
+  "changelog": "1. 异型流体控制岛、双 IP 陪伴角色情绪联动与 5 套自定义主题外观\n2. 全新 6 大核心设置中心（曲库音源 / 主题外观 / 音质歌词 / 下载管理 / 备份恢复 / 反馈更新）\n3. 多源曲库与自定义 JS 音源聚合、无损解码与双语歌词自动适配\n4. 系统通知栏常驻媒体播控卡片、SAF 配置备份恢复与 Gitee 反馈/双源更新\n5. Universal 通用双架构正式版（内置 arm64-v8a / armeabi-v7a / x86_64，兼容手机与 WSA）",
+  "apkUrl": "https://gitee.com/dream-feather-97/xiangyue/releases/download/v1.0.0/xiangyue-v1.0.0-universal-release.apk",
+  "directDownload": true,
+  "force": false,
+  "sha256": "e518aa861a93377c15313a38588c2e7f9eaa1036c9931f66f53927180040e859"
 }
