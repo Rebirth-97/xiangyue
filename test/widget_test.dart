@@ -281,16 +281,16 @@ void main() {
     await tester.tap(find.bySemanticsLabel('播放'));
     await tester.pump(const Duration(milliseconds: 100));
 
-    // 验证单击微笑设置区打开重构后的 6 大核心模块设置中心及「主题外观」IP 角色切换
+    // 验证单击微笑设置区打开重构后的 6 大核心模块设置中心（音质歌词合并 + 备份恢复归位）
     await tester.tap(find.bySemanticsLabel('设置'));
     await tester.pump(const Duration(milliseconds: 300));
     await tester.pump(const Duration(milliseconds: 450));
     expect(find.text('享乐 · 专业设置中心'), findsOneWidget);
     expect(find.text('曲库音源'), findsOneWidget);
     expect(find.text('主题外观'), findsOneWidget);
-    expect(find.text('音质引擎'), findsOneWidget);
-    expect(find.text('歌词适配'), findsOneWidget);
+    expect(find.text('音质歌词'), findsOneWidget);
     expect(find.text('下载管理'), findsOneWidget);
+    expect(find.text('备份恢复'), findsOneWidget);
     expect(find.text('反馈更新'), findsOneWidget);
     // 验证「曲库音源」下内置三段子切换完整保留
     expect(find.text('曲库源'), findsOneWidget);
@@ -313,6 +313,16 @@ void main() {
     }
     expect(find.text('男孩角色'), findsOneWidget);
     expect(find.text('女孩角色'), findsOneWidget);
+    // 验证「音质歌词」合并入口包含音质引擎与歌词适配子切换
+    await tester.tap(find.text('音质歌词'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('音质引擎'), findsOneWidget);
+    expect(find.text('歌词适配'), findsOneWidget);
+    // 验证「备份恢复」已归位至六大核心模块
+    await tester.tap(find.text('备份恢复'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('应用配置备份与恢复'), findsOneWidget);
+    expect(find.text('备份配置文件'), findsOneWidget);
     // 验证「反馈更新」合并入口包含反馈需求与版本更新子切换
     await tester.tap(find.text('反馈更新'));
     await tester.pump(const Duration(milliseconds: 300));

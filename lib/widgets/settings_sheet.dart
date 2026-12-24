@@ -78,14 +78,15 @@ class _SettingsSheetState extends State<SettingsSheet> {
   static const List<({String label, IconData icon})> _tabs = [
     (label: '曲库音源', icon: Icons.library_music_rounded),
     (label: '主题外观', icon: Icons.palette_outlined),
-    (label: '音质引擎', icon: Icons.graphic_eq_rounded),
-    (label: '歌词适配', icon: Icons.subtitles_rounded),
+    (label: '音质歌词', icon: Icons.graphic_eq_rounded),
     (label: '下载管理', icon: Icons.download_for_offline_rounded),
+    (label: '备份恢复', icon: Icons.settings_backup_restore_rounded),
     (label: '反馈更新', icon: Icons.system_update_alt_rounded),
   ];
 
   int _selectedTab = 0;
   int _sourceSubTab = 0; // 0: 曲库源, 1: 自定义音源, 2: 平台导入
+  int _audioLyricsSubTab = 0; // 0: 音质引擎, 1: 歌词适配
   int _serviceSubTab = 0; // 0: 反馈需求, 1: 版本更新
   Color get _themeAccent => _settings.themePreset.accentColor;
   String? _scanBannerText;
@@ -179,7 +180,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
                           ),
                         ),
                         Text(
-                          '曲库音源 · 主题外观 · 无损引擎 · 服务更新',
+                          '曲库音源 · 主题外观 · 音质歌词 · 备份更新',
                           maxLines: 1,
                           softWrap: false,
                           overflow: TextOverflow.ellipsis,
@@ -189,25 +190,6 @@ class _SettingsSheetState extends State<SettingsSheet> {
                           ),
                         ),
                       ],
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  TextButton.icon(
-                    style: TextButton.styleFrom(
-                      foregroundColor: accent,
-                      backgroundColor: accent.withValues(alpha: 0.10),
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                      minimumSize: Size.zero,
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      shape: const StadiumBorder(),
-                    ),
-                    onPressed: _openConfigBackupRestoreDialog,
-                    icon: const Icon(Icons.settings_backup_restore_rounded, size: 15),
-                    label: const Text(
-                      '备份/恢复',
-                      maxLines: 1,
-                      softWrap: false,
-                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
                     ),
                   ),
                   IconButton(
@@ -232,6 +214,45 @@ class _SettingsSheetState extends State<SettingsSheet> {
             ),
             const SizedBox(height: 10),
 
+            // 二级子标签固定区（移出 SingleChildScrollView，避免与滚动手势竞争）
+            if (_selectedTab == 0)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                child: _buildSubSegmentBar(
+                  items: const [
+                    (label: '曲库源', icon: Icons.cloud_queue_rounded),
+                    (label: '自定义音源', icon: Icons.code_rounded),
+                    (label: '平台导入', icon: Icons.playlist_add_rounded),
+                  ],
+                  selectedIndex: _sourceSubTab,
+                  onChanged: (idx) => setState(() => _sourceSubTab = idx),
+                ),
+              )
+            else if (_selectedTab == 2)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                child: _buildSubSegmentBar(
+                  items: const [
+                    (label: '音质引擎', icon: Icons.graphic_eq_rounded),
+                    (label: '歌词适配', icon: Icons.subtitles_rounded),
+                  ],
+                  selectedIndex: _audioLyricsSubTab,
+                  onChanged: (idx) => setState(() => _audioLyricsSubTab = idx),
+                ),
+              )
+            else if (_selectedTab == 5)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                child: _buildSubSegmentBar(
+                  items: const [
+                    (label: '反馈需求', icon: Icons.feedback_outlined),
+                    (label: '版本更新', icon: Icons.system_update_rounded),
+                  ],
+                  selectedIndex: _serviceSubTab,
+                  onChanged: (idx) => setState(() => _serviceSubTab = idx),
+                ),
+              ),
+
             // 当前模块正文（独立滚动隔离，底部安全内边距）
             Expanded(
               child: SingleChildScrollView(
@@ -245,9 +266,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 child: switch (_selectedTab) {
                   0 => _buildMusicSourcesHubTab(),
                   1 => _buildThemeAppearanceTab(),
-                  2 => _buildAudioEngineTab(),
-                  3 => _buildLyricsAdaptTab(),
-                  4 => _buildDownloadManagerTab(),
+                  2 => _buildAudioLyricsHubTab(),
+                  3 => _buildDownloadManagerTab(),
+                  4 => _buildBackupRestoreTab(),
                   _ => _buildFeedbackAndUpdateHubTab(),
                 },
               ),
@@ -265,12 +286,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
   bool _backupBannerSuccess = true;
   bool _isBackupBusy = false;
 
-  final ValueNotifier<int> _backupTick = ValueNotifier<int>(0);
-
   void _setBusy(bool v) {
     if (!mounted) return;
     setState(() => _isBackupBusy = v);
-    _backupTick.value++;
   }
 
   void _setBackupBanner(String text, bool ok) {
@@ -279,7 +297,6 @@ class _SettingsSheetState extends State<SettingsSheet> {
       _backupBannerText = text;
       _backupBannerSuccess = ok;
     });
-    _backupTick.value++;
   }
 
   Future<void> _runBackupExport() async {
@@ -349,28 +366,43 @@ class _SettingsSheetState extends State<SettingsSheet> {
   }
 
   Widget _buildConfigBackupRestoreCard() {
+    final accent = _themeAccent;
     Widget action(IconData icon, String label, VoidCallback onTap, {bool primary = false}) {
       return Expanded(
         child: primary
             ? FilledButton.icon(
                 style: FilledButton.styleFrom(
-                  backgroundColor: _accentGreen,
+                  backgroundColor: accent,
                   foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(vertical: 10),
+                  padding: const EdgeInsets.symmetric(vertical: 11),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(13)),
                 ),
                 onPressed: _isBackupBusy ? null : onTap,
                 icon: Icon(icon, size: 16),
-                label: Text(label, style: const TextStyle(fontSize: 12.5)),
+                label: Text(
+                  label,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                ),
               )
             : OutlinedButton.icon(
                 style: OutlinedButton.styleFrom(
                   foregroundColor: _inkPrimary,
                   side: const BorderSide(color: _borderSoft),
-                  padding: const EdgeInsets.symmetric(vertical: 10),
+                  padding: const EdgeInsets.symmetric(vertical: 11),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(13)),
                 ),
                 onPressed: _isBackupBusy ? null : onTap,
-                icon: Icon(icon, size: 16, color: _accentGreen),
-                label: Text(label, style: const TextStyle(fontSize: 12.5)),
+                icon: Icon(icon, size: 16, color: accent),
+                label: Text(
+                  label,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                ),
               ),
       );
     }
@@ -387,7 +419,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
         children: [
           Row(
             children: [
-              const Icon(Icons.settings_backup_restore_rounded, color: _accentGreen, size: 20),
+              Icon(Icons.settings_backup_restore_rounded, color: accent, size: 20),
               const SizedBox(width: 8),
               const Text(
                 '应用配置备份与恢复',
@@ -395,20 +427,20 @@ class _SettingsSheetState extends State<SettingsSheet> {
               ),
               const Spacer(),
               if (_isBackupBusy)
-                const SizedBox(
+                SizedBox(
                   width: 14,
                   height: 14,
-                  child: CircularProgressIndicator(strokeWidth: 2, color: _accentGreen),
+                  child: CircularProgressIndicator(strokeWidth: 2, color: accent),
                 ),
             ],
           ),
           const SizedBox(height: 6),
           Text(
             '当前：${_settings.librarySources.length} 个曲库源 · ${_settings.customSources.length} 个音源 · ${_settings.customPlaylists.length} 个自建歌单\n'
-            '包含曲库源与 NAS 账号、JS 音源脚本、音源仓库、导入歌单与曲目、收藏、歌词/音质/下载/布局偏好。重装 App 后可导入备份一键恢复。',
-            style: const TextStyle(color: _inkSecondary, fontSize: 11.5, height: 1.4),
+            '包含曲库源与 NAS 账号、JS 音源脚本、音源仓库、导入歌单与曲目、收藏、主题/歌词/音质/下载/布局偏好。重装 App 后可导入备份一键恢复。',
+            style: const TextStyle(color: _inkSecondary, fontSize: 11.5, height: 1.45),
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 12),
           Row(
             children: [
               action(Icons.save_alt_rounded, '备份配置文件', _runBackupExport, primary: true),
@@ -425,13 +457,23 @@ class _SettingsSheetState extends State<SettingsSheet> {
             ],
           ),
           if (_backupBannerText != null) ...[
-            const SizedBox(height: 8),
-            Text(
-              _backupBannerText!,
-              style: TextStyle(
-                color: _backupBannerSuccess ? _accentGreen : const Color(0xFFB91C1C),
-                fontSize: 12,
-                fontWeight: FontWeight.w500,
+            const SizedBox(height: 10),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: _backupBannerSuccess
+                    ? accent.withValues(alpha: 0.10)
+                    : const Color(0xFFFEE2E2),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Text(
+                _backupBannerText!,
+                style: TextStyle(
+                  color: _backupBannerSuccess ? accent : const Color(0xFFB91C1C),
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
           ],
@@ -440,24 +482,28 @@ class _SettingsSheetState extends State<SettingsSheet> {
     );
   }
 
-  void _openConfigBackupRestoreDialog() {
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: Colors.transparent,
-      isScrollControlled: true,
-      builder: (bctx) => StatefulBuilder(
-        builder: (bctx, setLocal) => Container(
-          padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
-          decoration: const BoxDecoration(
-            color: _bgSurface,
-            borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-          ),
-          child: SafeArea(
-            top: false,
-            child: ValueListenableBuilder<int>(valueListenable: _backupTick, builder: (_, _, _) => _buildConfigBackupRestoreCard()),
-          ),
+  /// 模块 3：音质与歌词中心（合并原「音质引擎」与「歌词适配」，通过固定二级胶囊切换）
+  Widget _buildAudioLyricsHubTab() {
+    return _audioLyricsSubTab == 0 ? _buildAudioEngineTab() : _buildLyricsAdaptTab();
+  }
+
+  /// 模块 5：配置备份与恢复中心（由顶栏独立归位至核心六大模块）
+  Widget _buildBackupRestoreTab() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _sectionHeader(
+          title: '配置备份与恢复',
+          subtitle: '支持系统文件（SAF）导出导入与跨设备剪贴板配置码一键迁移',
         ),
-      ),
+        const SizedBox(height: 10),
+        _buildConfigBackupRestoreCard(),
+        const SizedBox(height: 12),
+        _infoTipCard(
+          icon: Icons.verified_user_outlined,
+          text: '提示：备份文件为标准 JSON 格式，换机或重装《享乐》后可完整还原曲库源、自定义 JS 音源、导入歌单、收藏列表及主题/音质/歌词偏好。',
+        ),
+      ],
     );
   }
 
@@ -530,103 +576,104 @@ class _SettingsSheetState extends State<SettingsSheet> {
     return Row(children: children);
   }
 
-  /// 二级分段胶囊切换器（用于「曲库音源」与「反馈更新」内部高内聚聚合）
+  /// 二级分段胶囊切换器（固定在滚动区上方，40dp 独立热区 + 6dp 物理间隔，防止边缘误触与串扰）
   Widget _buildSubSegmentBar({
     required List<({String label, IconData icon})> items,
     required int selectedIndex,
     required ValueChanged<int> onChanged,
   }) {
     final accent = _themeAccent;
-    return Container(
-      padding: const EdgeInsets.all(4),
-      decoration: BoxDecoration(
-        color: const Color(0xFFEAF1F8),
-        borderRadius: BorderRadius.circular(14),
-      ),
-      child: Row(
-        children: List.generate(items.length, (idx) {
-          final item = items[idx];
-          final active = idx == selectedIndex;
-          return Expanded(
-            key: ValueKey('sub_seg_${items.length}_${idx}_${item.label}'),
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: () {
-                if (idx == selectedIndex) return;
-                HapticFeedback.selectionClick();
-                onChanged(idx);
-              },
-              child: Container(
-                height: 34,
-                padding: const EdgeInsets.symmetric(horizontal: 6),
-                decoration: active
-                    ? BoxDecoration(
-                        color: _cardBg,
-                        borderRadius: BorderRadius.circular(11),
-                        boxShadow: [
-                          BoxShadow(
-                            color: const Color(0xFF0F172A).withValues(alpha: 0.06),
-                            blurRadius: 6,
-                            offset: const Offset(0, 2),
-                          ),
-                        ],
-                      )
-                    : null,
-                alignment: Alignment.center,
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        item.icon,
-                        size: 14,
-                        color: active ? accent : _inkSecondary,
-                      ),
-                      const SizedBox(width: 4),
-                      Text(
-                        item.label,
-                        maxLines: 1,
-                        softWrap: false,
-                        style: TextStyle(
-                          color: active ? _inkPrimary : _inkSecondary,
-                          fontSize: 12,
-                          fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-                        ),
+    final rowChildren = <Widget>[];
+    for (int idx = 0; idx < items.length; idx++) {
+      final item = items[idx];
+      final active = idx == selectedIndex;
+      if (idx > 0) {
+        rowChildren.add(const SizedBox(width: 6));
+      }
+      rowChildren.add(
+        Expanded(
+          key: ValueKey('sub_seg_${items.length}_${idx}_${item.label}'),
+          child: Container(
+            height: 40,
+            decoration: active
+                ? BoxDecoration(
+                    color: _cardBg,
+                    borderRadius: BorderRadius.circular(11),
+                    boxShadow: [
+                      BoxShadow(
+                        color: const Color(0xFF0F172A).withValues(alpha: 0.06),
+                        blurRadius: 6,
+                        offset: const Offset(0, 2),
                       ),
                     ],
+                  )
+                : null,
+            child: Material(
+              color: Colors.transparent,
+              borderRadius: BorderRadius.circular(11),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(11),
+                splashColor: accent.withValues(alpha: 0.12),
+                highlightColor: accent.withValues(alpha: 0.06),
+                onTap: () {
+                  if (idx == selectedIndex) return;
+                  HapticFeedback.selectionClick();
+                  onChanged(idx);
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  child: Center(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            item.icon,
+                            size: 15,
+                            color: active ? accent : _inkSecondary,
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            item.label,
+                            maxLines: 1,
+                            softWrap: false,
+                            style: TextStyle(
+                              color: active ? _inkPrimary : _inkSecondary,
+                              fontSize: 12.5,
+                              fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
               ),
             ),
-          );
-        }),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: const Color(0xFFEAF1F8),
+        borderRadius: BorderRadius.circular(15),
       ),
+      child: Row(children: rowChildren),
     );
   }
 
   /// 模块 1：曲库音源中心（聚合曲库源 / 自定义音源 / 平台导入，全部功能完整保留）
   Widget _buildMusicSourcesHubTab() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        _buildSubSegmentBar(
-          items: const [
-            (label: '曲库源', icon: Icons.cloud_queue_rounded),
-            (label: '自定义音源', icon: Icons.code_rounded),
-            (label: '平台导入', icon: Icons.playlist_add_rounded),
-          ],
-          selectedIndex: _sourceSubTab,
-          onChanged: (idx) => setState(() => _sourceSubTab = idx),
-        ),
-        const SizedBox(height: 12),
-        switch (_sourceSubTab) {
-          0 => _buildLibrarySourcesTab(),
-          1 => _buildCustomAudioSourcesTab(),
-          _ => _buildPlatformImportTab(),
-        },
-      ],
-    );
+    return switch (_sourceSubTab) {
+      0 => _buildLibrarySourcesTab(),
+      1 => _buildCustomAudioSourcesTab(),
+      _ => _buildPlatformImportTab(),
+    };
   }
 
   /// 模块 2：主题与外观（全新独立视觉模块：主题色板 + 实时预览 + IP 角色 + 背景/气泡/镜像开关）
@@ -853,30 +900,16 @@ class _SettingsSheetState extends State<SettingsSheet> {
 
   /// 模块 6：反馈与版本更新中心（合并原「反馈需求」与「更新推送」，保留全部 Gitee 能力）
   Widget _buildFeedbackAndUpdateHubTab() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        _buildSubSegmentBar(
-          items: const [
-            (label: '反馈需求', icon: Icons.feedback_outlined),
-            (label: '版本更新', icon: Icons.system_update_rounded),
-          ],
-          selectedIndex: _serviceSubTab,
-          onChanged: (idx) => setState(() => _serviceSubTab = idx),
-        ),
-        const SizedBox(height: 12),
-        if (_serviceSubTab == 0)
-          GiteeFeedbackTab(
-            settings: _settings,
-            currentSong: widget.currentSong,
-            onSettingsChanged: _notifyChanged,
-          )
-        else
-          GiteeUpdateTab(
-            settings: _settings,
-            onSettingsChanged: _notifyChanged,
-          ),
-      ],
+    if (_serviceSubTab == 0) {
+      return GiteeFeedbackTab(
+        settings: _settings,
+        currentSong: widget.currentSong,
+        onSettingsChanged: _notifyChanged,
+      );
+    }
+    return GiteeUpdateTab(
+      settings: _settings,
+      onSettingsChanged: _notifyChanged,
     );
   }
 
