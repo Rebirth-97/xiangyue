@@ -117,7 +117,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
   @override
   Widget build(BuildContext context) {
     final screenSize = MediaQuery.sizeOf(context);
-    final sheetHeight = (screenSize.height * 0.88).clamp(420.0, 820.0);
+    final sheetHeight = screenSize.height <= 480.0
+        ? (screenSize.height * 0.92).clamp(260.0, 460.0)
+        : (screenSize.height * 0.88).clamp(420.0, 820.0);
 
     final accent = _themeAccent;
     return MediaQuery.withClampedTextScaling(

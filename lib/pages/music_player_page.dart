@@ -2469,39 +2469,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
         backgroundColor: const Color(0xFFEAF2F8),
         body: LayoutBuilder(
           builder: (context, constraints) {
-            // 超宽桌面/平板/折叠屏展开/横屏或分屏短画幅自动居中呈现标准手机比例画幅，所有竖屏安卓手机 100% 全屏适配
-            final double aspect = constraints.maxHeight / math.max(1.0, constraints.maxWidth);
-            final bool useCenteredFrame =
-                (constraints.maxWidth > 540 && constraints.maxHeight > 640) || aspect < 1.62;
-            if (useCenteredFrame) {
-              final targetH = constraints.maxHeight;
-              final targetW = (targetH * (1242.0 / 2280.0)).clamp(280.0, 480.0);
-              return Container(
-                decoration: const BoxDecoration(
-                  gradient: RadialGradient(
-                    center: Alignment.center,
-                    radius: 1.2,
-                    colors: [Color(0xFF1A314F), Color(0xFF0A1424)],
-                  ),
-                ),
-                alignment: Alignment.center,
-                child: Container(
-                  width: targetW,
-                  height: targetH,
-                  decoration: BoxDecoration(
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(alpha: 0.48),
-                        blurRadius: 42,
-                        spreadRadius: 6,
-                      ),
-                    ],
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: _buildPlayerStack(Size(targetW, targetH)),
-                ),
-              );
-            }
+            // 全尺寸自适应铺满整个可用窗口（兼容所有比例安卓手机、自由小窗、分屏、折叠屏与平板），彻底消除左右黑条
             return _buildPlayerStack(Size(constraints.maxWidth, constraints.maxHeight));
           },
         ),
@@ -2959,11 +2927,13 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
 
   Widget _buildLyricsAndHeaderLayer(IslandLayoutMetrics metrics, MoodPalette palette) {
     final s = metrics.scale;
-    // 短屏(如 16:9)自动压缩顶部留白以保障 5 行大号歌词完整显示，长屏(20:9/21:9)保持舒展比例
-    final double vCompact = (metrics.size.height / (metrics.size.width * 1.95)).clamp(0.45, 1.05);
-    // 将 5 行歌词区底部精准对齐橙色横线（位于上移后红框顶部蓝线上方约 82 SVG 单位）
+    // 将歌词区底部锚定在异型控制岛上方，同时对小窗/分屏/矮屏做安全夹逼，避免覆盖控制岛或压没歌名
+    final double rawBottomY = metrics.mapSvgPoint(0, -72.0).dy;
     final double lyricsAreaBottomY =
-        metrics.mapSvgPoint(0, -82.0).dy.clamp(320.0, metrics.size.height * 0.72);
+        rawBottomY.clamp(metrics.size.height * 0.40, metrics.size.height * 0.74);
+    // 根据上方可用高度自动压缩顶部留白：小窗/分屏紧凑舒展，长屏(20:9/21:9)保持原比例
+    final double vCompact =
+        (lyricsAreaBottomY / math.max(1.0, metrics.size.width * 1.16)).clamp(0.16, 1.05);
 
     // 自适应高对比度排版配色：极浅纯白底自动切换深墨蓝，其余彩色/深色/风景封面统一使用通透高亮白层次 + 双重电影感阴影
     final bool useDarkInk = palette.isVeryLightBackdrop;
@@ -2990,20 +2960,20 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              // 将“正在播放 · Now Playing”下移至原先曲目标题的位置
-              SizedBox(height: 96 * s * vCompact),
+              // 将“正在播放 · Now Playing”下移至原先曲目标题的位置（小窗/矮屏自动收紧留白）
+              SizedBox(height: (96 * s * vCompact).clamp(6.0, 48.0)),
               Text(
                 '正在播放 · Now Playing',
                 style: TextStyle(
                   color: headerSecondary,
-                  fontSize: (40 * s).clamp(13.0, 20.0),
+                  fontSize: (40 * s).clamp(12.0, 20.0),
                   fontWeight: FontWeight.w500,
                   letterSpacing: 0.4,
                   shadows: headerShadows,
                 ),
               ),
               // 将曲目标题内容下移至图一红框位置
-              SizedBox(height: 118 * s * vCompact),
+              SizedBox(height: (118 * s * vCompact).clamp(8.0, 56.0)),
               // 大号加粗歌名（空曲库时显示友好空态提示）
               Text(
                 _currentSong?.title ?? '暂无播放曲目',
@@ -3012,13 +2982,13 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
                   color: headerPrimary,
-                  fontSize: (72 * s).clamp(22.0, 34.0),
+                  fontSize: (72 * s).clamp(18.0, 34.0),
                   fontWeight: FontWeight.w700,
                   letterSpacing: 0.3,
                   shadows: headerShadows,
                 ),
               ),
-              SizedBox(height: 16 * s),
+              SizedBox(height: (16 * s * vCompact).clamp(4.0, 12.0)),
               // 次级歌手名 + 右侧紧跟半透明圆角胶囊标签 (Hi-Res)
               Row(
                 mainAxisAlignment: MainAxisAlignment.center,
@@ -3061,12 +3031,12 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
                   ),
                 ],
               ),
-              SizedBox(height: 24 * s),
-              // 5 行居中滚动歌词（空曲库时显示引导提示）
+              SizedBox(height: (24 * s * vCompact).clamp(6.0, 16.0)),
+              // 5 行居中滚动歌词（小窗矮屏自动退化为 3 行高可读显示）
               Expanded(
                 child: LayoutBuilder(
                   builder: (context, lyricBox) {
-                    if (lyricBox.maxHeight < 90.0) {
+                    if (lyricBox.maxHeight < 52.0) {
                       return const SizedBox.shrink();
                     }
                     final activeSong = _currentSong;
@@ -3103,9 +3073,11 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
                         ),
                       );
                     }
-                    // 歌词放大 0.5 倍（1.5x），并将最后一行（第 5 行）精准贴齐底部橙色横线
-                    final double preferredExtent = (128.0 * s).clamp(38.0, 58.0);
-                    final double maxFitExtent = (lyricBox.maxHeight / 5.0).clamp(28.0, 62.0);
+                    // 歌词放大 0.5 倍（1.5x），小窗矮屏按 3 行自适应，标准屏精准展示 5 行
+                    final double visibleLines = lyricBox.maxHeight < 150.0 ? 3.0 : 5.0;
+                    final double preferredExtent = (128.0 * s).clamp(32.0, 58.0);
+                    final double maxFitExtent =
+                        (lyricBox.maxHeight / visibleLines).clamp(24.0, 62.0);
                     final double itemExtent = math.min(preferredExtent, maxFitExtent);
 
                     if ((_lyricItemExtent - itemExtent).abs() > 0.5) {

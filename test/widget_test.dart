@@ -115,6 +115,19 @@ void main() {
     expect(mirrored.buildGreenZonePath().getBounds().left, closeTo(0.0, 2.0));
     expect(mirrored.prevTrackCenter.dx, lessThan(mirrored.mainPlayCenter.dx));
     expect(mirrored.nextTrackCenter.dx, greaterThan(mirrored.mainPlayCenter.dx));
+
+    // 验证安卓自由小窗(360x520)与超宽/横屏(640x400)无黑条全宽延展且底部岛不溢出上半屏
+    final freeform = IslandLayoutMetrics(const Size(360, 520));
+    expect(freeform.horizontalOffset, closeTo(0.0, 0.5));
+    expect(freeform.buildCharacterArcPath().getBounds().left, closeTo(0.0, 1.0));
+    expect(freeform.buildSmileCornerPath().getBounds().right, closeTo(360.0, 1.0));
+    expect(freeform.upperContentBottomY, greaterThan(220.0));
+
+    final landscape = IslandLayoutMetrics(const Size(640, 400));
+    expect(landscape.horizontalOffset, greaterThan(0.0));
+    expect(landscape.buildCharacterArcPath().getBounds().left, closeTo(0.0, 1.0));
+    expect(landscape.buildSmileCornerPath().getBounds().right, closeTo(640.0, 1.0));
+    expect(landscape.upperContentBottomY, greaterThanOrEqualTo(180.0));
   });
 
   test('AudioDurationParser classifies 16bit/44.1kHz FLAC as SQ and 24bit/96kHz FLAC as Hi-Res', () {

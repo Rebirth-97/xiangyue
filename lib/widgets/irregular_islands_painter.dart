@@ -8,7 +8,8 @@ import '../services/mood_theme_engine.dart';
 /// 支持默认布局 (`isMirrored = false`) 与水平镜像互换布局 (`isMirrored = true`)。
 class IslandLayoutMetrics {
   IslandLayoutMetrics(this.size, {this.isMirrored = false})
-      : scale = size.width / designWidth;
+      : scale = _computeScale(size),
+        horizontalOffset = _computeHorizontalOffset(size, _computeScale(size));
 
   static const double designWidth = 1242.0;
   static const double designHeight = 2280.0;
@@ -23,6 +24,20 @@ class IslandLayoutMetrics {
   /// 抬升后底部延伸至屏幕最底边对应的 SVG Y 坐标
   static const double svgBottomY = svgHeight + bottomLiftSvg;
 
+  /// 底部异型岛允许占用的最大窗口高度比例（保证小窗/分屏/横屏下上方歌词区至少保留 50% 可用空间）
+  static const double maxIslandHeightRatio = 0.50;
+
+  static double _computeScale(Size size) {
+    final widthScale = size.width / designWidth;
+    final heightCapScale = (size.height * maxIslandHeightRatio) / svgBottomY;
+    return math.min(widthScale, heightCapScale);
+  }
+
+  static double _computeHorizontalOffset(Size size, double scale) {
+    final renderedWidth = svgWidth * scale;
+    return math.max(0.0, (size.width - renderedWidth) * 0.5);
+  }
+
   /// 循环按钮外圈等距托弧圆心与半径（与白色操控岛底部循环圆瓣同心，保证四周间距完全一致）
   static const double loopCradleCx = 565.38;
   static const double loopCradleCy = 655.75;
@@ -30,6 +45,7 @@ class IslandLayoutMetrics {
 
   final Size size;
   final double scale;
+  final double horizontalOffset;
   final bool isMirrored;
 
   Path? _cachedCharPath;
@@ -39,7 +55,9 @@ class IslandLayoutMetrics {
 
   /// 将 `底部UI轮廓.svg` 中的局部坐标 `(svgX, svgY)` 映射到当前容器坐标（镜像态下自动水平翻转 X）
   Offset mapSvgPoint(double svgX, double svgY) {
-    final mappedX = isMirrored ? (svgWidth - svgX) * scale : svgX * scale;
+    final mappedX = isMirrored
+        ? horizontalOffset + (svgWidth - svgX) * scale
+        : horizontalOffset + svgX * scale;
     return Offset(
       mappedX,
       size.height - (svgBottomY - svgY) * scale,
@@ -49,7 +67,7 @@ class IslandLayoutMetrics {
   /// 将 `1242x2280` 全局基准坐标映射到当前容器坐标（底部锚定）
   Offset mapPoint(double designX, double designY) {
     return Offset(
-      designX * scale,
+      horizontalOffset + designX * scale,
       size.height - (designHeight - designY) * scale,
     );
   }
@@ -144,14 +162,16 @@ class IslandLayoutMetrics {
   /// 顶部信息与歌词区域可用的底部截止 Y（避开下方 SVG 顶部轮廓）
   double get upperContentBottomY => mapSvgPoint(0, -40.0).dy;
 
-  /// 构建左下角深色角色区 Path（底部沿与循环按钮外白轮廓等距的同心圆弧延伸至中线，再向下与绿色区无缝相连到底边）
+  /// 构建左下角深色角色区 Path（底部沿与循环按钮外白轮廓等距的同心圆弧延伸至中线，再向下与绿色区无缝相连到底边；超宽屏时自动向屏幕边缘平延防断层）
   Path buildCharacterArcPath() {
     if (_cachedCharPath != null) return _cachedCharPath!;
     final path = SvgPathParser.parse(characterZoneOpenSvgPath, this);
     final arcBottom = mapSvgPoint(loopCradleCx, loopCradleCy + loopCradleR);
     final bottomJoin = mapSvgPoint(loopCradleCx, svgBottomY);
-    final bottomLeft = mapSvgPoint(0.0, svgBottomY);
-    final topLeft = mapSvgPoint(0.0, 0.42);
+    final outerEdgeX = isMirrored ? size.width : 0.0;
+    final bottomOuter = Offset(outerEdgeX, size.height);
+    final topOuter = Offset(outerEdgeX, mapSvgPoint(0.0, 0.42).dy);
+    final topInner = mapSvgPoint(0.0, 0.42);
 
     path
       ..arcToPoint(
@@ -160,8 +180,9 @@ class IslandLayoutMetrics {
         clockwise: isMirrored,
       )
       ..lineTo(bottomJoin.dx, bottomJoin.dy)
-      ..lineTo(bottomLeft.dx, bottomLeft.dy)
-      ..lineTo(topLeft.dx, topLeft.dy)
+      ..lineTo(bottomOuter.dx, bottomOuter.dy)
+      ..lineTo(topOuter.dx, topOuter.dy)
+      ..lineTo(topInner.dx, topInner.dy)
       ..close();
     return _cachedCharPath = path;
   }
@@ -170,7 +191,7 @@ class IslandLayoutMetrics {
   Path buildWhiteIslandPath() =>
       _cachedWhitePath ??= SvgPathParser.parse(whiteIslandSvgPath, this);
 
-  /// 构建右下角绿色异型功能区 Path（底部沿与循环按钮外白轮廓等距的同心圆弧与左侧深色区无缝相连到底边）
+  /// 构建右下角绿色异型功能区 Path（底部沿与循环按钮外白轮廓等距的同心圆弧与左侧深色区无缝相连到底边；超宽屏时向屏幕边缘平延防断层）
   Path buildGreenZonePath() {
     if (_cachedGreenPath != null) return _cachedGreenPath!;
     final path = SvgPathParser.parse(greenZoneOpenLeftSvgPath, this);
@@ -195,11 +216,20 @@ class IslandLayoutMetrics {
       this,
     );
     path.extendWithPath(cutoutPath, Offset.zero);
+    if (horizontalOffset > 0.5) {
+      final outerEdgeX = isMirrored ? 0.0 : size.width;
+      final rightTop = mapSvgPoint(1241.81, 145.55);
+      final rightMid = mapSvgPoint(1241.81, 535.81);
+      path
+        ..lineTo(outerEdgeX, rightMid.dy)
+        ..lineTo(outerEdgeX, rightTop.dy)
+        ..lineTo(rightTop.dx, rightTop.dy);
+    }
     path.close();
     return _cachedGreenPath = path;
   }
 
-  /// 构建右下角微笑白色切角底板 Path（向下延伸至屏幕最底边，与绿色区缺口严丝合缝）
+  /// 构建右下角微笑白色切角底板 Path（向下延伸至屏幕最底边，超宽屏时同步平延至屏幕边缘）
   Path buildSmileCornerPath() {
     if (_cachedSmileCornerPath != null) return _cachedSmileCornerPath!;
     final fullD =
@@ -207,7 +237,16 @@ class IslandLayoutMetrics {
         'L1016.78,760.84'
         '$smileCornerArcRelSvgPath'
         'L1242,$svgBottomY Z';
-    return _cachedSmileCornerPath = SvgPathParser.parse(fullD, this);
+    final path = SvgPathParser.parse(fullD, this);
+    if (horizontalOffset > 0.5) {
+      final outerEdgeX = isMirrored ? 0.0 : size.width;
+      final edgeInner = mapSvgPoint(1242.0, 535.81);
+      final rect = isMirrored
+          ? Rect.fromLTRB(outerEdgeX, edgeInner.dy, edgeInner.dx, size.height)
+          : Rect.fromLTRB(edgeInner.dx, edgeInner.dy, outerEdgeX, size.height);
+      path.addRect(rect);
+    }
+    return _cachedSmileCornerPath = path;
   }
 
   /// 构建角落等宽微笑弧线 Path（自动适配默认右下与镜像左下角度）
