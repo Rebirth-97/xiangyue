@@ -20,6 +20,28 @@ enum IpCharacterRole {
   }
 }
 
+/// 应用视觉主题强调色预设
+enum AppThemePreset {
+  freshGreen('享乐翠绿', '默认自然绿调', Color(0xFF00C83C)),
+  forestPine('森野青松', '沉稳护眼深绿', Color(0xFF0F9D58)),
+  skyLake('晴空湖蓝', '清透水润微蓝', Color(0xFF0EA5E9)),
+  warmAmber('暖阳琥珀', '温润黑胶暖调', Color(0xFFF59E0B)),
+  mistViolet('柔雾紫藤', '夜听微醺柔紫', Color(0xFF8B5CF6));
+
+  const AppThemePreset(this.label, this.subtitle, this.accentColor);
+
+  final String label;
+  final String subtitle;
+  final Color accentColor;
+
+  static AppThemePreset fromName(String? name) {
+    for (final v in AppThemePreset.values) {
+      if (v.name == name) return v;
+    }
+    return AppThemePreset.freshGreen;
+  }
+}
+
 /// 曲库源类型：公网服务器 / 局域网 NAS / 本地存储路径
 enum LibrarySourceType {
   publicServer('公网服务器', 'IP / 域名远程直连'),
@@ -552,6 +574,8 @@ class PlayerSettings {
     this.isBottomLayoutMirrored = false,
     this.useCoverAsBackground = true,
     this.characterRole = IpCharacterRole.boy,
+    this.themePreset = AppThemePreset.freshGreen,
+    this.enableBubbleAnimation = true,
     String activeLibraryKey = 'src:src_local_default',
     List<String>? activeLibraryKeys,
     this.playlistMultiCombineMode = true,
@@ -578,6 +602,8 @@ class PlayerSettings {
   bool isBottomLayoutMirrored;
   bool useCoverAsBackground;
   IpCharacterRole characterRole;
+  AppThemePreset themePreset;
+  bool enableBubbleAnimation;
 
   /// 当前正在组合/显示的一个或多个曲库/歌单标识列表（支持单选或多库组合）：
   /// - `fav`：收藏夹（我喜欢的音乐）
@@ -695,6 +721,8 @@ class PlayerSettings {
         'isBottomLayoutMirrored': isBottomLayoutMirrored,
         'useCoverAsBackground': useCoverAsBackground,
         'characterRole': characterRole.name,
+        'themePreset': themePreset.name,
+        'enableBubbleAnimation': enableBubbleAnimation,
         'activeLibraryKey': activeLibraryKey,
         'activeLibraryKeys': activeLibraryKeys,
         'playlistMultiCombineMode': playlistMultiCombineMode,
@@ -743,6 +771,8 @@ class PlayerSettings {
       isBottomLayoutMirrored: (json['isBottomLayoutMirrored'] as bool?) ?? false,
       useCoverAsBackground: (json['useCoverAsBackground'] as bool?) ?? true,
       characterRole: IpCharacterRole.fromName(json['characterRole'] as String?),
+      themePreset: AppThemePreset.fromName(json['themePreset'] as String?),
+      enableBubbleAnimation: (json['enableBubbleAnimation'] as bool?) ?? true,
       activeLibraryKey: (json['activeLibraryKey'] as String?)?.isNotEmpty == true
           ? (json['activeLibraryKey'] as String)
           : 'src:src_local_default',

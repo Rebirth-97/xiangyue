@@ -229,8 +229,10 @@ class MediaPlaybackService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-        } catch (_: Exception) {
-            notificationManager.notify(NOTIFICATION_ID, notification)
+        } catch (_: Throwable) {
+            try {
+                notificationManager.notify(NOTIFICATION_ID, notification)
+            } catch (_: Throwable) {}
         }
     }
 

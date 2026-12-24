@@ -2371,6 +2371,14 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
           setState(() {
             _currentQuality = _settings.audio.defaultQuality;
             _activeLyricIndex = _findLyricIndexFor(_currentPosition);
+            if (_isMirrored != _settings.isBottomLayoutMirrored) {
+              _isMirrored = _settings.isBottomLayoutMirrored;
+              _mirrorController.animateTo(
+                _isMirrored ? 1.0 : 0.0,
+                duration: const Duration(milliseconds: 520),
+                curve: Curves.easeInOutCubic,
+              );
+            }
           });
           _persistState();
         },
@@ -2636,19 +2644,20 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
                       palette: palette,
                     ),
 
-                    // 4. BubblePathLayer：双通道路径约束气泡粒子动效（镜像态自动跟随镜像通道）
-                    Positioned.fill(
-                      child: Opacity(
-                        opacity: isSwapping
-                            ? (1.0 - math.sin(mirrorT * math.pi) * 0.72).clamp(0.25, 1.0)
-                            : 1.0,
-                        child: BubblePathAnimator(
-                          metrics: activeMetrics,
-                          isPlaying: _isPlaying,
-                          bubbleTint: palette.bubbleTint,
+                    // 4. BubblePathLayer：双通道路径约束气泡粒子动效（镜像态自动跟随镜像通道，可在主题外观中开关）
+                    if (_settings.enableBubbleAnimation)
+                      Positioned.fill(
+                        child: Opacity(
+                          opacity: isSwapping
+                              ? (1.0 - math.sin(mirrorT * math.pi) * 0.72).clamp(0.25, 1.0)
+                              : 1.0,
+                          child: BubblePathAnimator(
+                            metrics: activeMetrics,
+                            isPlaying: _isPlaying,
+                            bubbleTint: palette.bubbleTint,
+                          ),
                         ),
                       ),
-                    ),
 
                     // 5. ControlIslandsLayer：白色/柔色异型流体岛 + 环形进度条 + 全部矢量按钮（带交错星轨互换动画）
                     _buildControlIslandsLayer(

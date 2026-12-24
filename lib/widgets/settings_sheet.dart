@@ -76,17 +76,18 @@ class _SettingsSheetState extends State<SettingsSheet> {
   static const Color _borderSoft = Color(0xFFE1ECF5);
 
   static const List<({String label, IconData icon})> _tabs = [
-    (label: '曲库源', icon: Icons.cloud_queue_rounded),
-    (label: '自定义音源', icon: Icons.code_rounded),
-    (label: '平台导入', icon: Icons.library_music_rounded),
-    (label: '歌词适配', icon: Icons.subtitles_rounded),
+    (label: '曲库音源', icon: Icons.library_music_rounded),
+    (label: '主题外观', icon: Icons.palette_outlined),
     (label: '音质引擎', icon: Icons.graphic_eq_rounded),
+    (label: '歌词适配', icon: Icons.subtitles_rounded),
     (label: '下载管理', icon: Icons.download_for_offline_rounded),
-    (label: '反馈需求', icon: Icons.feedback_outlined),
-    (label: '更新推送', icon: Icons.system_update_rounded),
+    (label: '反馈更新', icon: Icons.system_update_alt_rounded),
   ];
 
   int _selectedTab = 0;
+  int _sourceSubTab = 0; // 0: 曲库源, 1: 自定义音源, 2: 平台导入
+  int _serviceSubTab = 0; // 0: 反馈需求, 1: 版本更新
+  Color get _themeAccent => _settings.themePreset.accentColor;
   String? _scanBannerText;
   bool _scanBannerSuccess = true;
   String? _jsBannerText;
@@ -117,10 +118,14 @@ class _SettingsSheetState extends State<SettingsSheet> {
     final screenSize = MediaQuery.sizeOf(context);
     final sheetHeight = (screenSize.height * 0.88).clamp(420.0, 820.0);
 
-    return Theme(
+    final accent = _themeAccent;
+    return MediaQuery.withClampedTextScaling(
+      minScaleFactor: 0.85,
+      maxScaleFactor: 1.10,
+      child: Theme(
       data: ThemeData.light(useMaterial3: true).copyWith(
         colorScheme: ColorScheme.fromSeed(
-          seedColor: _accentGreen,
+          seedColor: accent,
           brightness: Brightness.light,
         ),
       ),
@@ -143,7 +148,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 borderRadius: BorderRadius.circular(999),
               ),
             ),
-            // 顶栏标题与关闭按钮
+            // 顶栏标题与关闭按钮（固定骨架，防换行自适应）
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 12, 12, 8),
               child: Row(
@@ -152,10 +157,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     width: 34,
                     height: 34,
                     decoration: BoxDecoration(
-                      color: _accentGreen.withValues(alpha: 0.14),
+                      color: accent.withValues(alpha: 0.14),
                       borderRadius: BorderRadius.circular(11),
                     ),
-                    child: const Icon(Icons.tune_rounded, color: _accentGreen, size: 20),
+                    child: Icon(Icons.tune_rounded, color: accent, size: 20),
                   ),
                   const SizedBox(width: 10),
                   const Expanded(
@@ -164,14 +169,20 @@ class _SettingsSheetState extends State<SettingsSheet> {
                       children: [
                         Text(
                           '享乐 · 专业设置中心',
+                          maxLines: 1,
+                          softWrap: false,
+                          overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             color: _inkPrimary,
-                            fontSize: 17,
+                            fontSize: 16.5,
                             fontWeight: FontWeight.w700,
                           ),
                         ),
                         Text(
-                          '多端曲库源 · 第三方导入 · 无损音频引擎',
+                          '曲库音源 · 主题外观 · 无损引擎 · 服务更新',
+                          maxLines: 1,
+                          softWrap: false,
+                          overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             color: _inkSecondary,
                             fontSize: 11.5,
@@ -180,18 +191,24 @@ class _SettingsSheetState extends State<SettingsSheet> {
                       ],
                     ),
                   ),
+                  const SizedBox(width: 6),
                   TextButton.icon(
                     style: TextButton.styleFrom(
-                      foregroundColor: _accentGreen,
-                      backgroundColor: _accentGreen.withValues(alpha: 0.10),
+                      foregroundColor: accent,
+                      backgroundColor: accent.withValues(alpha: 0.10),
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                       minimumSize: Size.zero,
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       shape: const StadiumBorder(),
                     ),
                     onPressed: _openConfigBackupRestoreDialog,
-                    icon: const Icon(Icons.settings_backup_restore_rounded, size: 16),
-                    label: const Text('备份/恢复', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                    icon: const Icon(Icons.settings_backup_restore_rounded, size: 15),
+                    label: const Text(
+                      '备份/恢复',
+                      maxLines: 1,
+                      softWrap: false,
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                    ),
                   ),
                   IconButton(
                     tooltip: '关闭设置',
@@ -202,45 +219,42 @@ class _SettingsSheetState extends State<SettingsSheet> {
               ),
             ),
 
-            // 8 大专业模块 2 行 × 4 列等宽网格
+            // 6 大核心模块 2 行 × 3 列等宽网格（高内聚、宽边距、零挤压换行）
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16),
               child: Column(
                 children: [
-                  _buildSettingsTabRow(0, 4, gap: 6.0),
+                  _buildSettingsTabRow(0, 3, gap: 8.0),
                   const SizedBox(height: 8.0),
-                  _buildSettingsTabRow(4, 8, gap: 6.0),
+                  _buildSettingsTabRow(3, 6, gap: 8.0),
                 ],
               ),
             ),
             const SizedBox(height: 10),
 
-            // 当前模块正文
+            // 当前模块正文（独立滚动隔离，底部安全内边距）
             Expanded(
               child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+                padding: EdgeInsets.fromLTRB(
+                  16,
+                  4,
+                  16,
+                  24 + MediaQuery.viewInsetsOf(context).bottom,
+                ),
                 physics: const BouncingScrollPhysics(),
                 child: switch (_selectedTab) {
-                  0 => _buildLibrarySourcesTab(),
-                  1 => _buildCustomAudioSourcesTab(),
-                  2 => _buildPlatformImportTab(),
+                  0 => _buildMusicSourcesHubTab(),
+                  1 => _buildThemeAppearanceTab(),
+                  2 => _buildAudioEngineTab(),
                   3 => _buildLyricsAdaptTab(),
-                  4 => _buildAudioEngineTab(),
-                  5 => _buildDownloadManagerTab(),
-                  6 => GiteeFeedbackTab(
-                      settings: _settings,
-                      currentSong: widget.currentSong,
-                      onSettingsChanged: _notifyChanged,
-                    ),
-                  _ => GiteeUpdateTab(
-                      settings: _settings,
-                      onSettingsChanged: _notifyChanged,
-                    ),
+                  4 => _buildDownloadManagerTab(),
+                  _ => _buildFeedbackAndUpdateHubTab(),
                 },
               ),
             ),
           ],
         ),
+      ),
       ),
       ),
     );
@@ -448,6 +462,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
   }
 
   Widget _buildSettingsTabRow(int start, int end, {required double gap}) {
+    final accent = _themeAccent;
     final children = <Widget>[];
     for (int i = start; i < end; i++) {
       final tab = _tabs[i];
@@ -455,30 +470,32 @@ class _SettingsSheetState extends State<SettingsSheet> {
       if (i > start) children.add(SizedBox(width: gap));
       children.add(
         Expanded(
+          key: ValueKey('settings_tab_$i'),
           child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
             onTap: () {
+              if (_selectedTab == i) return;
               HapticFeedback.selectionClick();
               setState(() => _selectedTab = i);
             },
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 180),
-              height: 38,
-              padding: const EdgeInsets.symmetric(horizontal: 8),
+            child: Container(
+              height: 40,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
               decoration: BoxDecoration(
-                color: active ? _accentGreen : _cardBg,
-                borderRadius: BorderRadius.circular(13),
+                color: active ? accent : _cardBg,
+                borderRadius: BorderRadius.circular(14),
                 border: Border.all(
-                  color: active ? _accentGreen : _borderSoft,
+                  color: active ? accent : _borderSoft,
                 ),
                 boxShadow: active
                     ? [
                         BoxShadow(
-                          color: _accentGreen.withValues(alpha: 0.24),
+                          color: accent.withValues(alpha: 0.24),
                           blurRadius: 8,
                           offset: const Offset(0, 3),
                         ),
                       ]
-                    : null,
+                    : const [],
               ),
               alignment: Alignment.center,
               child: FittedBox(
@@ -488,13 +505,14 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   children: [
                     Icon(
                       tab.icon,
-                      size: 15,
+                      size: 15.5,
                       color: active ? Colors.white : _inkSecondary,
                     ),
                     const SizedBox(width: 5),
                     Text(
                       tab.label,
                       maxLines: 1,
+                      softWrap: false,
                       style: TextStyle(
                         color: active ? Colors.white : _inkPrimary,
                         fontSize: 12.5,
@@ -510,6 +528,356 @@ class _SettingsSheetState extends State<SettingsSheet> {
       );
     }
     return Row(children: children);
+  }
+
+  /// 二级分段胶囊切换器（用于「曲库音源」与「反馈更新」内部高内聚聚合）
+  Widget _buildSubSegmentBar({
+    required List<({String label, IconData icon})> items,
+    required int selectedIndex,
+    required ValueChanged<int> onChanged,
+  }) {
+    final accent = _themeAccent;
+    return Container(
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: const Color(0xFFEAF1F8),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Row(
+        children: List.generate(items.length, (idx) {
+          final item = items[idx];
+          final active = idx == selectedIndex;
+          return Expanded(
+            key: ValueKey('sub_seg_${items.length}_${idx}_${item.label}'),
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () {
+                if (idx == selectedIndex) return;
+                HapticFeedback.selectionClick();
+                onChanged(idx);
+              },
+              child: Container(
+                height: 34,
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                decoration: active
+                    ? BoxDecoration(
+                        color: _cardBg,
+                        borderRadius: BorderRadius.circular(11),
+                        boxShadow: [
+                          BoxShadow(
+                            color: const Color(0xFF0F172A).withValues(alpha: 0.06),
+                            blurRadius: 6,
+                            offset: const Offset(0, 2),
+                          ),
+                        ],
+                      )
+                    : null,
+                alignment: Alignment.center,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        item.icon,
+                        size: 14,
+                        color: active ? accent : _inkSecondary,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        item.label,
+                        maxLines: 1,
+                        softWrap: false,
+                        style: TextStyle(
+                          color: active ? _inkPrimary : _inkSecondary,
+                          fontSize: 12,
+                          fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+        }),
+      ),
+    );
+  }
+
+  /// 模块 1：曲库音源中心（聚合曲库源 / 自定义音源 / 平台导入，全部功能完整保留）
+  Widget _buildMusicSourcesHubTab() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _buildSubSegmentBar(
+          items: const [
+            (label: '曲库源', icon: Icons.cloud_queue_rounded),
+            (label: '自定义音源', icon: Icons.code_rounded),
+            (label: '平台导入', icon: Icons.playlist_add_rounded),
+          ],
+          selectedIndex: _sourceSubTab,
+          onChanged: (idx) => setState(() => _sourceSubTab = idx),
+        ),
+        const SizedBox(height: 12),
+        switch (_sourceSubTab) {
+          0 => _buildLibrarySourcesTab(),
+          1 => _buildCustomAudioSourcesTab(),
+          _ => _buildPlatformImportTab(),
+        },
+      ],
+    );
+  }
+
+  /// 模块 2：主题与外观（全新独立视觉模块：主题色板 + 实时预览 + IP 角色 + 背景/气泡/镜像开关）
+  Widget _buildThemeAppearanceTab() {
+    final accent = _themeAccent;
+    final preset = _settings.themePreset;
+    final role = _settings.characterRole;
+    final roleAsset = role == IpCharacterRole.girl
+        ? 'assets/images/girl_character.png'
+        : 'assets/images/boy_character.png';
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _sectionHeader(
+          title: '主题与视觉外观',
+          subtitle: '定制专属主题强调色、播放页氛围背景、气泡动效与听歌陪伴角色',
+        ),
+        const SizedBox(height: 10),
+        // 顶部实时视觉状态预览卡
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [
+                accent.withValues(alpha: 0.14),
+                Colors.white,
+              ],
+            ),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: accent.withValues(alpha: 0.30)),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 52,
+                height: 52,
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  shape: BoxShape.circle,
+                  border: Border.all(color: accent.withValues(alpha: 0.40), width: 1.5),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: Image.asset(
+                  roleAsset,
+                  fit: BoxFit.contain,
+                  errorBuilder: (_, _, _) => Icon(Icons.face_rounded, color: accent, size: 28),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Container(
+                          width: 10,
+                          height: 10,
+                          decoration: BoxDecoration(color: accent, shape: BoxShape.circle),
+                        ),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            '当前主题：${preset.label}',
+                            maxLines: 1,
+                            softWrap: false,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: _inkPrimary,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '${role.label} · ${_settings.useCoverAsBackground ? "封面流光背景" : "情绪插画背景"} · ${_settings.enableBubbleAnimation ? "气泡动效已开启" : "静谧无气泡"}',
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: _inkSecondary, fontSize: 11.5),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+
+        // 主题强调色色板选择卡
+        _cardWrapper(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.color_lens_outlined, color: accent, size: 19),
+                  const SizedBox(width: 8),
+                  const Text(
+                    '界面主题强调色',
+                    maxLines: 1,
+                    softWrap: false,
+                    style: TextStyle(color: _inkPrimary, fontSize: 14.5, fontWeight: FontWeight.w700),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                '切换设置中心与交互高亮色调，偏好会自动持久化并支持配置备份',
+                style: TextStyle(color: _inkSecondary, fontSize: 11.5, height: 1.35),
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: AppThemePreset.values.map((item) {
+                  final selected = item == preset;
+                  return InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      _settings.themePreset = item;
+                      _notifyChanged();
+                    },
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 180),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                      decoration: BoxDecoration(
+                        color: selected
+                            ? item.accentColor.withValues(alpha: 0.12)
+                            : const Color(0xFFF6FAFD),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: selected ? item.accentColor : _borderSoft,
+                          width: selected ? 1.5 : 1,
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 14,
+                            height: 14,
+                            decoration: BoxDecoration(
+                              color: item.accentColor,
+                              shape: BoxShape.circle,
+                            ),
+                            child: selected
+                                ? const Icon(Icons.check_rounded, size: 10, color: Colors.white)
+                                : null,
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            item.label,
+                            maxLines: 1,
+                            softWrap: false,
+                            style: TextStyle(
+                              color: selected ? item.accentColor : _inkPrimary,
+                              fontSize: 12,
+                              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                }).toList(),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+
+        // 听歌陪伴 IP 角色切换（全设置中心唯一归位入口）
+        _buildIpCharacterSwitchCard(),
+        const SizedBox(height: 12),
+
+        // 播放页背景、动效与异型岛布局偏好
+        _cardWrapper(
+          child: Column(
+            children: [
+              _switchRow(
+                title: '使用歌曲封面作为播放界面背景',
+                subtitle: '切歌时同步切换封面背景并提取柔色氛围；关闭后展示内置情绪插画背景',
+                value: _settings.useCoverAsBackground,
+                onChanged: (v) {
+                  _settings.useCoverAsBackground = v;
+                  _notifyChanged();
+                },
+              ),
+              const Divider(height: 1, color: _borderSoft),
+              _switchRow(
+                title: '启用路径气泡粒子动效',
+                subtitle: '播放时沿底部异型岛路径升腾气泡；关闭可进一步降低 WSA 或低配设备耗电',
+                value: _settings.enableBubbleAnimation,
+                onChanged: (v) {
+                  _settings.enableBubbleAnimation = v;
+                  _notifyChanged();
+                },
+              ),
+              const Divider(height: 1, color: _borderSoft),
+              _switchRow(
+                title: '底部异型岛左右手镜像布局',
+                subtitle: '将主播放按钮与 IP 陪伴角色左右镜像互换，适配左手单手握持操作习惯',
+                value: _settings.isBottomLayoutMirrored,
+                onChanged: (v) {
+                  _settings.isBottomLayoutMirrored = v;
+                  _notifyChanged();
+                },
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 模块 6：反馈与版本更新中心（合并原「反馈需求」与「更新推送」，保留全部 Gitee 能力）
+  Widget _buildFeedbackAndUpdateHubTab() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _buildSubSegmentBar(
+          items: const [
+            (label: '反馈需求', icon: Icons.feedback_outlined),
+            (label: '版本更新', icon: Icons.system_update_rounded),
+          ],
+          selectedIndex: _serviceSubTab,
+          onChanged: (idx) => setState(() => _serviceSubTab = idx),
+        ),
+        const SizedBox(height: 12),
+        if (_serviceSubTab == 0)
+          GiteeFeedbackTab(
+            settings: _settings,
+            currentSong: widget.currentSong,
+            onSettingsChanged: _notifyChanged,
+          )
+        else
+          GiteeUpdateTab(
+            settings: _settings,
+            onSettingsChanged: _notifyChanged,
+          ),
+      ],
+    );
   }
 
   // ===========================================================================
@@ -576,10 +944,6 @@ class _SettingsSheetState extends State<SettingsSheet> {
           ),
         ],
         ..._settings.librarySources.map(_buildLibrarySourceCard),
-        const SizedBox(height: 6),
-        _buildIpCharacterSwitchCard(),
-        const SizedBox(height: 10),
-        _buildConfigBackupRestoreCard(),
         const SizedBox(height: 6),
         _infoTipCard(
           icon: Icons.verified_user_outlined,
@@ -2674,21 +3038,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
           subtitle: '按声纹/元数据精准匹配多词库时间轴，支持双语与实时偏移校准',
         ),
         const SizedBox(height: 10),
-        _buildIpCharacterSwitchCard(),
-        const SizedBox(height: 10),
         _cardWrapper(
           child: Column(
             children: [
-              _switchRow(
-                title: '使用歌曲封面作为播放界面背景',
-                subtitle: '切歌时同步切换封面背景并自动提取柔色主题；无封面时自动切换情绪主题背景',
-                value: _settings.useCoverAsBackground,
-                onChanged: (v) {
-                  _settings.useCoverAsBackground = v;
-                  _notifyChanged();
-                },
-              ),
-              const Divider(height: 1, color: _borderSoft),
               _switchRow(
                 title: '开启歌词在线自动适配',
                 subtitle: '播放本地或远程曲库无歌词歌曲时自动在线检索匹配',
@@ -3472,7 +3824,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
         borderRadius: BorderRadius.circular(18),
         border: Border.all(color: _borderSoft),
       ),
-      child: child,
+      child: Material(color: Colors.transparent, child: child),
     );
   }
 

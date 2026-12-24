@@ -281,18 +281,43 @@ void main() {
     await tester.tap(find.bySemanticsLabel('播放'));
     await tester.pump(const Duration(milliseconds: 100));
 
-    // 验证单击微笑设置区打开专业设置中心及男孩/女孩 IP 角色切换卡片
+    // 验证单击微笑设置区打开重构后的 6 大核心模块设置中心及「主题外观」IP 角色切换
     await tester.tap(find.bySemanticsLabel('设置'));
     await tester.pump(const Duration(milliseconds: 300));
     await tester.pump(const Duration(milliseconds: 450));
     expect(find.text('享乐 · 专业设置中心'), findsOneWidget);
-    expect(find.text('曲库源'), findsOneWidget);
-    expect(find.text('平台导入'), findsOneWidget);
-    expect(find.text('歌词适配'), findsOneWidget);
+    expect(find.text('曲库音源'), findsOneWidget);
+    expect(find.text('主题外观'), findsOneWidget);
     expect(find.text('音质引擎'), findsOneWidget);
+    expect(find.text('歌词适配'), findsOneWidget);
     expect(find.text('下载管理'), findsOneWidget);
+    expect(find.text('反馈更新'), findsOneWidget);
+    // 验证「曲库音源」下内置三段子切换完整保留
+    expect(find.text('曲库源'), findsOneWidget);
+    expect(find.text('自定义音源'), findsOneWidget);
+    expect(find.text('平台导入'), findsOneWidget);
+    // 切换至「主题外观」验证主题色板与 IP 角色切换唯一归位
+    await tester.tap(find.text('主题外观'));
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.text('界面主题强调色'), findsOneWidget);
+    final boyFinder = find.text('男孩角色');
+    if (boyFinder.evaluate().isEmpty) {
+      final scrollables = find.byType(Scrollable);
+      if (scrollables.evaluate().isNotEmpty) {
+        await tester.scrollUntilVisible(
+          boyFinder,
+          260,
+          scrollable: scrollables.last,
+        );
+      }
+    }
     expect(find.text('男孩角色'), findsOneWidget);
     expect(find.text('女孩角色'), findsOneWidget);
+    // 验证「反馈更新」合并入口包含反馈需求与版本更新子切换
+    await tester.tap(find.text('反馈更新'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('反馈需求'), findsOneWidget);
+    expect(find.text('版本更新'), findsOneWidget);
 
     // 关闭设置中心并验证双击微笑设置区弹出「享乐 · 自定义音源搜索」界面
     await tester.tap(find.byTooltip('关闭设置'));
