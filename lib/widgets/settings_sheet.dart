@@ -900,18 +900,25 @@ class _SettingsSheetState extends State<SettingsSheet> {
     );
   }
 
-  /// 模块 6：反馈与版本更新中心（合并原「反馈需求」与「更新推送」，保留全部 Gitee 能力）
+  /// 模块 6：反馈与版本更新中心（合并原「反馈需求」与「更新推送」，并展示作者、GitHub 仓库与开源声明）
   Widget _buildFeedbackAndUpdateHubTab() {
-    if (_serviceSubTab == 0) {
-      return GiteeFeedbackTab(
-        settings: _settings,
-        currentSong: widget.currentSong,
-        onSettingsChanged: _notifyChanged,
-      );
-    }
-    return GiteeUpdateTab(
-      settings: _settings,
-      onSettingsChanged: _notifyChanged,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (_serviceSubTab == 0)
+          GiteeFeedbackTab(
+            settings: _settings,
+            currentSong: widget.currentSong,
+            onSettingsChanged: _notifyChanged,
+          )
+        else
+          GiteeUpdateTab(
+            settings: _settings,
+            onSettingsChanged: _notifyChanged,
+          ),
+        const SizedBox(height: 12),
+        OpenSourceAboutCard(accentColor: _themeAccent),
+      ],
     );
   }
 

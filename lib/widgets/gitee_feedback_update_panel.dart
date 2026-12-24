@@ -1085,6 +1085,197 @@ class _GiteeUpdatePushDialogState extends State<GiteeUpdatePushDialog> {
   }
 }
 
+/// 设置页「反馈更新」模块底部的作者信息、GitHub 开源仓库与 Apache-2.0 开源声明卡片
+class OpenSourceAboutCard extends StatefulWidget {
+  const OpenSourceAboutCard({
+    super.key,
+    this.accentColor = const Color(0xFF00C83C),
+  });
+
+  final Color accentColor;
+
+  @override
+  State<OpenSourceAboutCard> createState() => _OpenSourceAboutCardState();
+}
+
+class _OpenSourceAboutCardState extends State<OpenSourceAboutCard> {
+  static const Color _inkPrimary = Color(0xFF162A40);
+  static const Color _inkSecondary = Color(0xFF5D748B);
+  static const Color _borderSoft = Color(0xFFE1ECF5);
+
+  bool _copied = false;
+
+  Future<void> _copyGithubUrl() async {
+    await Clipboard.setData(const ClipboardData(text: AppVersionMeta.githubUrl));
+    if (!mounted) return;
+    setState(() => _copied = true);
+    Future<void>.delayed(const Duration(seconds: 2), () {
+      if (mounted) setState(() => _copied = false);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = widget.accentColor;
+    return _card(
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  color: accent.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(11),
+                ),
+                child: Icon(Icons.code_rounded, color: accent, size: 20),
+              ),
+              const SizedBox(width: 10),
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '关于《享乐》与开源声明',
+                      style: TextStyle(
+                        color: _inkPrimary,
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    Text(
+                      '${AppVersionMeta.appName} v${AppVersionMeta.currentVersion} (Build ${AppVersionMeta.currentBuildNumber})',
+                      style: TextStyle(color: _inkSecondary, fontSize: 11.5),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: accent.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  AppVersionMeta.licenseName,
+                  style: TextStyle(
+                    color: accent,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(11),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF6F9FC),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: _borderSoft),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  children: [
+                    Icon(Icons.person_outline_rounded, size: 15, color: _inkSecondary),
+                    SizedBox(width: 6),
+                    Text(
+                      '作者：${AppVersionMeta.authorName}',
+                      style: TextStyle(
+                        color: _inkPrimary,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Padding(
+                      padding: EdgeInsets.only(top: 1),
+                      child: Icon(Icons.link_rounded, size: 15, color: _inkSecondary),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: SelectableText(
+                        'GitHub：${AppVersionMeta.githubUrl}',
+                        style: const TextStyle(
+                          color: _inkPrimary,
+                          fontSize: 12,
+                          height: 1.35,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: accent,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 10),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  onPressed: () => GiteeFeedbackUpdateService.openExternalUrl(AppVersionMeta.githubUrl),
+                  icon: const Icon(Icons.open_in_new_rounded, size: 16),
+                  label: const Text(
+                    '访问 GitHub 仓库',
+                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: _inkPrimary,
+                  side: const BorderSide(color: _borderSoft),
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                ),
+                onPressed: _copyGithubUrl,
+                icon: Icon(
+                  _copied ? Icons.check_rounded : Icons.copy_rounded,
+                  size: 16,
+                  color: accent,
+                ),
+                label: Text(
+                  _copied ? '已复制' : '复制地址',
+                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          const Text(
+            '开源注明：本项目基于 Apache License 2.0 协议开源，欢迎技术学习与二次开发。基于本项目修改、整合或公开发布衍生作品时，请完整保留原始版权声明、LICENSE 与 NOTICE 文件，并在项目说明或软件「关于」页面中显著注明原作者（Rebirth-97）及原始 GitHub 仓库地址。\n'
+            '免责声明：《享乐》仅为纯客户端音频播放与个人曲库管理工具，不存储、不提供、不分发任何受版权保护的音频文件或第三方音源脚本，请支持正版音乐。',
+            style: TextStyle(
+              color: _inkSecondary,
+              fontSize: 11.5,
+              height: 1.48,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 Widget _header({required String title, required String subtitle}) {
   return Column(
     crossAxisAlignment: CrossAxisAlignment.start,

@@ -16,6 +16,8 @@ class PlatformImportResult {
 class PlatformPlaylistImporter {
   PlatformPlaylistImporter._();
 
+  static String? lastImportSummary;
+
   static Future<PlatformImportResult> importFromPlatform({
     required ThirdPartyPlatform platform,
     required String rawInput,

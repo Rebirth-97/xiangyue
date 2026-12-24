@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import '../models/mock_music_data.dart';
 import '../models/player_settings.dart';
 import 'custom_audio_source_service_io.dart';
@@ -31,6 +32,104 @@ class PlatformPlaylistImporter {
   static void Function(int loaded, int total)? _progress;
   static int _progressTotal = 0;
 
+  /// 最近一次导入的差值明细统计（申报总数 / 接口返回 / 去重 / 无hash保留）
+  static int _lastDeclaredTotal = 0;
+  static int _lastApiReturned = 0;
+  static int _lastDuplicateCount = 0;
+  static int _lastNoHashRetained = 0;
+  static String? lastImportSummary;
+
+  static void _resetStats() {
+    _lastDeclaredTotal = 0;
+    _lastApiReturned = 0;
+    _lastDuplicateCount = 0;
+    _lastNoHashRetained = 0;
+    lastImportSummary = null;
+  }
+
+  static void _recordDeclaredTotal(int total) {
+    if (total > _lastDeclaredTotal) _lastDeclaredTotal = total;
+  }
+
+  /// 生成清晰的导入差值统计说明（当导入数与申报总数有差异或含无 hash 保留曲目时展示）
+  static String formatImportDiffSummary({
+    required int importedCount,
+    required int declaredTotal,
+    required int apiReturned,
+    required int duplicateCount,
+    required int noHashRetained,
+  }) {
+    final parts = <String>[];
+    if (declaredTotal > 0 && declaredTotal != importedCount) {
+      parts.add('歌单申报 $declaredTotal 首');
+    }
+    if (apiReturned > 0 && (apiReturned != importedCount || declaredTotal > importedCount)) {
+      parts.add('接口返回 $apiReturned 首');
+    }
+    if (duplicateCount > 0) {
+      parts.add('去重 $duplicateCount 首');
+    }
+    if (noHashRetained > 0) {
+      parts.add('无hash保留 $noHashRetained 首(播放时自动换源)');
+    }
+    if (declaredTotal > 0 && apiReturned > 0 && declaredTotal > apiReturned) {
+      parts.add('服务端未下发 ${declaredTotal - apiReturned} 首');
+    }
+    return parts.join(' · ');
+  }
+
+  /// 从酷狗条目中提取可用音频 hash（兼容 hash / FileHash / sqhash / hash_flac / hash_320 / hash_128 / relate_goods）
+  static String extractKugouHash(Map<String, dynamic> m) {
+    const keys = [
+      'hash',
+      'FileHash',
+      'sqhash',
+      'hash_flac',
+      'hash_320',
+      '320hash',
+      'hash_128',
+      '128hash',
+      'm4ahash',
+    ];
+    for (final k in keys) {
+      final v = m[k]?.toString().trim() ?? '';
+      if (v.isNotEmpty && v != '0') return v.toLowerCase();
+    }
+    final relate = m['relate_goods'];
+    if (relate is List) {
+      for (final r in relate) {
+        if (r is Map) {
+          final h = (r['hash'] ?? r['FileHash'] ?? '').toString().trim();
+          if (h.isNotEmpty && h != '0') return h.toLowerCase();
+        }
+      }
+    }
+    return '';
+  }
+
+  static ({String title, String artist}) _extractKugouTitleArtist(
+    Map<String, dynamic> orig, [
+    Map<String, dynamic>? meta,
+  ]) {
+    final rawFilename = (meta?['name'] ?? orig['filename'] ?? orig['name'] ?? '').toString();
+    final cleanFile =
+        rawFilename.replaceAll(RegExp(r'\.(mp3|flac|m4a|wav)$', caseSensitive: false), '').trim();
+    String artist = (meta?['singername'] ?? orig['singername'] ?? orig['artist'] ?? '').toString().trim();
+    String title = (meta?['songname'] ?? orig['songname'] ?? orig['title'] ?? '').toString().trim();
+    if (title.isEmpty && cleanFile.contains(' - ')) {
+      final idx = cleanFile.indexOf(' - ');
+      artist = cleanFile.substring(0, idx).trim();
+      title = cleanFile.substring(idx + 3).trim();
+    }
+    if (title.isEmpty) title = cleanFile;
+    return (title: title, artist: artist);
+  }
+
+  static String _fallbackTrackKey(String title, String artist) {
+    final norm = '${title.trim().toLowerCase()}|${artist.trim().toLowerCase()}';
+    return computeMd5Hex(norm).substring(0, 16);
+  }
+
   static void _report(int loaded, [int? total]) {
     if (total != null && total > 0) _progressTotal = total;
     _progress?.call(loaded, _progressTotal);
@@ -45,6 +144,7 @@ class PlatformPlaylistImporter {
   }) async {
     _progress = onProgress;
     _progressTotal = 0;
+    _resetStats();
     try {
       final res = await _importFromPlatformInner(
         platform: platform,
@@ -55,11 +155,26 @@ class PlatformPlaylistImporter {
       // 导入结果按 id 去重，并打上来源平台标记，便于「我的 → 平台歌单」分平台查看
       final seen = <String>{};
       final tagged = <SongInfo>[];
+      int extraDup = 0;
       for (final s in res.songs) {
-        if (!seen.add(s.id)) continue;
+        if (!seen.add(s.id)) {
+          extraDup++;
+          continue;
+        }
         tagged.add(s.copyWith(onlineMeta: {...?s.onlineMeta, 'importPlatform': platform.id}));
       }
-      return PlatformImportResult(success: res.success, songs: tagged, message: res.message);
+      final diffSummary = formatImportDiffSummary(
+        importedCount: tagged.length,
+        declaredTotal: _lastDeclaredTotal,
+        apiReturned: _lastApiReturned,
+        duplicateCount: _lastDuplicateCount + extraDup,
+        noHashRetained: _lastNoHashRetained,
+      );
+      lastImportSummary = diffSummary.isNotEmpty ? diffSummary : null;
+      final finalMsg = (res.success && diffSummary.isNotEmpty && !res.message.contains('接口返回'))
+          ? '${res.message}（$diffSummary）'
+          : res.message;
+      return PlatformImportResult(success: res.success, songs: tagged, message: finalMsg);
     } finally {
       _progress = null;
     }
@@ -248,52 +363,97 @@ class PlatformPlaylistImporter {
       final data = cmdJson['data'] as Map<String, dynamic>;
       final info = data['info'];
       final List<Map<String, dynamic>> rawEntries = [];
+      final seenKeys = <String>{};
+
+      void appendUniqueEntries(Iterable<dynamic> items, {bool countApi = false}) {
+        for (final it in items) {
+          if (it is! Map) continue;
+          final m = Map<String, dynamic>.from(it);
+          if (countApi) _lastApiReturned++;
+          final h = extractKugouHash(m);
+          final parsed = _extractKugouTitleArtist(m);
+          final dedupeKey = h.isNotEmpty
+              ? 'h:$h'
+              : (parsed.title.isNotEmpty
+                  ? 'n:${_fallbackTrackKey(parsed.title, parsed.artist)}'
+                  : '');
+          if (dedupeKey.isEmpty) continue;
+          if (!seenKeys.add(dedupeKey)) {
+            if (countApi) _lastDuplicateCount++;
+            continue;
+          }
+          rawEntries.add(m);
+        }
+      }
 
       if (info is Map) {
-        // 按歌单真实总数分页全量拉取（如「我喜欢」4486 首），不再截断为 500 首
         final total = (info['count'] as num?)?.toInt() ?? 0;
+        _recordDeclaredTotal(total);
+        final gid = (info['global_collection_id'] ?? data['global_collection_id'] ?? '')
+            .toString()
+            .trim();
         _report(0, total);
-        const pageSize = 300;
-        final seenHash = <String>{};
-        for (int page = 1; page <= 200; page++) {
-          final listRespText = await _httpPostJson(
-            'http://www2.kugou.kugou.com/apps/kucodeAndShare/app/',
-            {
-              'appid': 1001,
-              'clientver': 10112,
-              'mid': '70a02aad1ce4648e7dca77f2afa7b182',
-              'clienttime': 722219501,
-              'key': '381d7062030e8a5a94cfbe50bfe65433',
-              'data': {
-                'id': info['id'],
-                'type': 3,
-                'userid': info['userid'],
-                'collect_type': info['collect_type'] ?? 0,
-                'page': page,
-                'pagesize': pageSize,
-              },
-            },
+
+        // 优先走酷狗官方全量分页接口 pubsongs (v2/get_other_list_file)，彻底突破 kucodeAndShare 的 500 首上限
+        if (gid.isNotEmpty) {
+          final pubEntries = await _fetchKugouGlobalCollectionEntries(
+            gid,
+            specialId: (info['id'] ?? '0').toString(),
+            expectedTotal: total,
           );
-          final listJson = jsonDecode(listRespText) as Map<String, dynamic>;
-          final items = listJson['data'];
-          if (items is! List || items.isEmpty) break;
-          int added = 0;
-          for (final it in items) {
-            if (it is! Map) continue;
-            final m = Map<String, dynamic>.from(it);
-            final h = (m['hash'] ?? m['FileHash'] ?? '').toString().toLowerCase();
-            if (h.isNotEmpty && !seenHash.add(h)) continue;
-            rawEntries.add(m);
-            added++;
+          appendUniqueEntries(pubEntries);
+        }
+
+        // 若未返回 global_collection_id 或 pubsongs 未拉齐，回退 kucodeAndShare 分页补全
+        if (rawEntries.isEmpty || (total > 0 && rawEntries.length < total)) {
+          const pageSize = 300;
+          final listType = (info['type'] as num?)?.toInt() ?? 3;
+          final trackApiStats = rawEntries.isEmpty;
+          for (int page = 1; page <= 200; page++) {
+            final listRespText = await _httpPostJson(
+              'http://www2.kugou.kugou.com/apps/kucodeAndShare/app/',
+              {
+                'appid': 1001,
+                'clientver': 10112,
+                'mid': '70a02aad1ce4648e7dca77f2afa7b182',
+                'clienttime': 722219501,
+                'key': '381d7062030e8a5a94cfbe50bfe65433',
+                'data': {
+                  'id': info['id'],
+                  'type': listType,
+                  'userid': info['userid'],
+                  'collect_type': info['collect_type'] ?? 0,
+                  if (gid.isNotEmpty) 'global_collection_id': gid,
+                  'page': page,
+                  'pagesize': pageSize,
+                },
+              },
+            );
+            final listJson = jsonDecode(listRespText) as Map<String, dynamic>;
+            final items = listJson['data'];
+            if (items is! List || items.isEmpty) break;
+            final before = rawEntries.length;
+            appendUniqueEntries(items, countApi: trackApiStats);
+            final added = rawEntries.length - before;
+            _report(rawEntries.length, total > 0 ? total : null);
+            if (added == 0) break;
+            if (total > 0 && rawEntries.length >= total) break;
           }
-          _report(rawEntries.length, total > 0 ? total : null);
-          if (added == 0 || items.length < pageSize) break;
-          if (total > 0 && rawEntries.length >= total) break;
+        }
+
+        // 兜底：若仍未达到歌单总数且存在 specialid / id，再尝试 mobilecdn special/song 分页补齐
+        if (total > 0 && rawEntries.length < total && info['id'] != null) {
+          final spEntries = await _fetchKugouSpecialEntries(
+            info['id'].toString(),
+            expectedTotal: total,
+            recordStats: rawEntries.isEmpty,
+          );
+          appendUniqueEntries(spEntries);
         }
       } else if (data['list'] is List) {
-        for (final it in (data['list'] as List)) {
-          if (it is Map) rawEntries.add(Map<String, dynamic>.from(it));
-        }
+        final rawList = data['list'] as List;
+        _recordDeclaredTotal(rawList.length);
+        appendUniqueEntries(rawList, countApi: true);
       }
 
       if (rawEntries.isEmpty) {
@@ -321,27 +481,97 @@ class PlatformPlaylistImporter {
     }
   }
 
+  /// 将酷狗原始条目列表构建为 SongInfo（支持全量保留无 hash 变灰曲目，播放时自动跨源匹配）
+  static List<SongInfo> buildKugouSongsFromEntries(
+    List<Map<String, dynamic>> rawEntries,
+    AudioQuality defaultQuality, {
+    Map<String, Map<String, dynamic>> enriched = const {},
+  }) {
+    final result = <SongInfo>[];
+    final seenIds = <String>{};
+    for (final orig in rawEntries) {
+      final h = extractKugouHash(orig);
+      final meta = h.isNotEmpty ? enriched[h] : null;
+      final infoMap = (meta?['info'] is Map) ? (meta!['info'] as Map) : null;
+      final parsed = _extractKugouTitleArtist(orig, meta);
+      final title = parsed.title.isNotEmpty ? parsed.title : (h.isNotEmpty ? '酷狗曲目' : '');
+      if (title.isEmpty) continue;
+      final artist = parsed.artist.isNotEmpty ? parsed.artist : '酷狗音乐';
+
+      final durMs = (infoMap?['duration'] as num?)?.toInt() ??
+          (orig['timelen'] as num?)?.toInt() ??
+          ((orig['duration'] as num?)?.toInt() ?? 0) * 1000;
+      final albumId = (meta?['album_id'] ?? orig['album_id'] ?? '0').toString();
+
+      final bool hasHash = h.isNotEmpty;
+      final songId = hasHash ? 'kg_$h' : 'kg_nohash_${_fallbackTrackKey(title, artist)}';
+      if (!seenIds.add(songId)) continue;
+      if (!hasHash) _lastNoHashRetained++;
+
+      result.add(
+        SongInfo(
+          id: songId,
+          title: title,
+          artist: artist,
+          quality: defaultQuality,
+          duration: Duration(milliseconds: durMs.clamp(0, 36000000)),
+          initialPosition: Duration.zero,
+          lyrics: [
+            LyricLine(timestamp: Duration.zero, text: '$title - $artist'),
+            const LyricLine(timestamp: Duration(seconds: 5), text: '播放时将自动适配在线滚动歌词'),
+          ],
+          formatCode: hasHash ? '酷狗歌单' : '酷狗歌单(换源)',
+          onlineSource: 'kg',
+          onlineMeta: {
+            if (hasHash) 'hash': h,
+            if (hasHash) 'songmid': h,
+            if (hasHash) 'id': h,
+            if (!hasHash) 'noHash': true,
+            'albumId': albumId,
+            'name': title,
+            'title': title,
+            'singer': artist,
+            'artist': artist,
+            'meta': {if (hasHash) 'hash': h, 'albumId': albumId},
+          },
+        ),
+      );
+    }
+    return result;
+  }
+
   static Future<List<SongInfo>> _enrichKugouHashes(
     List<Map<String, dynamic>> rawEntries,
     AudioQuality defaultQuality,
   ) async {
-    final result = <SongInfo>[];
     final byHash = <String, Map<String, dynamic>>{};
     for (final e in rawEntries) {
-      final h = (e['hash'] ?? e['FileHash'] ?? '').toString().trim();
-      if (h.isNotEmpty) byHash[h.toLowerCase()] = e;
+      final h = extractKugouHash(e);
+      if (h.isNotEmpty) byHash[h] = e;
     }
     final hashes = byHash.keys.toList();
-    _report(0, hashes.length);
+    _report(0, rawEntries.length);
 
-    // 分批（4 路并发）调用 gateway.kugou.com/v2/get_res_privilege/lite 获取完整歌名/歌手/时长/专辑ID
-    const batchSize = 80;
+    // 仅对有 hash 但缺少歌名或时长的曲目调用特权元数据接口（pubsongs 返回已含完整 name + timelen，数千首可秒级完成）
+    final needEnrich = <String>[];
+    for (final h in hashes) {
+      final orig = byHash[h]!;
+      final parsed = _extractKugouTitleArtist(orig);
+      final hasDur = ((orig['timelen'] as num?)?.toInt() ?? 0) > 0 ||
+          ((orig['duration'] as num?)?.toInt() ?? 0) > 0;
+      if (parsed.title.isEmpty || !hasDur) {
+        needEnrich.add(h);
+      }
+    }
+
+    const batchSize = 100;
     final enriched = <String, Map<String, dynamic>>{};
     final chunks = <List<String>>[];
-    for (int i = 0; i < hashes.length; i += batchSize) {
-      chunks.add(hashes.sublist(i, (i + batchSize).clamp(0, hashes.length)));
+    for (int i = 0; i < needEnrich.length; i += batchSize) {
+      chunks.add(needEnrich.sublist(i, (i + batchSize).clamp(0, needEnrich.length)));
     }
-    int done = 0;
+    int done = rawEntries.length - needEnrich.length;
+    if (done > 0) _report(done, rawEntries.length);
     Future<void> runChunk(List<String> chunk) async {
       try {
         final respText = await _httpPostJson(
@@ -378,94 +608,205 @@ class PlatformPlaylistImporter {
         // 即使特权接口偶发超时，仍可用 rawEntries 中的 filename + hash 完整构建曲目
       }
       done += chunk.length;
-      _report(done, hashes.length);
+      _report(done, rawEntries.length);
     }
 
-    for (int i = 0; i < chunks.length; i += 4) {
-      await Future.wait(chunks.skip(i).take(4).map(runChunk));
+    for (int i = 0; i < chunks.length; i += 6) {
+      await Future.wait(chunks.skip(i).take(6).map(runChunk));
     }
 
-    int built = 0;
-    for (final h in hashes) {
-      if (++built % 400 == 0) {
-        // 大歌单构建曲目时周期性让出主线程，保持界面流畅
-        await Future<void>.delayed(Duration.zero);
+    await Future<void>.delayed(Duration.zero);
+    return buildKugouSongsFromEntries(rawEntries, defaultQuality, enriched: enriched);
+  }
+
+  /// 酷狗官方全量分页接口（pubsongs v2/get_other_list_file，支持数千首大歌单完整分页，突破 500 首上限）
+  static Future<List<Map<String, dynamic>>> _fetchKugouGlobalCollectionEntries(
+    String globalCollectionId, {
+    String specialId = '0',
+    int expectedTotal = 0,
+  }) async {
+    final entries = <Map<String, dynamic>>[];
+    final seenHash = <String>{};
+    int total = expectedTotal;
+    const pageSize = 300;
+    const host = 'pubsongs.kugou.com';
+
+    for (int page = 1; page <= 200; page++) {
+      try {
+        final params = <String, String>{
+          'appid': '1005',
+          'area_code': '1',
+          'clientver': '11589',
+          'global_collection_id': globalCollectionId,
+          'module': 'CloudMusic',
+          'need_sort': '1',
+          'page': '$page',
+          'pagesize': '$pageSize',
+          'specialid': specialId.isEmpty ? '0' : specialId,
+          'type': '0',
+          'userid': '0',
+        };
+        final sig = signKugouParams(params);
+        final qs = params.entries
+            .map((e) => '${e.key}=${Uri.encodeQueryComponent(e.value)}')
+            .join('&');
+        final txt = await _httpGetUtf8('http://$host/v2/get_other_list_file?$qs&signature=$sig');
+        final decoded = jsonDecode(txt);
+        final dataMap = (decoded as Map?)?['data'] as Map?;
+        final list = (dataMap?['info'] as List?) ?? const [];
+        final count = (dataMap?['count'] as num?)?.toInt() ?? 0;
+        if (count > total) total = count;
+        _recordDeclaredTotal(total);
+        if (list.isEmpty) break;
+
+        int added = 0;
+        for (final it in list) {
+          if (it is! Map) continue;
+          final m = Map<String, dynamic>.from(it);
+          _lastApiReturned++;
+          final h = extractKugouHash(m);
+          final parsed = _extractKugouTitleArtist(m);
+          final dedupeKey = h.isNotEmpty
+              ? 'h:$h'
+              : (parsed.title.isNotEmpty
+                  ? 'n:${_fallbackTrackKey(parsed.title, parsed.artist)}'
+                  : '');
+          if (dedupeKey.isEmpty) continue;
+          if (!seenHash.add(dedupeKey)) {
+            _lastDuplicateCount++;
+            continue;
+          }
+          entries.add(m);
+          added++;
+        }
+        _report(entries.length, total > 0 ? total : null);
+        if (added == 0) break;
+        if (total > 0 && entries.length >= total) break;
+      } catch (_) {
+        break;
       }
-      final orig = byHash[h]!;
-      final meta = enriched[h];
-      final infoMap = (meta?['info'] is Map) ? (meta!['info'] as Map) : null;
-      final rawFilename = (meta?['name'] ?? orig['filename'] ?? orig['name'] ?? '').toString();
-      final cleanFile = rawFilename.replaceAll(RegExp(r'\.(mp3|flac|m4a|wav)$', caseSensitive: false), '');
-      String artist = (meta?['singername'] ?? orig['singername'] ?? '').toString().trim();
-      String title = (meta?['songname'] ?? orig['songname'] ?? '').toString().trim();
-      if (title.isEmpty && cleanFile.contains(' - ')) {
-        final idx = cleanFile.indexOf(' - ');
-        artist = cleanFile.substring(0, idx).trim();
-        title = cleanFile.substring(idx + 3).trim();
-      }
-      if (title.isEmpty) title = cleanFile.isNotEmpty ? cleanFile : '酷狗曲目';
-      if (artist.isEmpty) artist = '酷狗音乐';
-
-      final durMs = (infoMap?['duration'] as num?)?.toInt() ??
-          ((orig['duration'] as num?)?.toInt() ?? 0) * 1000;
-      final albumId = (meta?['album_id'] ?? orig['album_id'] ?? '0').toString();
-
-      result.add(
-        SongInfo(
-          id: 'kg_$h',
-          title: title,
-          artist: artist,
-          quality: defaultQuality,
-          duration: Duration(milliseconds: durMs.clamp(0, 36000000)),
-          initialPosition: Duration.zero,
-          lyrics: [
-            LyricLine(timestamp: Duration.zero, text: '$title - $artist'),
-            const LyricLine(timestamp: Duration(seconds: 5), text: '播放时将自动适配在线滚动歌词'),
-          ],
-          formatCode: '酷狗歌单',
-          onlineSource: 'kg',
-          onlineMeta: {
-            'hash': h,
-            'songmid': h,
-            'id': h,
-            'albumId': albumId,
-            'name': title,
-            'title': title,
-            'singer': artist,
-            'artist': artist,
-            'meta': {'hash': h, 'albumId': albumId},
-          },
-        ),
-      );
     }
-    return result;
+    return entries;
+  }
+
+  static Future<List<Map<String, dynamic>>> _fetchKugouSpecialEntries(
+    String specialId, {
+    int expectedTotal = 0,
+    bool recordStats = true,
+  }) async {
+    final entries = <Map<String, dynamic>>[];
+    final seenHash = <String>{};
+    int total = expectedTotal;
+    for (int page = 1; page <= 200; page++) {
+      try {
+        final txt = await _httpGetUtf8(
+          'http://mobilecdn.kugou.com/api/v3/special/song?format=json&specialid=$specialId&plat=0&pagesize=300&page=$page',
+        );
+        final decoded = jsonDecode(txt);
+        final dataMap = (decoded as Map?)?['data'] as Map?;
+        final list = (dataMap?['info'] as List?) ?? const [];
+        final remoteTotal = (dataMap?['total'] as num?)?.toInt() ?? 0;
+        if (remoteTotal > total) total = remoteTotal;
+        if (recordStats) _recordDeclaredTotal(total);
+        if (list.isEmpty) break;
+        int added = 0;
+        for (final it in list) {
+          if (it is! Map) continue;
+          final m = Map<String, dynamic>.from(it);
+          if (recordStats) _lastApiReturned++;
+          final h = extractKugouHash(m);
+          final parsed = _extractKugouTitleArtist(m);
+          final dedupeKey = h.isNotEmpty
+              ? 'h:$h'
+              : (parsed.title.isNotEmpty
+                  ? 'n:${_fallbackTrackKey(parsed.title, parsed.artist)}'
+                  : '');
+          if (dedupeKey.isEmpty) continue;
+          if (!seenHash.add(dedupeKey)) {
+            if (recordStats) _lastDuplicateCount++;
+            continue;
+          }
+          entries.add(m);
+          added++;
+        }
+        _report(entries.length, total > 0 ? total : null);
+        if (added == 0) break;
+        if (total > 0 && entries.length >= total) break;
+      } catch (_) {
+        break;
+      }
+    }
+    return entries;
   }
 
   static Future<List<SongInfo>> _fetchKugouSpecial(String specialId, AudioQuality q) async {
-    final entries = <Map<String, dynamic>>[];
-    for (int page = 1; page <= 100; page++) {
-      final txt = await _httpGetUtf8(
-        'http://mobilecdn.kugou.com/api/v3/special/song?format=json&specialid=$specialId&plat=0&pagesize=300&page=$page',
+    // 先查 special/info 获取 global_collection_id，优先走 pubsongs 无上限全量分页
+    try {
+      final infoTxt = await _httpGetUtf8(
+        'http://mobilecdn.kugou.com/api/v3/special/info?specialid=$specialId',
       );
-      final decoded = jsonDecode(txt);
-      final dataMap = (decoded as Map?)?['data'] as Map?;
-      final list = (dataMap?['info'] as List?) ?? const [];
-      final total = (dataMap?['total'] as num?)?.toInt();
-      entries.addAll(list.whereType<Map>().map((e) => Map<String, dynamic>.from(e)));
-      _report(entries.length, total);
-      if (list.length < 300 || (total != null && entries.length >= total)) break;
-    }
+      final infoMap = (jsonDecode(infoTxt) as Map?)?['data'] as Map?;
+      final gid = (infoMap?['global_collection_id'] ?? '').toString().trim();
+      final total = (infoMap?['songcount'] as num?)?.toInt() ?? 0;
+      if (gid.isNotEmpty) {
+        final pubEntries = await _fetchKugouGlobalCollectionEntries(
+          gid,
+          specialId: specialId,
+          expectedTotal: total,
+        );
+        if (pubEntries.isNotEmpty) {
+          return await _enrichKugouHashes(pubEntries, q);
+        }
+      }
+    } catch (_) {}
+
+    final entries = await _fetchKugouSpecialEntries(specialId);
     if (entries.isEmpty) return const [];
     return _enrichKugouHashes(entries, q);
   }
 
   static Future<List<SongInfo>> _fetchKugouChain(String chain, AudioQuality q) async {
-    final txt = await _httpGetUtf8(
-      'http://m.kugou.com/schain/transfer?pagesize=200&chain=$chain&su=1&page=1&n=0.79',
-    );
-    final decoded = jsonDecode(txt);
-    final list = (decoded as Map?)?['list'] as List? ?? const [];
-    final entries = list.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+    final entries = <Map<String, dynamic>>[];
+    final seenHash = <String>{};
+    int total = 0;
+    for (int page = 1; page <= 200; page++) {
+      try {
+        final txt = await _httpGetUtf8(
+          'http://m.kugou.com/schain/transfer?pagesize=300&chain=$chain&su=1&page=$page&n=0.79',
+        );
+        final decoded = jsonDecode(txt) as Map?;
+        if (page == 1) {
+          final infoMap = decoded?['info'] as Map?;
+          final gid = (infoMap?['global_collection_id'] ?? '').toString().trim();
+          total = (infoMap?['count'] as num?)?.toInt() ?? 0;
+          if (gid.isNotEmpty) {
+            final pubEntries = await _fetchKugouGlobalCollectionEntries(
+              gid,
+              expectedTotal: total,
+            );
+            if (pubEntries.isNotEmpty) {
+              return await _enrichKugouHashes(pubEntries, q);
+            }
+          }
+        }
+        final list = (decoded?['list'] as List?) ?? const [];
+        if (list.isEmpty) break;
+        int added = 0;
+        for (final it in list) {
+          if (it is! Map) continue;
+          final m = Map<String, dynamic>.from(it);
+          final h = (m['hash'] ?? m['FileHash'] ?? '').toString().toLowerCase();
+          if (h.isNotEmpty && !seenHash.add(h)) continue;
+          entries.add(m);
+          added++;
+        }
+        _report(entries.length, total > 0 ? total : null);
+        if (added == 0) break;
+        if (total > 0 && entries.length >= total) break;
+      } catch (_) {
+        break;
+      }
+    }
     if (entries.isEmpty) return const [];
     return _enrichKugouHashes(entries, q);
   }
@@ -529,59 +870,85 @@ class PlatformPlaylistImporter {
     AudioQuality defaultQuality, {
     String cookie = '',
   }) async {
+    final out = <SongInfo>[];
+    final seenMid = <String>{};
+    const pageSize = 300;
+    int totalNum = 0;
     try {
-      final txt = await _httpGetUtf8(
-        'https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid=$disstid&format=json',
-        headers: {
-          'Referer': 'https://y.qq.com/',
-          if (cookie.isNotEmpty) 'Cookie': cookie,
-        },
-      );
-      final decoded = jsonDecode(txt) as Map<String, dynamic>;
-      final cdlist = decoded['cdlist'] as List? ?? const [];
-      if (cdlist.isEmpty || cdlist.first is! Map) return const [];
-      final songlist = (cdlist.first as Map)['songlist'] as List? ?? const [];
-      final out = <SongInfo>[];
-      for (final item in songlist) {
-        if (item is! Map) continue;
-        final mid = (item['mid'] ?? item['songmid'] ?? '').toString().trim();
-        final title = (item['title'] ?? item['name'] ?? item['songname'] ?? '').toString().trim();
-        if (mid.isEmpty || title.isEmpty) continue;
-        final singers = (item['singer'] as List? ?? const [])
-            .whereType<Map>()
-            .map((s) => (s['name'] ?? '').toString())
-            .where((s) => s.isNotEmpty)
-            .join(' / ');
-        final intervalSec = (item['interval'] as num?)?.toInt() ?? 0;
-        out.add(
-          SongInfo(
-            id: 'tx_$mid',
-            title: title,
-            artist: singers.isEmpty ? 'QQ音乐' : singers,
-            quality: defaultQuality,
-            duration: Duration(seconds: intervalSec.clamp(0, 36000)),
-            initialPosition: Duration.zero,
-            lyrics: [
-              LyricLine(timestamp: Duration.zero, text: '$title - ${singers.isEmpty ? 'QQ音乐' : singers}'),
-              const LyricLine(timestamp: Duration(seconds: 5), text: '播放时将自动适配在线滚动歌词'),
-            ],
-            formatCode: 'QQ歌单',
-            onlineSource: 'tx',
-            onlineMeta: {
-              'songmid': mid,
-              'id': mid,
-              'name': title,
-              'title': title,
-              'singer': singers,
-              'artist': singers,
-              'meta': {'songmid': mid},
-            },
-          ),
+      for (int begin = 0; begin < 30000; begin += pageSize) {
+        final txt = await _httpGetUtf8(
+          'https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid=$disstid&song_begin=$begin&song_num=$pageSize&format=json',
+          headers: {
+            'Referer': 'https://y.qq.com/',
+            if (cookie.isNotEmpty) 'Cookie': cookie,
+          },
         );
+        final decoded = jsonDecode(txt) as Map<String, dynamic>;
+        final cdlist = decoded['cdlist'] as List? ?? const [];
+        if (cdlist.isEmpty || cdlist.first is! Map) break;
+        final cd = cdlist.first as Map;
+        final remoteTotal = (cd['total_song_num'] as num?)?.toInt() ??
+            (cd['songnum'] as num?)?.toInt() ??
+            0;
+        if (remoteTotal > totalNum) totalNum = remoteTotal;
+        _recordDeclaredTotal(totalNum);
+        final songlist = cd['songlist'] as List? ?? const [];
+        if (songlist.isEmpty) break;
+        int added = 0;
+        for (final item in songlist) {
+          if (item is! Map) continue;
+          _lastApiReturned++;
+          final mid = (item['mid'] ?? item['songmid'] ?? '').toString().trim();
+          final title = (item['title'] ?? item['name'] ?? item['songname'] ?? '').toString().trim();
+          if (title.isEmpty) continue;
+          final singers = (item['singer'] as List? ?? const [])
+              .whereType<Map>()
+              .map((s) => (s['name'] ?? '').toString())
+              .where((s) => s.isNotEmpty)
+              .join(' / ');
+          final hasMid = mid.isNotEmpty;
+          final dedupeKey = hasMid ? 'm:$mid' : 'n:${_fallbackTrackKey(title, singers)}';
+          if (!seenMid.add(dedupeKey)) {
+            _lastDuplicateCount++;
+            continue;
+          }
+          if (!hasMid) _lastNoHashRetained++;
+          final intervalSec = (item['interval'] as num?)?.toInt() ?? 0;
+          out.add(
+            SongInfo(
+              id: hasMid ? 'tx_$mid' : 'tx_nohash_${_fallbackTrackKey(title, singers)}',
+              title: title,
+              artist: singers.isEmpty ? 'QQ音乐' : singers,
+              quality: defaultQuality,
+              duration: Duration(seconds: intervalSec.clamp(0, 36000)),
+              initialPosition: Duration.zero,
+              lyrics: [
+                LyricLine(timestamp: Duration.zero, text: '$title - ${singers.isEmpty ? 'QQ音乐' : singers}'),
+                const LyricLine(timestamp: Duration(seconds: 5), text: '播放时将自动适配在线滚动歌词'),
+              ],
+              formatCode: hasMid ? 'QQ歌单' : 'QQ歌单(换源)',
+              onlineSource: 'tx',
+              onlineMeta: {
+                if (hasMid) 'songmid': mid,
+                if (hasMid) 'id': mid,
+                if (!hasMid) 'noHash': true,
+                'name': title,
+                'title': title,
+                'singer': singers,
+                'artist': singers,
+                'meta': {if (hasMid) 'songmid': mid},
+              },
+            ),
+          );
+          added++;
+        }
+        _report(out.length, totalNum > 0 ? totalNum : null);
+        if (added == 0) break;
+        if (totalNum > 0 && out.length >= totalNum) break;
       }
       return out;
     } catch (_) {
-      return const [];
+      return out;
     }
   }
 
@@ -729,7 +1096,7 @@ class PlatformPlaylistImporter {
   }) async {
     try {
       final txt = await _httpGetUtf8(
-        'https://music.163.com/api/v6/playlist/detail?id=$playlistId&n=200',
+        'https://music.163.com/api/v6/playlist/detail?id=$playlistId&n=100000',
         headers: {
           'Referer': 'https://music.163.com/',
           if (cookie.isNotEmpty) 'Cookie': cookie,
@@ -741,8 +1108,13 @@ class PlatformPlaylistImporter {
       final tracks = pl['tracks'] as List? ?? const [];
       final out = _mapNetEaseTracks(tracks, defaultQuality);
 
-      // 若未登录导致 tracks 只返回前 10~20 首，则按 trackIds 补全更多曲目（最多 150 首）
+      // 按 trackIds 全量补全所有缺失曲目（彻底移除旧版 120 首上限，支持数千首大歌单）
       final trackIds = pl['trackIds'] as List? ?? const [];
+      final trackCount = (pl['trackCount'] as num?)?.toInt() ?? 0;
+      final total = trackIds.isNotEmpty ? trackIds.length : (trackCount > 0 ? trackCount : out.length);
+      _recordDeclaredTotal(total);
+      _lastApiReturned += tracks.length;
+      _report(out.length, total);
       if (trackIds.length > out.length) {
         final existingIds = out.map((s) => s.id).toSet();
         final missingIds = <String>[];
@@ -751,12 +1123,17 @@ class PlatformPlaylistImporter {
             final idStr = tid['id'].toString();
             if (!existingIds.contains('wy_$idStr')) {
               missingIds.add(idStr);
-              if (missingIds.length >= 120) break;
             }
           }
         }
         if (missingIds.isNotEmpty) {
-          final more = await _fetchNetEaseSongsByIds(missingIds, defaultQuality, cookie: cookie);
+          final more = await _fetchNetEaseSongsByIds(
+            missingIds,
+            defaultQuality,
+            cookie: cookie,
+            baseLoaded: out.length,
+            totalExpected: total,
+          );
           out.addAll(more);
         }
       }
@@ -770,14 +1147,25 @@ class PlatformPlaylistImporter {
     List<String> ids,
     AudioQuality defaultQuality, {
     String cookie = '',
+    int baseLoaded = 0,
+    int totalExpected = 0,
   }) async {
-    final out = <SongInfo>[];
-    for (int i = 0; i < ids.length; i += 60) {
-      final batch = ids.sublist(i, (i + 60).clamp(0, ids.length));
+    const batchSize = 200;
+    final batches = <List<String>>[];
+    for (int i = 0; i < ids.length; i += batchSize) {
+      batches.add(ids.sublist(i, (i + batchSize).clamp(0, ids.length)));
+    }
+    final batchResults = List<List<SongInfo>>.filled(batches.length, const []);
+    int loaded = baseLoaded;
+    final total = totalExpected > 0 ? totalExpected : (baseLoaded + ids.length);
+
+    Future<void> runBatch(int idx) async {
+      final batch = batches[idx];
       final cParam = jsonEncode(batch.map((id) => {'id': int.tryParse(id) ?? id}).toList());
       try {
-        final txt = await _httpGetUtf8(
-          'https://music.163.com/api/v3/song/detail?c=${Uri.encodeComponent(cParam)}',
+        final txt = await _httpPostForm(
+          'https://music.163.com/api/v3/song/detail',
+          {'c': cParam},
           headers: {
             'Referer': 'https://music.163.com/',
             if (cookie.isNotEmpty) 'Cookie': cookie,
@@ -785,10 +1173,18 @@ class PlatformPlaylistImporter {
         );
         final decoded = jsonDecode(txt) as Map<String, dynamic>;
         final songs = decoded['songs'] as List? ?? const [];
-        out.addAll(_mapNetEaseTracks(songs, defaultQuality));
+        final mapped = _mapNetEaseTracks(songs, defaultQuality);
+        batchResults[idx] = mapped;
+        loaded += mapped.length;
+        _report(loaded, total);
       } catch (_) {}
     }
-    return out;
+
+    for (int i = 0; i < batches.length; i += 4) {
+      final end = (i + 4).clamp(0, batches.length);
+      await Future.wait([for (int j = i; j < end; j++) runBatch(j)]);
+    }
+    return [for (final part in batchResults) ...part];
   }
 
   static List<SongInfo> _mapNetEaseTracks(List<dynamic> tracks, AudioQuality defaultQuality) {
@@ -855,7 +1251,7 @@ class PlatformPlaylistImporter {
           final n = m.group(1)?.trim() ?? '';
           if (n.isEmpty || n.contains('汽水音乐') || n.startsWith('http') || !seen.add(n)) continue;
           queries.add(n);
-          if (queries.length >= 25) break;
+          if (queries.length >= 300) break;
         }
 
         // 若未提取到 JSON 列表，尝试从 <title> 提取单曲/歌名
@@ -870,15 +1266,26 @@ class PlatformPlaylistImporter {
         }
 
         final matchedSongs = <SongInfo>[];
-        for (final q in queries.take(20)) {
-          final found = await CustomAudioSourceService.searchOnlineSongs(
-            keyword: q,
-            platformCode: 'tx',
-            defaultQuality: defaultQuality,
+        _report(0, queries.length);
+        int done = 0;
+        for (int i = 0; i < queries.length; i += 4) {
+          final batch = queries.sublist(i, (i + 4).clamp(0, queries.length));
+          final results = await Future.wait(
+            batch.map(
+              (q) => CustomAudioSourceService.searchOnlineSongs(
+                keyword: q,
+                platformCode: 'tx',
+                defaultQuality: defaultQuality,
+              ),
+            ),
           );
-          if (found.isNotEmpty) {
-            matchedSongs.add(found.first.copyWith(formatCode: '汽水同步'));
+          for (final found in results) {
+            if (found.isNotEmpty) {
+              matchedSongs.add(found.first.copyWith(formatCode: '汽水同步'));
+            }
           }
+          done += batch.length;
+          _report(done, queries.length);
         }
         if (matchedSongs.isNotEmpty) {
           return PlatformImportResult(
@@ -922,44 +1329,67 @@ class PlatformPlaylistImporter {
     if (pidMatch != null) {
       final pid = pidMatch.group(1)!;
       try {
-        final txt = await _httpGetUtf8(
-          'http://nplserver.kuwo.cn/pl.svc?op=getlistinfo&pid=$pid&pn=0&rn=200&encode=utf8&keyset=pl2012&vipver=1',
-        );
-        final decoded = jsonDecode(txt) as Map<String, dynamic>;
-        final list = decoded['musiclist'] as List? ?? const [];
         final songs = <SongInfo>[];
-        for (final item in list) {
-          if (item is! Map) continue;
-          final rid = (item['id'] ?? item['MUSICRID'] ?? '').toString().replaceFirst('MUSIC_', '');
-          final title = (item['name'] ?? item['FSONGNAME'] ?? '').toString().trim();
-          final artist = (item['artist'] ?? item['FARTIST'] ?? '酷我音乐').toString().trim();
-          final durSec = int.tryParse((item['duration'] ?? '0').toString()) ?? 0;
-          if (rid.isEmpty || title.isEmpty) continue;
-          songs.add(
-            SongInfo(
-              id: 'kw_$rid',
-              title: title,
-              artist: artist.isEmpty ? '酷我音乐' : artist,
-              quality: defaultQuality,
-              duration: Duration(seconds: durSec.clamp(0, 36000)),
-              initialPosition: Duration.zero,
-              lyrics: [
-                LyricLine(timestamp: Duration.zero, text: '$title - ${artist.isEmpty ? '酷我音乐' : artist}'),
-                const LyricLine(timestamp: Duration(seconds: 5), text: '播放时将自动适配在线滚动歌词'),
-              ],
-              formatCode: '酷我歌单',
-              onlineSource: 'kw',
-              onlineMeta: {
-                'songmid': rid,
-                'id': rid,
-                'name': title,
-                'title': title,
-                'singer': artist,
-                'artist': artist,
-                'meta': {'songId': rid},
-              },
-            ),
+        final seenRid = <String>{};
+        int total = 0;
+        const pageSize = 300;
+        for (int pn = 0; pn < 200; pn++) {
+          final txt = await _httpGetUtf8(
+            'http://nplserver.kuwo.cn/pl.svc?op=getlistinfo&pid=$pid&pn=$pn&rn=$pageSize&encode=utf8&keyset=pl2012&vipver=1',
           );
+          final decoded = jsonDecode(txt) as Map<String, dynamic>;
+          final remoteTotal = int.tryParse((decoded['total'] ?? '0').toString()) ?? 0;
+          if (remoteTotal > total) total = remoteTotal;
+          _recordDeclaredTotal(total);
+          final list = decoded['musiclist'] as List? ?? const [];
+          if (list.isEmpty) break;
+          int added = 0;
+          for (final item in list) {
+            if (item is! Map) continue;
+            _lastApiReturned++;
+            final rid = (item['id'] ?? item['MUSICRID'] ?? '').toString().replaceFirst('MUSIC_', '').trim();
+            final title = (item['name'] ?? item['FSONGNAME'] ?? '').toString().trim();
+            final artist = (item['artist'] ?? item['FARTIST'] ?? '酷我音乐').toString().trim();
+            final durSec = int.tryParse((item['duration'] ?? '0').toString()) ?? 0;
+            if (title.isEmpty) continue;
+            final hasRid = rid.isNotEmpty;
+            final dedupeKey = hasRid ? 'r:$rid' : 'n:${_fallbackTrackKey(title, artist)}';
+            if (!seenRid.add(dedupeKey)) {
+              _lastDuplicateCount++;
+              continue;
+            }
+            if (!hasRid) _lastNoHashRetained++;
+            songs.add(
+              SongInfo(
+                id: hasRid ? 'kw_$rid' : 'kw_nohash_${_fallbackTrackKey(title, artist)}',
+                title: title,
+                artist: artist.isEmpty ? '酷我音乐' : artist,
+                quality: defaultQuality,
+                duration: Duration(seconds: durSec.clamp(0, 36000)),
+                initialPosition: Duration.zero,
+                lyrics: [
+                  LyricLine(timestamp: Duration.zero, text: '$title - ${artist.isEmpty ? '酷我音乐' : artist}'),
+                  const LyricLine(timestamp: Duration(seconds: 5), text: '播放时将自动适配在线滚动歌词'),
+                ],
+                formatCode: hasRid ? '酷我歌单' : '酷我歌单(换源)',
+                onlineSource: 'kw',
+                onlineMeta: {
+                  if (hasRid) 'songmid': rid,
+                  if (hasRid) 'id': rid,
+                  if (!hasRid) 'noHash': true,
+                  'name': title,
+                  'title': title,
+                  'singer': artist,
+                  'artist': artist,
+                  'meta': {if (hasRid) 'songId': rid},
+                },
+              ),
+            );
+            added++;
+          }
+          _report(songs.length, total > 0 ? total : null);
+          if (added == 0) break;
+          if (total > 0 && songs.length >= total) break;
         }
         if (songs.isNotEmpty) {
           return PlatformImportResult(
@@ -1122,5 +1552,128 @@ class PlatformPlaylistImporter {
     } finally {
       client.close(force: true);
     }
+  }
+
+  static Future<String> _httpPostForm(
+    String url,
+    Map<String, String> fields, {
+    Map<String, String>? headers,
+  }) async {
+    final client = HttpClient()
+      ..autoUncompress = true
+      ..connectionTimeout = const Duration(seconds: 8)
+      ..badCertificateCallback = (_, _, _) => true;
+    try {
+      final req = await client.postUrl(Uri.parse(url));
+      req.headers.set(HttpHeaders.contentTypeHeader, 'application/x-www-form-urlencoded');
+      req.headers.set(
+        HttpHeaders.userAgentHeader,
+        'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/116.0.0.0 Mobile Safari/537.36',
+      );
+      headers?.forEach((k, v) => req.headers.set(k, v));
+      final body = fields.entries
+          .map((e) => '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}')
+          .join('&');
+      req.add(utf8.encode(body));
+      final resp = await req.close().timeout(const Duration(seconds: 12));
+      final bytes = await resp.fold<List<int>>(<int>[], (a, c) => a..addAll(c));
+      return utf8.decode(bytes, allowMalformed: true);
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// 酷狗 Android 接口参数签名（用于 pubsongs v2/get_other_list_file 全量分页）
+  static String signKugouParams(Map<String, String> params) {
+    const salt = 'OIlwieks28dk2k092lksi2UIkp';
+    final keys = params.keys.toList()..sort();
+    final joined = keys.map((k) => '$k=${params[k]}').join();
+    return computeMd5Hex('$salt$joined$salt');
+  }
+
+  /// 纯 Dart RFC-1321 MD5（零额外依赖）
+  static String computeMd5Hex(String input) {
+    final msg = utf8.encode(input);
+    final bitLen = msg.length * 8;
+    final padLen = ((56 - (msg.length + 1) % 64) + 64) % 64;
+    final buf = Uint8List(msg.length + 1 + padLen + 8);
+    buf.setRange(0, msg.length, msg);
+    buf[msg.length] = 0x80;
+    final bd = ByteData.sublistView(buf);
+    bd.setUint32(buf.length - 8, bitLen & 0xFFFFFFFF, Endian.little);
+    bd.setUint32(buf.length - 4, (bitLen >> 32) & 0xFFFFFFFF, Endian.little);
+
+    const s = <int>[
+      7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+      5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+      4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+      6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const k = <int>[
+      0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee,
+      0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+      0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be,
+      0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+      0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
+      0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+      0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+      0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+      0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c,
+      0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+      0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05,
+      0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+      0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039,
+      0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+      0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
+      0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+
+    int a0 = 0x67452301;
+    int b0 = 0xefcdab89;
+    int c0 = 0x98badcfe;
+    int d0 = 0x10325476;
+
+    int rotl(int x, int n) => ((x << n) | (x >>> (32 - n))) & 0xFFFFFFFF;
+
+    final m = Uint32List(16);
+    for (int offset = 0; offset < buf.length; offset += 64) {
+      for (int i = 0; i < 16; i++) {
+        m[i] = bd.getUint32(offset + i * 4, Endian.little);
+      }
+      int a = a0, b = b0, c = c0, d = d0;
+      for (int i = 0; i < 64; i++) {
+        int f, g;
+        if (i < 16) {
+          f = (b & c) | ((~b & 0xFFFFFFFF) & d);
+          g = i;
+        } else if (i < 32) {
+          f = (d & b) | ((~d & 0xFFFFFFFF) & c);
+          g = (5 * i + 1) % 16;
+        } else if (i < 48) {
+          f = b ^ c ^ d;
+          g = (3 * i + 5) % 16;
+        } else {
+          f = c ^ (b | (~d & 0xFFFFFFFF));
+          g = (7 * i) % 16;
+        }
+        final sum = (a + f + k[i] + m[g]) & 0xFFFFFFFF;
+        a = d;
+        d = c;
+        c = b;
+        b = (b + rotl(sum, s[i])) & 0xFFFFFFFF;
+      }
+      a0 = (a0 + a) & 0xFFFFFFFF;
+      b0 = (b0 + b) & 0xFFFFFFFF;
+      c0 = (c0 + c) & 0xFFFFFFFF;
+      d0 = (d0 + d) & 0xFFFFFFFF;
+    }
+
+    final out = Uint8List(16);
+    final obd = ByteData.sublistView(out);
+    obd.setUint32(0, a0, Endian.little);
+    obd.setUint32(4, b0, Endian.little);
+    obd.setUint32(8, c0, Endian.little);
+    obd.setUint32(12, d0, Endian.little);
+    return out.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
   }
 }

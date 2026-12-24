@@ -51,9 +51,12 @@
 - **启动即显示媒体卡片**：一打开《享乐》即在 Android 系统通知栏及锁屏界面展示原生 `MediaSession` + `MediaStyle` 媒体播放控制卡片（支持圆角专辑封面、歌名、歌手、上一首 / 播放暂停 / 下一首控制键及可拖动进度条），并在顶部状态栏常驻显示《享乐》专属单色矢量图标。
 - **双向实时联动**：在通知栏、锁屏媒体卡片或蓝牙/线控耳机上切歌、暂停、拖动进度条时，自动同步刷新 App 播放进度与高亮歌词。
 
-### 6. Gitee 需求反馈自动归档与双源版本更新推送
-- **功能开发与问题反馈一键归档**：设置中心新增「反馈需求」模块，支持按功能需求 / Bug 反馈 / 体验优化分类提交，自动采集当前设备必要参数（机型、Android 版本/SDK、CPU ABI、屏幕参数、内存占用与曲库概要）及脱敏后的 App 运行时日志与 Android 进程 Logcat 节选，支持提交前全文预览，一键创建独立 `.md` 文档归档至 Gitee 仓库指定文件夹（默认 `feedback/`）。
-- **`version.json` + Gitee Releases 双源更新推送**：设置中心新增「更新推送」模块，启动时可静默检测远端版本并主动弹窗推送；优先解析仓库根目录 `version.json`（完整支持 `versionCode`、`versionName`、`changelog`、`apkUrl`、`directDownload`、`force`、`sha256`），无 `version.json` 时自动回退 Gitee Releases，并支持 Android 端内带进度下载 APK 后通过 `FileProvider` 直接拉起系统安装器。
+### 6. 6 大核心设置中心、Gitee 反馈归档、双源更新与开源署名
+- **高内聚 2×3 设置架构**：将设置整合为 **曲库音源 / 主题外观 / 音质歌词 / 下载管理 / 备份恢复 / 反馈更新** 6 大核心模块，二级切换栏固定在滚动区上方（40dp 热区 + 6dp 间隔），避免边缘误触与滚动竞争；同时在「反馈更新」底部内置作者（`Rebirth-97`）、GitHub 仓库地址与 Apache-2.0 开源声明卡片。
+- **全尺寸与安卓自由小窗无黑条适配**：移除窄画幅黑框限制，全面适配各类屏幕比例、自由小窗、分屏与平板；小窗/矮屏自动压缩顶部留白并自适应歌词行数与底部控制岛比例。
+- **全平台大歌单无上限导入**：酷狗优先走官方 `pubsongs` 全量分页协议突破 500 首上限；网易云彻底移除 120 首补全截断并改用 4 路并发批量拉取；QQ 音乐、酷我与汽水音乐全面补齐分页与并发匹配，轻松导入数千首大歌单。
+- **功能开发与问题反馈一键归档**：支持按功能需求 / Bug 反馈 / 体验优化分类提交，自动采集当前设备必要参数及脱敏后的 App 运行时日志与 Android 进程 Logcat 节选，一键创建独立 `.md` 文档归档至 Gitee 仓库指定文件夹（默认 `feedback/`）。
+- **`version.json` + Gitee Releases 双源更新推送**：优先解析仓库根目录 `version.json`（完整支持 `versionCode`、`versionName`、`changelog`、`apkUrl`、`directDownload`、`force`、`sha256`），无 `version.json` 时自动回退 Gitee Releases，支持端内带进度下载 APK 并拉起系统安装器。
 
 > 详细操作指南请查阅：[`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)
 
@@ -69,7 +72,15 @@
 
 ## 📋 版本更新记录（Changelog）
 
-### v1.0.0（正式版首次构建）
+### v1.0.2（Build 2 · 通用双架构正式版）
+- **五大平台大歌单全量导入修复**：
+  - **酷狗音乐**：接入官方 `pubsongs` (`v2/get_other_list_file`) 签名全量分页接口，彻底突破旧接口 500 首硬上限，支持 4000+ 首「我喜欢」与公开大歌单完整导入；同时补齐 `special/song` 与分享 `chain` 分页并优化元数据时延。
+  - **网易云 / QQ / 酷我 / 汽水音乐**：彻底移除网易云 120 首补全截断（改为每批 200 首 4 路并发全量拉取）；为 QQ 音乐、酷我音乐补齐全量分页循环；提升汽水音乐 SSR 提取上限并改为并发匹配。
+- **设置中心重构与开源署名归位**：整合为 **2×3 六大核心模块**（曲库音源 / 主题外观 / 音质歌词 / 下载管理 / 备份恢复 / 反馈更新），二级切换胶囊固定于滚动区上方防止误触；在「反馈更新」底部新增作者信息（`Rebirth-97`）、GitHub 开源仓库入口与 Apache-2.0 开源声明卡片。
+- **安卓自由小窗与多比例屏幕无黑条适配**：移除窄画幅黑框限制并声明 `resizeableActivity="true"`，自由小窗、分屏、折叠屏与平板全屏无黑边，底部异型岛与矮屏歌词自动弹性适配。
+- **Universal 通用双架构打包**：内置 `arm64-v8a`、`armeabi-v7a`、`x86_64`，主流安卓手机与 Windows WSA / 模拟器通吃。
+
+### v1.0.0（Build 1 · 正式版首次构建）
 - **正式版包名与签名规范**：Android `namespace` 与 `applicationId` 统一为 `com.xiangyue.daoyan.music`，采用 RSA-2048 正式签名与精简 `arm64` Release 打包（约 11.7 MB）。
 - **系统通知栏媒体播控与状态栏图标**：基于 Android 原生 `MediaSession` + `MediaStyle` 前台媒体服务，一打开软件即在通知栏常驻显示专辑封面、歌名、歌手、上/下一首与播放暂停按钮及可拖动进度条，顶部状态栏同步显示《享乐》专属图标。
 - **异型流体界面与双 IP 角色**：归一化 SVG 异型控制岛、双击底部岛屿 780ms 三幕星轨左右手镜像互换、封面柔色提取 + 6 套情绪背景、长按歌词滑动松手渐隐淡出/淡入切进度、男孩/女孩双 IP 角色「悲·欢·离·合」60fps 表情联动。
@@ -114,10 +125,10 @@ flutter test
 flutter run
 ```
 
-### 构建精简 Android Release 安装包（约 11 MB）
+### 构建 Universal 通用双架构 Release 安装包（兼容手机 + WSA）
 ```bash
 # 如需正式发布签名，请在 android/ 目录下创建 key.properties（已加入 .gitignore，切勿提交私钥）
-flutter build apk --release --target-platform android-arm64
+flutter build apk --release --target-platform android-arm64,android-x64
 ```
 
 ---

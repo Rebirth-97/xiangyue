@@ -15,6 +15,7 @@ import 'package:xiangyue_music/services/gitee_feedback_update_service_io.dart';
 import 'package:xiangyue_music/services/lyrics_adapt_service_io.dart';
 import 'package:xiangyue_music/services/media_notification_service.dart';
 import 'package:xiangyue_music/services/mood_theme_engine.dart';
+import 'package:xiangyue_music/services/platform_playlist_importer_io.dart';
 import 'package:xiangyue_music/widgets/irregular_islands_painter.dart';
 
 void main() {
@@ -336,11 +337,14 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.text('应用配置备份与恢复'), findsOneWidget);
     expect(find.text('备份配置文件'), findsOneWidget);
-    // 验证「反馈更新」合并入口包含反馈需求与版本更新子切换
+    // 验证「反馈更新」合并入口包含反馈需求与版本更新子切换，并展示作者/GitHub/开源声明
     await tester.tap(find.text('反馈更新'));
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.text('反馈需求'), findsOneWidget);
     expect(find.text('版本更新'), findsOneWidget);
+    expect(find.text('关于《享乐》与开源声明'), findsOneWidget);
+    expect(find.text('作者：Rebirth-97'), findsOneWidget);
+    expect(find.text('Apache License 2.0'), findsOneWidget);
 
     // 关闭设置中心并验证双击微笑设置区弹出「享乐 · 自定义音源搜索」界面
     await tester.tap(find.byTooltip('关闭设置'));
@@ -653,5 +657,70 @@ void main() {
     expect(idle['songId'], 'xiangyue_idle');
     expect(idle['isPlaying'], isFalse);
     expect(idle['title'], '享乐 · 享受音乐');
+  });
+
+  test('PlatformPlaylistImporter MD5 and Kugou pubsongs signature match RFC-1321', () {
+    expect(PlatformPlaylistImporter.computeMd5Hex(''), 'd41d8cd98f00b204e9800998ecf8427e');
+    expect(PlatformPlaylistImporter.computeMd5Hex('abc'), '900150983cd24fb0d6963f7d28e17f72');
+    expect(
+      PlatformPlaylistImporter.computeMd5Hex('message digest'),
+      'f96b697d7cb7938d525a2f31aaf161d0',
+    );
+    final sig = PlatformPlaylistImporter.signKugouParams({
+      'page': '1',
+      'appid': '1005',
+      'pagesize': '300',
+    });
+    expect(sig.length, 32);
+    expect(
+      sig,
+      PlatformPlaylistImporter.computeMd5Hex(
+        'OIlwieks28dk2k092lksi2UIkpappid=1005page=1pagesize=300OIlwieks28dk2k092lksi2UIkp',
+      ),
+    );
+    expect(AppVersionMeta.currentVersion, '1.0.2');
+    expect(AppVersionMeta.currentBuildNumber, 2);
+
+    // 验证酷狗多字段 hash 提取、无 hash 变灰曲目全量保留及导入差值统计格式
+    expect(
+      PlatformPlaylistImporter.extractKugouHash({'sqhash': 'ABCDEF123456'}),
+      'abcdef123456',
+    );
+    expect(
+      PlatformPlaylistImporter.extractKugouHash({
+        'relate_goods': [
+          {'hash': '99887766'},
+        ],
+      }),
+      '99887766',
+    );
+    final built = PlatformPlaylistImporter.buildKugouSongsFromEntries(
+      [
+        {'hash': '1111aaaa', 'filename': '周杰伦 - 晴天.flac', 'timelen': 269000},
+        {'hash': '', 'filename': '林俊杰 - 江南', 'timelen': 268000},
+      ],
+      AudioQuality.hiRes,
+    );
+    expect(built.length, 2);
+    expect(built[0].id, 'kg_1111aaaa');
+    expect(built[0].onlineMeta?['noHash'], isNull);
+    expect(built[1].id, startsWith('kg_nohash_'));
+    expect(built[1].title, '江南');
+    expect(built[1].artist, '林俊杰');
+    expect(built[1].onlineMeta?['noHash'], isTrue);
+    expect(built[1].isSwitchableOnlineTrack, isTrue);
+
+    final diffText = PlatformPlaylistImporter.formatImportDiffSummary(
+      importedCount: 4353,
+      declaredTotal: 4486,
+      apiReturned: 4400,
+      duplicateCount: 47,
+      noHashRetained: 12,
+    );
+    expect(diffText, contains('歌单申报 4486 首'));
+    expect(diffText, contains('接口返回 4400 首'));
+    expect(diffText, contains('去重 47 首'));
+    expect(diffText, contains('无hash保留 12 首'));
+    expect(diffText, contains('服务端未下发 86 首'));
   });
 }

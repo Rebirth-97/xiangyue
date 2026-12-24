@@ -24,6 +24,8 @@ import '../services/lyrics_adapt_service_web.dart'
     if (dart.library.io) '../services/lyrics_adapt_service_io.dart';
 import '../services/media_notification_service.dart';
 import '../services/mood_theme_engine.dart';
+import '../services/platform_playlist_importer_web.dart'
+    if (dart.library.io) '../services/platform_playlist_importer_io.dart';
 import '../services/smb_stream_proxy_web.dart'
     if (dart.library.io) '../services/smb_stream_proxy_io.dart';
 import '../widgets/animated_ip_character.dart';
@@ -302,6 +304,153 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     }
   }
 
+  static String _platformCodeLabel(String code) => switch (code) {
+        'tx' => 'QQ音乐',
+        'wy' => '网易云',
+        'kw' => '酷我',
+        'kg' => '酷狗',
+        _ => code.toUpperCase(),
+      };
+
+  static bool _sourceSupportsPlatform(CustomAudioSource source, String platformCode) {
+    if (source.supportedPlatforms.isEmpty) return true;
+    return source.supportedPlatforms.any((p) => p.toLowerCase() == platformCode.toLowerCase());
+  }
+
+  static String _normalizeMatchToken(String raw) => raw
+      .toLowerCase()
+      .replaceAll(RegExp(r'[\s\-_·•()（）\[\]【】《》/、,&+]+'), '');
+
+  static bool _hasDirectOnlineTrackId(SongInfo song) {
+    final meta = song.onlineMeta;
+    if (meta == null) return false;
+    if (meta['noHash'] == true) return false;
+    for (final k in const ['hash', 'songmid', 'id']) {
+      final v = meta[k]?.toString().trim() ?? '';
+      if (v.isNotEmpty && v != '0') return true;
+    }
+    return false;
+  }
+
+  /// 在线曲目多音源轮询 + 跨平台同名自动换源解析（兼容无 hash 变灰曲目与无版权曲目）
+  Future<({String? url, String message, String? switchedLabel})?> _resolveOnlineTrackWithFallback({
+    required SongInfo song,
+    required List<CustomAudioSource> enabledSources,
+    required AudioQuality quality,
+    required int epoch,
+  }) async {
+    final origPlatform = (song.onlineSource ?? 'tx').toLowerCase();
+    final hasDirectId = _hasDirectOnlineTrackId(song);
+    String lastError = '所有已启用自定义音源均未能解析该曲目';
+
+    // 1. 若具备原平台 hash / songmid，优先按支持度排序轮询全部已启用 JS 音源
+    if (hasDirectId) {
+      final orderedSources = <CustomAudioSource>[
+        ...enabledSources.where((s) => _sourceSupportsPlatform(s, origPlatform)),
+        ...enabledSources.where((s) => !_sourceSupportsPlatform(s, origPlatform)),
+      ];
+      for (int i = 0; i < orderedSources.length; i++) {
+        final src = orderedSources[i];
+        final res = await CustomAudioSourceService.resolvePlayableUrl(
+          source: src,
+          platformCode: origPlatform,
+          quality: quality,
+          musicInfo: song.onlineMeta ?? {'name': song.title, 'singer': song.artist},
+        );
+        if (epoch != _loadEpoch || !mounted) return null;
+        if (res.success && res.url != null && res.url!.isNotEmpty) {
+          return (
+            url: res.url,
+            message: res.message,
+            switchedLabel: i > 0 ? '${_platformCodeLabel(origPlatform)} · ${src.name}' : null,
+          );
+        }
+        if (res.message.isNotEmpty) lastError = res.message;
+      }
+    }
+
+    // 2. 原平台取链失败或无 hash：按「歌名 + 歌手」跨平台自动搜歌并轮询已启用自定义 JS 音源换源起播
+    const genericArtists = {'酷狗音乐', 'QQ音乐', '网易云音乐', '酷我音乐', '未知歌手', 'M3U8 导入', ''};
+    final cleanArtist = genericArtists.contains(song.artist.trim()) ? '' : song.artist.trim();
+    final keyword = cleanArtist.isNotEmpty ? '${song.title.trim()} $cleanArtist' : song.title.trim();
+    if (keyword.isEmpty) {
+      return (url: null, message: lastError, switchedLabel: null);
+    }
+
+    final candidatePlatforms = <String>[
+      for (final p in const ['tx', 'wy', 'kw', 'kg'])
+        if (p != origPlatform) p,
+      if (!hasDirectId) origPlatform,
+    ];
+
+    final normTitle = _normalizeMatchToken(song.title);
+    final normArtist = _normalizeMatchToken(cleanArtist);
+
+    for (final p in candidatePlatforms) {
+      final supporting = enabledSources.where((s) => _sourceSupportsPlatform(s, p)).toList();
+      if (supporting.isEmpty) continue;
+      List<SongInfo> found;
+      try {
+        found = await CustomAudioSourceService.searchOnlineSongs(
+          keyword: keyword,
+          platformCode: p,
+          defaultQuality: quality,
+        );
+      } catch (_) {
+        continue;
+      }
+      if (epoch != _loadEpoch || !mounted) return null;
+      if (found.isEmpty) continue;
+
+      // 优先选择歌名与歌手最匹配的候选曲目（最多尝试前 2 个最佳匹配）
+      final ranked = List<SongInfo>.from(found)
+        ..sort((a, b) {
+          int score(SongInfo s) {
+            final t = _normalizeMatchToken(s.title);
+            final ar = _normalizeMatchToken(s.artist);
+            int sc = 0;
+            if (t == normTitle) {
+              sc += 6;
+            } else if (t.contains(normTitle) || normTitle.contains(t)) {
+              sc += 3;
+            }
+            if (normArtist.isNotEmpty) {
+              if (ar == normArtist) {
+                sc += 4;
+              } else if (ar.contains(normArtist) || normArtist.contains(ar)) {
+                sc += 2;
+              }
+            }
+            return sc;
+          }
+
+          return score(b).compareTo(score(a));
+        });
+
+      for (final cand in ranked.take(2)) {
+        for (final src in supporting) {
+          final res = await CustomAudioSourceService.resolvePlayableUrl(
+            source: src,
+            platformCode: p,
+            quality: quality,
+            musicInfo: cand.onlineMeta ?? {'name': cand.title, 'singer': cand.artist},
+          );
+          if (epoch != _loadEpoch || !mounted) return null;
+          if (res.success && res.url != null && res.url!.isNotEmpty) {
+            return (
+              url: res.url,
+              message: res.message,
+              switchedLabel: '${_platformCodeLabel(p)} · ${src.name}',
+            );
+          }
+          if (res.message.isNotEmpty) lastError = res.message;
+        }
+      }
+    }
+
+    return (url: null, message: lastError, switchedLabel: null);
+  }
+
   Future<void> _loadAndPlaySong(
     SongInfo song, {
     bool autoPlay = true,
@@ -330,29 +479,32 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
 
     String? uri = song.fileUri?.trim();
 
-    // 第三方/在线平台曲目：通过已启用的自定义 .js 音源实时解析对应音质播放直链
+    // 第三方/在线平台曲目：自动轮询所有已启用自定义 .js 音源，失败或无 hash 时按「歌名+歌手」跨平台自动换源播放
     if (song.isSwitchableOnlineTrack) {
-      final activeSource = _settings.customSources.where((s) => s.enabled).firstOrNull;
-      if (activeSource == null) {
+      final enabledSources = _settings.customSources.where((s) => s.enabled).toList();
+      if (enabledSources.isEmpty) {
         _hasRealAudioSource = false;
         if (mounted) setState(() => _isPlaying = false);
-        _showStatusToast('请先在「设置 → 自定义音源」中导入并启用一个 JS 音源');
+        _showStatusToast('请先在「设置 → 曲库音源 → 自定义音源」中导入并启用一个 JS 音源');
         return;
       }
-      final res = await CustomAudioSourceService.resolvePlayableUrl(
-        source: activeSource,
-        platformCode: song.onlineSource!,
+      final resolved = await _resolveOnlineTrackWithFallback(
+        song: song,
+        enabledSources: enabledSources,
         quality: _currentQuality,
-        musicInfo: song.onlineMeta ?? {'name': song.title, 'singer': song.artist},
+        epoch: epoch,
       );
       if (epoch != _loadEpoch || !mounted) return;
-      if (!res.success || res.url == null || res.url!.isEmpty) {
+      if (resolved == null || resolved.url == null || resolved.url!.isEmpty) {
         _hasRealAudioSource = false;
         setState(() => _isPlaying = false);
-        _showStatusToast(res.message);
+        _showStatusToast(resolved?.message ?? '所有已启用自定义音源均未能解析该曲目');
         return;
       }
-      uri = res.url;
+      uri = resolved.url;
+      if (resolved.switchedLabel != null) {
+        _showStatusToast('已自动换源播放（${resolved.switchedLabel}）');
+      }
     }
 
     if (uri == null || uri.isEmpty) {
@@ -2439,8 +2591,10 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
             if (mounted) _scrollLyricsToIndex(0, animated: false);
           });
           final platformTotal = merged.length;
+          final diffDetail = PlatformPlaylistImporter.lastImportSummary;
+          final detailSuffix = (diffDetail != null && diffDetail.isNotEmpty) ? '（$diffDetail）' : '';
           _showStatusToast(
-            '已切换至${platform.name}曲库：导入 ${songs.length} 首（新增 ${fresh.length} 首，共 $platformTotal 首）',
+            '已切换至${platform.name}曲库：导入 ${songs.length} 首（新增 ${fresh.length} 首，共 $platformTotal 首）$detailSuffix',
           );
           return platformTotal;
         },

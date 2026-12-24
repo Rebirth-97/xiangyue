@@ -2,8 +2,12 @@
 class AppVersionMeta {
   static const String appName = '享乐 (XiangYue)';
   static const String packageName = 'com.xiangyue.daoyan.music';
-  static const String currentVersion = '1.0.0';
-  static const int currentBuildNumber = 1;
+  static const String currentVersion = '1.0.2';
+  static const int currentBuildNumber = 2;
+  static const String authorName = 'Rebirth-97';
+  static const String githubRepoPath = 'Rebirth-97/xiangyue';
+  static const String githubUrl = 'https://' 'github.com/$githubRepoPath';
+  static const String licenseName = 'Apache License 2.0';
 }
 
 /// Gitee 反馈与更新推送配置模型（持久化在 PlayerSettings 中）

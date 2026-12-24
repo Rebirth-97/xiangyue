@@ -1,9 +1,9 @@
 {
-  "versionCode": 1,
-  "versionName": "1.0.0",
-  "changelog": "1. 异型流体控制岛、双 IP 陪伴角色情绪联动与 5 套自定义主题外观\n2. 全新 6 大核心设置中心（曲库音源 / 主题外观 / 音质歌词 / 下载管理 / 备份恢复 / 反馈更新）\n3. 多源曲库与自定义 JS 音源聚合、无损解码与双语歌词自动适配\n4. 系统通知栏常驻媒体播控卡片、SAF 配置备份恢复与 Gitee 反馈/双源更新\n5. Universal 通用双架构正式版（内置 arm64-v8a / armeabi-v7a / x86_64，兼容手机与 WSA）",
-  "apkUrl": "https://gitee.com/dream-feather-97/xiangyue/releases/download/v1.0.0/xiangyue-v1.0.0-universal-release.apk",
-  "directDownload": true,
-  "force": false,
-  "sha256": "04b2b1aad6f3dbe9e1f9cf363ae755c6acb3cf58396860be426f558e0175f743"
+    "versionCode":  2,
+    "versionName":  "1.0.2",
+    "changelog":  "1. 全平台大歌单无上限导入与自动换源播放：酷狗接入 pubsongs 官方签名全量分页突破 500 首上限，网易云/QQ/酷我/汽水全面补齐分页与并发拉取；保留无 hash 变灰曲目并展示差值明细，播放时自动轮询全部已启用自定义 JS 音源并支持跨平台同名自动换源\n2. 反馈与更新页新增开源署名：底部固定展示作者 Rebirth-97、GitHub 开源仓库一键访问/复制入口与 Apache License 2.0 声明\n3. 全尺寸无黑条适配与 2×3 设置中心：全面适配安卓自由小窗、分屏与平板，二级子标签栏固定防误触\n4. Universal 通用双架构正式版：内置 arm64-v8a / armeabi-v7a / x86_64，兼容主流安卓手机与 Windows WSA",
+    "apkUrl":  "https://gitee.com/dream-feather-97/xiangyue/releases/download/v1.0.2/xiangyue-v1.0.2-universal-release.apk",
+    "directDownload":  true,
+    "force":  false,
+    "sha256":  "65d3034cedb014bc2ab2569749f271fcc128e20bc4b19e02a8449d7e5e73c277"
 }
