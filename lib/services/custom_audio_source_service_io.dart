@@ -705,14 +705,16 @@ class CustomAudioSourceService {
     for (final repo in settings.sourceRepos) {
       try {
         final list = await fetchRepository(repo, forceRefresh: false);
+        int perRepo = 0;
         for (final item in list) {
           if (seenUrls.add(item.downloadUrl)) {
             candidates.add(item);
+            perRepo++;
           }
-          if (candidates.length >= 12) break;
+          if (perRepo >= 6 || candidates.length >= 15) break;
         }
       } catch (_) {}
-      if (candidates.length >= 12) break;
+      if (candidates.length >= 15) break;
     }
 
     CustomAudioSource? best;
@@ -727,12 +729,15 @@ class CustomAudioSourceService {
         final r = results[j];
         final item = chunk[j];
         if (r.valid && r.imported != null) {
-          final platCount = r.imported!.supportedPlatforms.length;
+          final src = r.imported!;
+          final platCount = src.supportedPlatforms.length;
           final lat = r.latencyMs ?? 3000;
-          final score = platCount * 2000 - lat;
+          final lxBonus = src.scriptType == 'lx' ? 1500 : 0;
+          final flacBonus = src.lastTestStatus.contains('SQ') ? 1200 : 0;
+          final score = platCount * 2000 + lxBonus + flacBonus - lat;
           if (score > bestScore) {
             bestScore = score;
-            best = r.imported;
+            best = src;
           }
         } else {
           if (!settings.invalidSourceUrls.contains(item.downloadUrl)) {
@@ -740,10 +745,11 @@ class CustomAudioSourceService {
           }
         }
       }
-      // 已找到支持 >= 3 平台且响应 < 1500ms 的优质音源即可提前结束，节省流量与时间
+      // 已找到支持 >= 3 平台、无损直出且响应 < 1800ms 的优质音源即可提前结束
       if (best != null &&
           best.supportedPlatforms.length >= 3 &&
-          (best.avgLatencyMs ?? 9999) < 1500) {
+          best.lastTestStatus.contains('SQ') &&
+          (best.avgLatencyMs ?? 9999) < 1800) {
         break;
       }
     }
@@ -757,7 +763,7 @@ class CustomAudioSourceService {
     return best;
   }
 
-  /// 一键测试指定 JS 音源是否能正常取链（使用经典测试曲目：周杰伦《发如雪》tx / 网易云）
+  /// 一键测试指定 JS 音源是否能正常取链（优先探测 SQ 无损，再降级 HQ 高品）
   static Future<ResolveUrlResult> testCustomSource(CustomAudioSource source) async {
     final tryTx = source.supportedPlatforms.contains('tx');
     final platform = tryTx ? 'tx' : (source.supportedPlatforms.isNotEmpty ? source.supportedPlatforms.first : 'tx');
@@ -780,12 +786,35 @@ class CustomAudioSourceService {
             'artist': '周杰伦',
             'meta': {'songId': '186016'},
           };
-    return resolvePlayableUrl(
+    final sqRes = await resolvePlayableUrl(
+      source: source,
+      platformCode: platform,
+      quality: AudioQuality.sq,
+      musicInfo: sampleInfo,
+    );
+    if (sqRes.success && sqRes.url != null && sqRes.url!.isNotEmpty) {
+      return ResolveUrlResult(
+        success: true,
+        url: sqRes.url,
+        latencyMs: sqRes.latencyMs,
+        message: 'SQ无损 · ${sqRes.message}',
+      );
+    }
+    final hqRes = await resolvePlayableUrl(
       source: source,
       platformCode: platform,
       quality: AudioQuality.hq,
       musicInfo: sampleInfo,
     );
+    if (hqRes.success && hqRes.url != null && hqRes.url!.isNotEmpty) {
+      return ResolveUrlResult(
+        success: true,
+        url: hqRes.url,
+        latencyMs: hqRes.latencyMs,
+        message: 'HQ高品 · ${hqRes.message}',
+      );
+    }
+    return hqRes;
   }
 
   static final Map<String, List<RepoAudioSourceItem>> _repoMemCache = {};
@@ -918,7 +947,16 @@ class CustomAudioSourceService {
           : ((decoded is Map ? (decoded['plugins'] ?? decoded['data'] ?? decoded['sources']) : null)
                   as List<dynamic>? ??
               const []);
-      final items = <RepoAudioSourceItem>[];
+      final nonMusicPluginRegex = RegExp(
+        r'(歌词网|歌词千寻|歌词|webdav|navidrome|猫耳|有声书|番茄畅听|dj多多|suno|udio|快手|音悦台|youtube|audiomack|电台|专辑|cctv|gitcode|5sing|千千)',
+        caseSensitive: false,
+      );
+      final priorityMusicRegex = RegExp(
+        r'(qq|网易|酷狗|酷我|汽水|咪咕|聚合|碳酸氢钠|onemusic|gd音乐台|元力)',
+        caseSensitive: false,
+      );
+      final prioritized = <RepoAudioSourceItem>[];
+      final regular = <RepoAudioSourceItem>[];
       for (final p in list) {
         if (p is! Map) continue;
         final name = p['name']?.toString() ?? p['title']?.toString() ?? '';
@@ -927,24 +965,28 @@ class CustomAudioSourceService {
             ? '${uri.scheme}://${uri.authority}/${Uri.encodeFull(localFile)}'
             : (p['url']?.toString() ?? p['srcUrl']?.toString() ?? p['downloadUrl']?.toString() ?? '');
         if (name.isEmpty || directUrl.isEmpty) continue;
+        if (nonMusicPluginRegex.hasMatch(name)) continue;
         if (!directUrl.startsWith('http')) {
           directUrl = uri.resolve(directUrl).toString();
         }
         final ver = p['version']?.toString() ?? '';
-        items.add(
-          RepoAudioSourceItem(
-            name: name.replaceAll('.js', ''),
-            downloadUrl: directUrl,
-            repoTag: 'MusicFree 插件',
-            subtitle: ver.isNotEmpty ? 'v$ver · 多平台插件' : '多平台音源插件',
-          ),
+        final item = RepoAudioSourceItem(
+          name: name.replaceAll('.js', ''),
+          downloadUrl: directUrl,
+          repoTag: 'MusicFree 音乐插件',
+          subtitle: ver.isNotEmpty ? 'v$ver · 音乐直连插件' : '多平台音乐插件',
         );
-        if (items.length >= 50) break;
+        if (priorityMusicRegex.hasMatch(name)) {
+          prioritized.add(item);
+        } else {
+          regular.add(item);
+        }
       }
+      final items = <RepoAudioSourceItem>[...prioritized, ...regular].take(40).toList();
       if (items.isNotEmpty) return items;
     }
 
-    // 格式 C：HTML / 文档页提取 .js 音源链接（自动过滤前端框架/统计脚本）
+    // 格式 C：HTML / Markdown 文档页提取 .js 音源链接（自动过滤前端脚本、去重代理重复项、智能命名 latest.js）
     final ignoreBundleRegex = RegExp(
       r'(webpack|chunk|vendor|jquery|analytics|polyfill|_app|framework|vite|runtime|hmr|gtag|baidu|hm\.js|main\.|index\.)',
       caseSensitive: false,
@@ -953,29 +995,92 @@ class CustomAudioSourceService {
       r'''(?:href=["']([^"']+\.js(?:\?[^"']*)?)["']|(https?://[^\s"'<>`]+\.js(?:\?[^\s"'<>`]*)?))''',
       caseSensitive: false,
     );
+    const knownDirNames = <String, String>{
+      'allinone': '全能聚合源 (AllInOne)',
+      'xinghai': '星海音乐源 (XingHai)',
+      'flower': '野花音乐源 (Flower)',
+      'huibq': '汇播音源 (Huibq)',
+      'changqing': '长青音源 (ChangQing)',
+      'doubao': '豆包音乐源 (DouBao)',
+      'suyin': '溯音音乐源 (SuYin)',
+      'juhe': '聚合无损源 (JuheApi)',
+      'hyw': 'HYW 公益无损源',
+      'helloworld': 'HelloWorld 音乐源',
+      'jiexiang': '杰翔聚合源 (JieXiang)',
+      'xinglan': '星澜音乐源 (XingLan)',
+      'qingliang': '清凉音乐源 (QingLiang)',
+      'yuningxi': '雨凝汐音源 (YuNingXi)',
+      'grass': '小草音乐源 (Grass)',
+      'huanyin': '幻音音乐源 (HuanYin)',
+      'qdy': 'QDY 音乐源',
+    };
     final items = <RepoAudioSourceItem>[];
-    final seen = <String>{};
+    final seenCanonical = <String>{};
     for (final m in linkRegex.allMatches(body)) {
       final rawLink = (m.group(1) ?? m.group(2) ?? '').trim();
       if (rawLink.isEmpty) continue;
-      final resolved = uri.resolve(rawLink).toString();
-      if (ignoreBundleRegex.hasMatch(resolved)) continue;
-      if (!seen.add(resolved)) continue;
-      final fileName = Uri.decodeComponent(resolved.split('/').last.split('?').first);
+      // 剥离第三方代理前缀用于统一去重，并转为高速稳定的 fastly.jsdelivr.net 地址
+      var canonical = uri.resolve(rawLink).toString();
+      canonical = canonical.replaceFirst(RegExp(r'^https?://gh-proxy\.(?:org|com)/(?:https?://)?'), 'https://');
+      canonical = canonical.replaceFirst(RegExp(r'^https?://ghfast\.top/(?:https?://)?'), 'https://');
+      if (ignoreBundleRegex.hasMatch(canonical)) continue;
+      if (!seenCanonical.add(canonical)) continue;
+
+      String downloadUrl = canonical;
+      final cu = Uri.tryParse(canonical);
+      String displayName = Uri.decodeComponent(canonical.split('/').last.split('?').first)
+          .replaceAll('.js', '');
+      if (cu != null && cu.host.toLowerCase() == 'raw.githubusercontent.com' && cu.pathSegments.length >= 4) {
+        final owner = cu.pathSegments[0];
+        final repoName = cu.pathSegments[1];
+        final branch = cu.pathSegments[2];
+        final rest = cu.pathSegments.sublist(3).join('/');
+        downloadUrl = 'https://fastly.jsdelivr.net/gh/$owner/$repoName@$branch/$rest';
+        if (displayName.toLowerCase() == 'latest' && cu.pathSegments.length >= 5) {
+          final parentDir = cu.pathSegments[cu.pathSegments.length - 2].toLowerCase();
+          displayName = knownDirNames[parentDir] ?? '洛雪音源 ($parentDir)';
+        }
+      } else if (displayName.toLowerCase() == 'latest' && cu != null && cu.pathSegments.length >= 2) {
+        final parentDir = cu.pathSegments[cu.pathSegments.length - 2].toLowerCase();
+        displayName = knownDirNames[parentDir] ?? '洛雪音源 ($parentDir)';
+      }
+
       items.add(
         RepoAudioSourceItem(
-          name: fileName.replaceAll('.js', ''),
-          downloadUrl: resolved,
-          repoTag: '在线 JS 音源',
-          subtitle: '支持一键检测有效性',
+          name: displayName,
+          downloadUrl: downloadUrl,
+          repoTag: '洛雪 LX · 聚合无损',
+          subtitle: '国内 CDN 加速 · 支持 SQ/HQ 自动测速',
         ),
       );
-      if (items.length >= 40) break;
+      if (items.length >= 30) break;
     }
     return items;
   }
 
   static List<RepoAudioSourceItem> _builtInFallbackForRepo(String url) {
+    if (url.contains('pdone')) {
+      return const [
+        RepoAudioSourceItem(
+          name: '全能聚合源 (AllInOne)',
+          downloadUrl: 'https://fastly.jsdelivr.net/gh/pdone/lx-music-source@main/allinone/latest.js',
+          repoTag: '洛雪 LX · 聚合无损（离线保底目录）',
+          subtitle: '多平台聚合 · 国内 CDN 加速',
+        ),
+        RepoAudioSourceItem(
+          name: '星海音乐源 (XingHai)',
+          downloadUrl: 'https://fastly.jsdelivr.net/gh/pdone/lx-music-source@main/xinghai/latest.js',
+          repoTag: '洛雪 LX · 聚合无损（离线保底目录）',
+          subtitle: '高稳无损源 · 支持 QQ/网易/酷狗/酷我',
+        ),
+        RepoAudioSourceItem(
+          name: '野花音乐源 (Flower)',
+          downloadUrl: 'https://fastly.jsdelivr.net/gh/pdone/lx-music-source@main/flower/latest.js',
+          repoTag: '洛雪 LX · 聚合无损（离线保底目录）',
+          subtitle: '经典洛雪多平台源',
+        ),
+      ];
+    }
     if (url.contains('77f77')) {
       return const [
         RepoAudioSourceItem(

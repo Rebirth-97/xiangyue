@@ -8,6 +8,7 @@ import android.net.Uri
 import android.annotation.SuppressLint
 import android.content.ContentUris
 import android.content.pm.PackageManager
+import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
@@ -43,16 +44,34 @@ class MainActivity : FlutterActivity() {
     private val reqCodeExportBackup = 20262
     private val reqCodeImportBackup = 20263
     private val reqCodeInitialPerms = 20264
+    private val reqCodePlatformLogin = 20265
+    private val reqCodeQqCaptcha = 20266
     private var pendingBackupExportContent: String? = null
     private var pendingBackupExportResult: MethodChannel.Result? = null
     private var pendingBackupImportResult: MethodChannel.Result? = null
+    private var pendingPlatformLoginResult: MethodChannel.Result? = null
+    private var pendingQqCaptchaResult: MethodChannel.Result? = null
+    @Volatile
+    private var qishuiLoginGeneration: Int = 0
+    @Volatile
+    private var pendingQishuiLoginActive: Boolean = false
     private val pendingInitialPermCallbacks = mutableListOf<(Boolean) -> Unit>()
     private lateinit var methodChannel: MethodChannel
     private lateinit var localMediaChannel: MethodChannel
     private lateinit var mediaNotificationChannel: MethodChannel
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var cachedNeOfficialBridge: NetEaseOfficialLogin? = null
+    private fun neteaseOfficialBridge(): NetEaseOfficialLogin {
+        cachedNeOfficialBridge?.let { return it }
+        val b = NetEaseOfficialLogin(this)
+        cachedNeOfficialBridge = b
+        return b
+    }
     private var jsWebView: WebView? = null
     private var webViewReady = false
+    private val qishuiWebAuthManager: QishuiWebAuthManager by lazy {
+        QishuiWebAuthManager(this, mainHandler)
+    }
     private val pendingScripts = ConcurrentHashMap<String, String>()
     private val pendingHttpBodies = ConcurrentHashMap<String, String>()
     private val queuedJsCalls = mutableListOf<String>()
@@ -204,6 +223,60 @@ class MainActivity : FlutterActivity() {
                     val url = call.argument<String>("url") ?: ""
                     result.success(openExternalUrlInternal(url))
                 }
+                "openPlatformWebLogin" -> {
+                    val platformId = call.argument<String>("platformId") ?: ""
+                    val platformName = call.argument<String>("platformName") ?: platformId
+                    val loginUrl = call.argument<String>("loginUrl") ?: ""
+                    val cookieDomains = call.argument<List<String>>("cookieDomains") ?: emptyList()
+                    val useDesktopUa = call.argument<Boolean>("useDesktopUa") ?: false
+                    pendingPlatformLoginResult?.success(
+                        JSONObject().put("ok", false).put("error", "已有正在进行的登录窗口").toString()
+                    )
+                    pendingPlatformLoginResult = result
+                    try {
+                        val intent = Intent(this, PlatformLoginActivity::class.java).apply {
+                            putExtra(PlatformLoginActivity.EXTRA_PLATFORM_ID, platformId)
+                            putExtra(PlatformLoginActivity.EXTRA_PLATFORM_NAME, platformName)
+                            putExtra(PlatformLoginActivity.EXTRA_LOGIN_URL, loginUrl)
+                            putStringArrayListExtra(
+                                PlatformLoginActivity.EXTRA_COOKIE_DOMAINS,
+                                ArrayList(cookieDomains)
+                            )
+                            putExtra(PlatformLoginActivity.EXTRA_USE_DESKTOP_UA, useDesktopUa)
+                        }
+                        startActivityForResult(intent, reqCodePlatformLogin)
+                    } catch (e: Exception) {
+                        pendingPlatformLoginResult = null
+                        result.success(
+                            JSONObject().put("ok", false).put("error", e.message ?: "无法打开登录窗口").toString()
+                        )
+                    }
+                }
+                "openQqCaptcha" -> {
+                    val url = call.argument<String>("url") ?: ""
+                    if (url.isEmpty()) {
+                        result.success(
+                            JSONObject().put("ok", false).put("error", "验证地址为空").toString()
+                        )
+                    } else {
+                        pendingQqCaptchaResult?.success(
+                            JSONObject().put("ok", false).put("cancelled", true).toString()
+                        )
+                        pendingQqCaptchaResult = result
+                        try {
+                            val intent = Intent(this, QqCaptchaActivity::class.java).apply {
+                                putExtra(QqCaptchaActivity.EXTRA_URL, url)
+                            }
+                            startActivityForResult(intent, reqCodeQqCaptcha)
+                        } catch (e: Exception) {
+                            pendingQqCaptchaResult = null
+                            result.success(
+                                JSONObject().put("ok", false)
+                                    .put("error", e.message ?: "无法打开安全验证窗口").toString()
+                            )
+                        }
+                    }
+                }
                 "clearPlatformCookies" -> {
                     try {
                         val cm = android.webkit.CookieManager.getInstance()
@@ -228,19 +301,76 @@ class MainActivity : FlutterActivity() {
                 "extractMobileAppAuthWithRoot" -> {
                     val platformId = call.argument<String>("platformId") ?: ""
                     val preferLite = call.argument<Boolean>("preferLite") ?: false
-                    if (platformId == "qishui") {
-                        result.success(
-                            JSONObject()
-                                .put("ok", false)
-                                .put("error", "汽水音乐当前仅支持通过右上角「导入曲库」的歌单分享链接解析导入")
-                                .toString()
-                        )
+                    Thread {
+                        val payload = extractMobileAppAuthWithRootInternal(platformId, preferLite)
+                        mainHandler.post { result.success(payload) }
+                    }.start()
+                }
+                "startQishuiOfficialLogin" -> {
+                    // 抖音一键登录：拉起抖音 App（绝不拉起汽水音乐 App）；回到享乐后在内嵌官方 OAuth 页完成授权码签发
+                    val mode = call.argument<String>("mode") ?: "douyin"
+                    val timeoutSec = (call.argument<Int>("timeoutSeconds") ?: call.argument<Int>("timeoutSec") ?: 180).coerceIn(30, 300)
+                    if (mode == "douyin") {
+                        qishuiWebAuthManager.startDouyinLogin(timeoutSec, result)
                     } else {
-                        Thread {
-                            val payload = extractMobileAppAuthWithRootInternal(platformId, preferLite)
-                            mainHandler.post { result.success(payload) }
-                        }.start()
+                        result.success(JSONObject().put("ok", false).put("error", "请使用面板内手机号输入框与「获取验证码」按钮分步完成短信登录").toString())
                     }
+                }
+                "cancelQishuiOfficialLogin" -> {
+                    qishuiLoginGeneration++
+                    pendingQishuiLoginActive = false
+                    qishuiWebAuthManager.cancelAll()
+                    result.success(JSONObject().put("ok", true).toString())
+                }
+                "qishuiSendSmsCode" -> {
+                    val phone = call.argument<String>("phone") ?: ""
+                    qishuiWebAuthManager.sendSmsCode(phone, result)
+                }
+                "qishuiLoginWithSms" -> {
+                    val phone = call.argument<String>("phone") ?: ""
+                    val code = call.argument<String>("code") ?: ""
+                    qishuiWebAuthManager.loginWithSms(phone, code, result)
+                }
+                "isQishuiWebSession" -> {
+                    val cookie = call.argument<String>("cookie") ?: ""
+                    val userId = call.argument<String>("userId") ?: ""
+                    result.success(qishuiWebAuthManager.isWebSession(cookie, userId))
+                }
+                "getQishuiLunaInstallId" -> {
+                    Thread {
+                        val iid = qishuiWebAuthManager.ensureLunaInstallId()
+                        mainHandler.post { result.success(iid) }
+                    }.start()
+                }
+                "readQishuiLocalLibrary" -> {
+                    Thread {
+                        val payload = readQishuiLocalLibraryWithRoot()
+                        mainHandler.post { result.success(payload) }
+                    }.start()
+                }
+                // 官方 App 登录链路：URS SDK 发码/验码 + xeapi 加密登录（兼容上行短信风控与二次校验）
+                "neteaseOfficialSendSms" -> {
+                    val mobile = call.argument<String>("mobile") ?: ""
+                    Thread {
+                        val payload = neteaseOfficialBridge().sendSms(mobile)
+                        mainHandler.post { result.success(payload) }
+                    }.start()
+                }
+                "neteaseOfficialLogin" -> {
+                    val mobile = call.argument<String>("mobile") ?: ""
+                    val code = call.argument<String>("code") ?: ""
+                    val extraStep = call.argument<String>("extraStep") ?: ""
+                    val answer = call.argument<String>("answer") ?: ""
+                    Thread {
+                        val payload = neteaseOfficialBridge().login(mobile, code, extraStep, answer)
+                        mainHandler.post { result.success(payload) }
+                    }.start()
+                }
+                "neteaseOfficialOpenUplink" -> {
+                    val smsNumber = call.argument<String>("smsNumber") ?: ""
+                    val smsContent = call.argument<String>("smsContent") ?: ""
+                    val payload = neteaseOfficialBridge().openUplink(smsNumber, smsContent)
+                    result.success(payload)
                 }
                 else -> result.notImplemented()
             }
@@ -408,6 +538,38 @@ class MainActivity : FlutterActivity() {
                     }
                     mainHandler.post { res?.success(payload) }
                 }.start()
+            } else {
+                res?.success(JSONObject().put("ok", false).put("cancelled", true).toString())
+            }
+        } else if (requestCode == reqCodePlatformLogin) {
+            val res = pendingPlatformLoginResult
+            pendingPlatformLoginResult = null
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                val cookie = data.getStringExtra(PlatformLoginActivity.RESULT_COOKIE) ?: ""
+                val extraJson = data.getStringExtra(PlatformLoginActivity.RESULT_EXTRA_JSON) ?: "{}"
+                val finalUrl = data.getStringExtra(PlatformLoginActivity.RESULT_FINAL_URL) ?: ""
+                res?.success(
+                    JSONObject()
+                        .put("ok", true)
+                        .put("cookie", cookie)
+                        .put("extraJson", extraJson)
+                        .put("finalUrl", finalUrl)
+                        .toString()
+                )
+            } else {
+                res?.success(JSONObject().put("ok", false).put("cancelled", true).toString())
+            }
+        } else if (requestCode == reqCodeQqCaptcha) {
+            val res = pendingQqCaptchaResult
+            pendingQqCaptchaResult = null
+            if (resultCode == Activity.RESULT_OK) {
+                val cookie = data?.getStringExtra(QqCaptchaActivity.RESULT_COOKIE) ?: ""
+                res?.success(
+                    JSONObject()
+                        .put("ok", true)
+                        .put("cookie", cookie)
+                        .toString()
+                )
             } else {
                 res?.success(JSONObject().put("ok", false).put("cancelled", true).toString())
             }
@@ -870,7 +1032,13 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        qishuiWebAuthManager.onHostResume()
+    }
+
     override fun onDestroy() {
+        runCatching { qishuiWebAuthManager.destroy() }
         jsWebView?.destroy()
         jsWebView = null
         super.onDestroy()
@@ -1780,6 +1948,19 @@ class MainActivity : FlutterActivity() {
             return map
         }
 
+        // 严格以官方 AccountSDK 的 is_login 布尔标志与 user_id(>0) 为登录真值：
+        // 退出登录后 cookieStore.xml 仍残留旧 sessionid、local_user.xml 残留旧昵称，绝不能单凭 cookie 判登录成功。
+        val accountSettingXml = section("ACCOUNT_SETTING")
+        val isOfficialLoggedIn = Regex("<boolean\\s+name=\"is_login\"\\s+value=\"true\"").containsMatchIn(accountSettingXml)
+        val sdkUserId = Regex("<long\\s+name=\"user_id\"\\s+value=\"(\\d+)\"").find(accountSettingXml)?.groupValues?.getOrNull(1).orEmpty()
+        if (!isOfficialLoggedIn || sdkUserId.isEmpty() || sdkUserId == "0") {
+            return JSONObject()
+                .put("ok", false)
+                .put("officialLoggedOut", true)
+                .put("error", "汽水官方 App 当前处于未登录状态（已核验官方 is_login=false、user_id=${sdkUserId.ifEmpty { "0" }}）。退出后残留的旧 Cookie 与历史昵称缓存不算登录，请先在汽水官方 App 内完成登录。")
+                .toString()
+        }
+
         fun decodeSerializedCookieStrings(hex: String): List<String> {
             val clean = hex.trim()
             if (clean.length < 40 || clean.length % 2 != 0) return emptyList()
@@ -1821,7 +2002,13 @@ class MainActivity : FlutterActivity() {
             val value = ss[idx + 1].trim()
             if (value.isEmpty() || value.contains(';') || value.contains('\n')) continue
             val domain = if (idx + 2 < ss.size) ss[idx + 2] else ""
-            val priority = if (domain.contains("qishui.com")) 2 else 1
+            // 仅接受汽水/抖音官方域 Cookie，排除 starplaylet/ecombdapi/amemv 等无关域残留 sessionid 串号
+            val priority = when {
+                domain.contains("qishui.com") -> 3
+                domain.contains("douyin.com") || domain.contains("luna") -> 2
+                else -> 0
+            }
+            if (priority == 0) continue
             val prev = cookieValues[cookieName]
             if (prev == null || priority >= prev.second) {
                 cookieValues[cookieName] = Pair(value, priority)
@@ -1837,36 +2024,38 @@ class MainActivity : FlutterActivity() {
         if (sessionId.length < 16) {
             return JSONObject()
                 .put("ok", false)
-                .put("error", "已检测到汽水音乐 App，但未从 cookieStore.xml 提取到有效 sessionid。请先打开汽水音乐 App 确认已登录并刷新一次「我的」页面后再试。")
+                .put("officialLoggedOut", true)
+                .put("error", "官方虽标记已登录，但未在 qishui.com / douyin.com 官方域找到有效 sessionid（会话可能刚退出或被清理）。请重新在汽水官方 App 内登录后再获取。")
                 .toString()
         }
 
         val localUserMap = parseXmlStrings(section("LOCAL_USER"))
-        val userJsonStr = localUserMap.entries
-            .firstOrNull { it.key.endsWith("_local_user_info") }
-            ?.value
-        var uid = ""
+        val accountUid = sdkUserId
+        val chosenLocalEntry = localUserMap.entries.firstOrNull { it.key == "${accountUid}_local_user_info" }
+            ?: localUserMap.entries.firstOrNull { it.key.startsWith("${accountUid}_") && it.key.endsWith("_local_user_info") }
+        val userJsonStr = chosenLocalEntry?.value
+        val uid = accountUid
         var nick = ""
         if (!userJsonStr.isNullOrEmpty()) {
             try {
                 val jo = JSONObject(userJsonStr)
-                uid = jo.optString("uid", "").trim()
-                nick = jo.optString("nickname", "").trim().ifEmpty { jo.optString("name", "").trim() }
+                val localUid = jo.optString("uid", "").trim()
+                if (localUid.isEmpty() || localUid == accountUid) {
+                    nick = jo.optString("nickname", "").trim().ifEmpty { jo.optString("name", "").trim() }
+                }
             } catch (_: Exception) {}
-        }
-        val accountSettingXml = section("ACCOUNT_SETTING")
-        if (uid.isEmpty()) {
-            uid = Regex("""name="user_id"\s+value="(\d+)"""").find(accountSettingXml)?.groupValues?.getOrNull(1).orEmpty()
         }
         if (nick.isEmpty()) {
             val accountStrings = parseXmlStrings(accountSettingXml)
-            nick = (accountStrings["screen_name"] ?: accountStrings["user_name"]).orEmpty()
+            val sn = (accountStrings["screen_name"] ?: accountStrings["user_name"]).orEmpty().trim()
+            nick = sn
         }
         val xtToken = parseXmlStrings(section("TOKEN_SP"))["X-Tt-Token"].orEmpty()
         val cookieStr = cookieValues.entries.joinToString("; ") { "${it.key}=${it.value.first}" }
 
         return JSONObject()
             .put("ok", true)
+            .put("officialLoggedOut", false)
             .put("package", pkg)
             .put("cookie", cookieStr)
             .put("userid", uid)
@@ -1874,7 +2063,524 @@ class MainActivity : FlutterActivity() {
             .put("token", sessionId)
             .put("nickname", nick)
             .put("xt_token", xtToken)
-            .put("message", "已通过 Root 从本机汽水音乐提取登录认证（UID $uid${if (nick.isNotEmpty()) " · $nick" else ""}）")
+            .put("message", "已通过 Root 严格核验汽水官方登录态（is_login=true，UID $uid${if (nick.isNotEmpty()) " · $nick" else ""}），已提取真实有效会话")
             .toString()
     }
+
+    private fun bringQishuiHostToFront() {
+        mainHandler.post {
+            runCatching {
+                val it = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                startActivity(it)
+            }
+        }
+    }
+
+    /// 官方协同登录：直接拉起汽水官方原生登录页（官方自带 TicketGuard / MetaSec 签名与风控核身链路），
+    /// 后台通过 Root 轮询官方 cookieStore.xml 检测 sessionid 落盘，一旦登录完成自动拉回享乐并返回会话凭证。
+    /// 彻底避免第三方 App 裸 HTTP 请求 /passport/* 被统一拦截（1000016 / 4044 / 2156 / -1）。
+    private fun startQishuiOfficialLoginInternal(mode: String, timeoutSec: Int, gen: Int, phone: String = ""): String {
+        val cleanPhone = phone.trim()
+        if (mode == "phone" && !Regex("^1\\d{10}$").matches(cleanPhone)) {
+            return JSONObject()
+                .put("ok", false)
+                .put("invalidPhone", true)
+                .put("error", "请先输入正确的 11 位手机号，再获取短信验证码登录（未输入手机号绝不直接判定登录成功）。")
+                .toString()
+        }
+
+        val initial = runCatching { JSONObject(extractQishuiAuthWithRoot()) }.getOrNull()
+        if (initial != null && initial.optBoolean("ok") && initial.optString("userid", "").let { it.isNotEmpty() && it != "0" }) {
+            val uid = initial.optString("userid", "")
+            val nick = initial.optString("nickname", "").trim()
+            if (mode == "phone") {
+                // 手机号登录绝不静默复用旧会话冒充“短信验证成功”
+                return JSONObject()
+                    .put("ok", false)
+                    .put("needLogoutFirst", true)
+                    .put(
+                        "error",
+                        "官方汽水当前已登录账号「${if (nick.isNotEmpty()) nick else uid}」（UID $uid，is_login=true）。手机号验证码登录不会跳过手机号与短信验证直接复用旧会话。请先在汽水官方 App「我的 → 设置 → 退出登录」退出当前账号，再回来输入手机号获取验证码；若只是想导入当前官方已登录会话，请点下方「Root 一键获取认证信息」。"
+                    )
+                    .toString()
+            }
+            bringQishuiHostToFront()
+            return initial
+                .put("mode", mode)
+                .put("alreadyLoggedIn", true)
+                .put("message", "已核验汽水官方 App 当前真实登录态（官方 is_login=true），抖音一键登录直接生效（UID $uid${if (nick.isNotEmpty()) " · $nick" else ""}）。如需切换抖音账号，请先在汽水官方 App 内退出当前账号后再点本按钮。")
+                .toString()
+        } else if (initial != null && initial.optString("error").contains("未获取到 Root")) {
+            return JSONObject()
+                .put("ok", false)
+                .put("needRoot", true)
+                .put("error", "未获取到 Root 权限：非 Root 设备无法跨应用核验汽水官方私有会话（裸 HTTP 登录会被官方 TicketGuard 签名网关拦截）。请在 KernelSU/Magisk 中授予享乐 Root 权限后重试，或使用歌单分享链接免登录导入。")
+                .toString()
+        }
+
+        // 拉起官方 NewAccountLoginActivity（非导出 Activity 需通过 Root am start 启动；手机号模式附带手机号预填 extra）
+        val nowMs = System.currentTimeMillis()
+        val phoneExtras = if (mode == "phone") " --es mobile $cleanPhone --es phone $cleanPhone" else ""
+        val methodExtra = if (mode == "phone") "phone_login" else "account_login"
+        val amCmd = "am start -n com.luna.music/com.luna.biz.profile.impl.account.NewAccountLoginActivity " +
+            "--es enter_from xiangyue_official --es enter_method $methodExtra" +
+            "$phoneExtras --es loginTips xiangyue_auto_login --el start_timestamp $nowMs"
+        val (amExit, amOut) = runSuScript("id\n$amCmd", 10L)
+        val launchFailed = amExit != 0 || amOut.contains("Error:") || amOut.contains("Exception")
+        if (launchFailed) {
+            runCatching {
+                val li = packageManager.getLaunchIntentForPackage("com.luna.music")
+                if (li != null) {
+                    li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(li)
+                }
+            }
+        }
+
+        val label = if (mode == "phone") "手机号短信验证登录" else "抖音一键登录"
+        val deadline = System.currentTimeMillis() + timeoutSec * 1000L
+        while (System.currentTimeMillis() < deadline) {
+            if (gen != qishuiLoginGeneration) {
+                return JSONObject().put("ok", false).put("cancelled", true).put("error", "已取消汽水官方登录").toString()
+            }
+            Thread.sleep(2000L)
+            val cur = runCatching { JSONObject(extractQishuiAuthWithRoot()) }.getOrNull() ?: continue
+            if (!cur.optBoolean("ok")) continue
+            val sid = cur.optString("token", "").trim()
+            val uid = cur.optString("userid", "").trim()
+            if (sid.length < 16 || uid.isEmpty() || uid == "0") continue
+            // 必须连续两次读到 is_login=true 且 uid 与 sessionid 完全一致，确认新会话真实稳定落盘
+            Thread.sleep(1500L)
+            if (gen != qishuiLoginGeneration) {
+                return JSONObject().put("ok", false).put("cancelled", true).put("error", "已取消汽水官方登录").toString()
+            }
+            val confirm = runCatching { JSONObject(extractQishuiAuthWithRoot()) }.getOrNull()
+            if (confirm != null &&
+                confirm.optBoolean("ok") &&
+                confirm.optString("token", "").trim() == sid &&
+                confirm.optString("userid", "").trim() == uid &&
+                confirm.optString("userid", "") != "0"
+            ) {
+                bringQishuiHostToFront()
+                return confirm
+                    .put("mode", mode)
+                    .put("alreadyLoggedIn", false)
+                    .put("message", "已通过汽水官方${label}真实登录校验（官方 is_login=true 且会话连续两次核验稳定），已接回登录会话（UID $uid${if (confirm.optString("nickname").isNotEmpty()) " · " + confirm.optString("nickname") else ""}）")
+                    .toString()
+            }
+        }
+        bringQishuiHostToFront()
+        val lastCheck = runCatching { JSONObject(extractQishuiAuthWithRoot()) }.getOrNull()
+        val stillLoggedOut = lastCheck == null || !lastCheck.optBoolean("ok")
+        return JSONObject()
+            .put("ok", false)
+            .put("timeout", true)
+            .put(
+                "error",
+                if (stillLoggedOut) {
+                    "等待 ${timeoutSec} 秒官方${label}仍未完成（已再次核验官方 is_login=false，账号仍处于未登录状态）。本次未伪造登录成功，请在官方登录页完成验证后重试。"
+                } else {
+                    "已等待 ${timeoutSec} 秒但未确认到稳定一致的新会话，未判定登录成功，请重试。"
+                }
+            )
+            .toString()
+    }
+
+    private fun compactQishuiTrack(track: JSONObject): JSONObject? {
+        val id = track.optString("id", "").trim()
+        val name = (track.optString("name", "").ifEmpty { track.optString("title", "") }).trim()
+        if (name.isEmpty()) return null
+        val artists = track.optJSONArray("artists")
+        val names = mutableListOf<String>()
+        if (artists != null) {
+            for (i in 0 until artists.length()) {
+                val a = artists.optJSONObject(i) ?: continue
+                val an = a.optString("name", "").trim()
+                if (an.isNotEmpty()) names.add(an)
+            }
+        }
+        val coverObj = track.optJSONObject("url_cover")
+        var cover = ""
+        if (coverObj != null) {
+            val urls = coverObj.optJSONArray("urls")
+            val uri = coverObj.optString("uri", "")
+            if (urls != null && urls.length() > 0 && uri.isNotEmpty()) {
+                cover = urls.optString(0) + uri
+            } else {
+                cover = coverObj.optString("url", "")
+            }
+        }
+        return JSONObject()
+            .put("id", id)
+            .put("name", name)
+            .put("artist", if (names.isNotEmpty()) names.joinToString(" / ") else "汽水音乐")
+            .put("duration", track.optLong("duration", 0L))
+            .put("cover", cover)
+    }
+
+    private fun extractTrackFromPlayableJson(pj: String): JSONObject? {
+        return runCatching {
+            val obj = JSONObject(pj)
+            val t = obj.optJSONObject("track") ?: return@runCatching null
+            compactQishuiTrack(t)
+        }.getOrNull()
+    }
+
+    /// Root 读取汽水本地 SQLite 缓存 + 官方 NetCache 缓存（只读副本，不修改官方任何文件）：
+    /// 1) cached_play_source(type='playlist') + playlistOrderList 存歌单与有序曲目 ID；
+    /// 2) cache/NetCacheLoader/<uid> 保存了官方已签名校验后的接口响应（纯 JSON），含当前账号歌单列表、头像昵称与曲目预览；
+    /// 3) 歌单完整曲目由 Dart 走免签名 /luna/playlist/detail 游标分页 + 本地缓存合并拉取。
+    private fun readQishuiLocalLibraryWithRoot(): String {
+        val auth = runCatching { JSONObject(extractQishuiAuthWithRoot()) }.getOrNull()
+        if (auth == null || !auth.optBoolean("ok")) {
+            val loggedOut = auth?.optBoolean("officialLoggedOut", false) == true
+            val msg = auth?.optString("error", "")?.takeIf { it.isNotEmpty() }
+                ?: "未获取到汽水 Root 登录会话，请先完成官方登录或 Root 提取"
+            return JSONObject().put("ok", false).put("officialLoggedOut", loggedOut).put("error", msg).toString()
+        }
+        val uid = auth.optString("userid", "").trim().ifEmpty { "0" }
+        var nick = auth.optString("nickname", "").trim()
+        var avatarUrl = ""
+        val dirPath = cacheDir.absolutePath
+        val rpPath = "$dirPath/qs_local_rp_$uid.db"
+        val mcPath = "$dirPath/qs_local_mc_$uid.db"
+        val hisPath = "$dirPath/qs_local_his_$uid.db"
+        val his0Path = "$dirPath/qs_local_his0_$uid.db"
+        val ncDir = "$dirPath/qs_nc_$uid"
+
+                val script = """
+            id
+            QSDB=/data/data/com.luna.music/databases
+            NCS=/data/data/com.luna.music/cache/NetCacheLoader
+            rm -f "$rpPath"* "$mcPath"* "$hisPath"* "$his0Path"* 2>/dev/null
+            rm -rf "$ncDir" 2>/dev/null
+            copyDb() {
+            SRC="${'$'}1"
+            DST="${'$'}2"
+            if [ -f "${'$'}SRC" ]; then
+            cp "${'$'}SRC" "${'$'}DST" 2>/dev/null
+            if [ -f "${'$'}SRC-wal" ]; then cp "${'$'}SRC-wal" "${'$'}DST-wal" 2>/dev/null; fi
+            fi
+            }
+            copyDb "${'$'}QSDB/recent_played_${uid}.db" "$rpPath"
+            copyDb "${'$'}QSDB/media_collect_state_${uid}.db" "$mcPath"
+            copyDb "${'$'}QSDB/history_${uid}.db" "$hisPath"
+            copyDb "${'$'}QSDB/history_0.db" "$his0Path"
+
+            if [ -d "${'$'}NCS/${uid}" ]; then
+            mkdir -p "$ncDir"
+            for f in "${'$'}NCS/${uid}"/*; do
+            if [ -f "${'$'}f" ]; then
+            BN=${'$'}(basename "${'$'}f")
+            cp "${'$'}f" "$ncDir/${'$'}BN" 2>/dev/null
+            fi
+            done
+            fi
+
+            APP_UID=${'$'}(stat -c %u "$dirPath" 2>/dev/null)
+            APP_GID=${'$'}(stat -c %g "$dirPath" 2>/dev/null)
+            APP_CTX=${'$'}(ls -Zd "$dirPath" 2>/dev/null | cut -d ' ' -f 1)
+            for f in "$rpPath" "$rpPath-wal" "$mcPath" "$mcPath-wal" "$hisPath" "$hisPath-wal" "$his0Path" "$his0Path-wal"; do
+            if [ -f "${'$'}f" ]; then
+            if [ -n "${'$'}APP_UID" ] && [ -n "${'$'}APP_GID" ]; then chown "${'$'}APP_UID:${'$'}APP_GID" "${'$'}f" 2>/dev/null; fi
+            if [ -n "${'$'}APP_CTX" ]; then chcon "${'$'}APP_CTX" "${'$'}f" 2>/dev/null; fi
+            chmod 660 "${'$'}f" 2>/dev/null
+            fi
+            done
+            if [ -d "$ncDir" ]; then
+            if [ -n "${'$'}APP_UID" ] && [ -n "${'$'}APP_GID" ]; then chown -R "${'$'}APP_UID:${'$'}APP_GID" "$ncDir" 2>/dev/null; fi
+            if [ -n "${'$'}APP_CTX" ]; then chcon -R "${'$'}APP_CTX" "$ncDir" 2>/dev/null; fi
+            chmod 755 "$ncDir" 2>/dev/null
+            chmod 664 "$ncDir"/* 2>/dev/null
+            fi
+            echo "DONE"
+            """.trimIndent()
+        runSuScript(script, 18L)
+
+        val playlistsArr = JSONArray()
+        val seenPl = mutableSetOf<String>()
+        val likedIds = mutableListOf<String>()
+        val trackMap = linkedMapOf<String, JSONObject>()
+        val extraLiked = linkedMapOf<String, JSONObject>()
+        val recentArr = JSONArray()
+        val seenRecent = mutableSetOf<String>()
+        val plTrackIdsMap = linkedMapOf<String, List<String>>()
+        val plIsLikedMap = mutableMapOf<String, Boolean>()
+        val openErrors = JSONArray()
+
+        fun coverFrom(obj: JSONObject?): String {
+            if (obj == null) return ""
+            val urls = obj.optJSONArray("urls")
+            val uri = obj.optString("uri", "")
+            return if (urls != null && urls.length() > 0 && uri.isNotEmpty()) {
+                urls.optString(0) + uri
+            } else {
+                val u = obj.optString("url", "")
+                if (u.startsWith("http")) u else ""
+            }
+        }
+
+        fun addPlaylist(pl: JSONObject, fallbackTitle: String = "") {
+            val id = pl.optString("id", "").ifEmpty { pl.optString("playlist_id", "") }.trim()
+            if (id.isEmpty() || !seenPl.add(id)) return
+            var title = pl.optString("title", "").trim()
+            if (title.isEmpty()) title = pl.optString("public_title", "").trim()
+            if (title.isEmpty()) title = pl.optString("name", "").trim()
+            if (title.isEmpty()) title = fallbackTitle.ifEmpty { "汽水歌单" }
+            val coverObj = pl.optJSONObject("url_cover") ?: pl.optJSONObject("cover")
+            val ownerObj = pl.optJSONObject("owner")
+            val ownerId = if (ownerObj != null) {
+                ownerObj.optString("id", "").ifEmpty { ownerObj.optString("uid", "") }
+            } else {
+                pl.optString("owner_id", "")
+            }
+            if (ownerObj != null) {
+                val on = ownerObj.optString("nickname", "").trim()
+                if (on.isNotEmpty() && (ownerId.isEmpty() || ownerId == uid)) {
+                    if (nick.isEmpty()) nick = on
+                    if (avatarUrl.isEmpty()) {
+                        avatarUrl = coverFrom(ownerObj.optJSONObject("medium_avatar_url")).ifEmpty {
+                            coverFrom(ownerObj.optJSONObject("thumb_avatar_url"))
+                        }
+                    }
+                }
+            }
+            val isLiked = title.contains("我喜欢") || title.contains("我的喜欢") ||
+                (ownerId == uid && title == "喜欢的音乐")
+            plIsLikedMap[id] = isLiked
+            val count = maxOf(pl.optLong("count_tracks", 0L).toInt(), 0)
+            playlistsArr.put(
+                JSONObject()
+                    .put("id", id)
+                    .put("title", title)
+                    .put("count", count)
+                    .put("coverUrl", coverFrom(coverObj))
+                    .put("isLiked", isLiked)
+                    .put("isCollected", pl.optBoolean("is_collected", false))
+                    .put("ownerId", ownerId)
+            )
+        }
+
+        // 有限深度扫描缓存 JSON 内的 track 对象，补全 trackMap（含 media / items / tracks 内嵌结构）
+        fun scanTracks(node: Any?, depth: Int) {
+            if (node == null || depth > 6 || trackMap.size >= 4000) return
+            if (node is JSONObject) {
+                val t = node.optJSONObject("track")
+                if (t != null) {
+                    val ct = compactQishuiTrack(t)
+                    if (ct != null) {
+                        val tid = ct.optString("id")
+                        if (tid.isNotEmpty()) trackMap[tid] = ct
+                    }
+                } else if (node.has("artists") && node.has("name")) {
+                    val ct = compactQishuiTrack(node)
+                    if (ct != null) {
+                        val tid = ct.optString("id")
+                        if (tid.isNotEmpty() && !trackMap.containsKey(tid)) trackMap[tid] = ct
+                    }
+                }
+                val keys = node.keys()
+                while (keys.hasNext() && trackMap.size < 4000) {
+                    val k = keys.next()
+                    scanTracks(node.opt(k), depth + 1)
+                }
+            } else if (node is JSONArray) {
+                val lim = minOf(node.length(), 200)
+                for (i in 0 until lim) scanTracks(node.opt(i), depth + 1)
+            }
+        }
+
+        var rpDb: SQLiteDatabase? = null
+        var mcDb: SQLiteDatabase? = null
+        var hisDb: SQLiteDatabase? = null
+        var his0Db: SQLiteDatabase? = null
+        try {
+            if (File(rpPath).exists()) {
+                try {
+                    rpDb = SQLiteDatabase.openDatabase(rpPath, null, SQLiteDatabase.OPEN_READONLY)
+                    runCatching {
+                        rpDb.query("cached_play_source", arrayOf("playSourceJson", "playlistOrderList"), "type = ?", arrayOf("playlist"), null, null, "updateTime DESC").use { c ->
+                            while (c.moveToNext()) {
+                                val psj = c.getString(0) ?: continue
+                                val pso = runCatching { JSONObject(psj) }.getOrNull() ?: continue
+                                val pl = pso.optJSONObject("playlist") ?: pso
+                                val olStr = c.getString(1)
+                                val ids = mutableListOf<String>()
+                                if (!olStr.isNullOrEmpty()) {
+                                    runCatching {
+                                        val ja = JSONArray(olStr)
+                                        for (i in 0 until ja.length()) {
+                                            val s = ja.optString(i, "").trim()
+                                            if (s.isNotEmpty()) ids.add(s)
+                                        }
+                                    }
+                                }
+                                addPlaylist(pl)
+                                val pid = pl.optString("id", "").ifEmpty { pl.optString("playlist_id", "") }.trim()
+                                if (pid.isNotEmpty() && ids.isNotEmpty()) {
+                                    plTrackIdsMap[pid] = ids
+                                    // 把 playlistOrderList 顺序数合并进歌单 count
+                                    for (pi in 0 until playlistsArr.length()) {
+                                        val pjo = playlistsArr.optJSONObject(pi)
+                                        if (pjo != null && pjo.optString("id") == pid) {
+                                            pjo.put("count", maxOf(pjo.optInt("count", 0), ids.size))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    runCatching {
+                        rpDb.query("cached_playable", arrayOf("id", "playableJson"), null, null, null, null, null).use { c ->
+                            while (c.moveToNext()) {
+                                val pj = c.getString(1) ?: continue
+                                val ct = extractTrackFromPlayableJson(pj) ?: continue
+                                val tid = ct.optString("id")
+                                if (tid.isNotEmpty()) trackMap[tid] = ct
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    openErrors.put("rp:${e.message}")
+                }
+            }
+            if (File(hisPath).exists() || File(his0Path).exists()) {
+                try {
+                    val hPaths = listOf(hisPath to 80, his0Path to 40)
+                    for ((hp, limitN) in hPaths) {
+                        if (!File(hp).exists()) continue
+                        val hdb = SQLiteDatabase.openDatabase(hp, null, SQLiteDatabase.OPEN_READONLY)
+                        if (hp == hisPath) hisDb = hdb else his0Db = hdb
+                        hdb.query("history_playable", arrayOf("id", "playableJson"), null, null, null, null, "insertTimeStampMs DESC", "120").use { c ->
+                            var addedThisDb = 0
+                            while (c.moveToNext()) {
+                                if (addedThisDb >= limitN || recentArr.length() >= 80) break
+                                val pj = c.getString(1) ?: continue
+                                val ct = extractTrackFromPlayableJson(pj) ?: continue
+                                val tid = ct.optString("id")
+                                if (tid.isNotEmpty()) {
+                                    trackMap[tid] = ct
+                                    if (seenRecent.add(tid)) {
+                                        recentArr.put(ct)
+                                        addedThisDb++
+                                    }
+                                }
+                            }
+                        }
+                        hdb.close()
+                        if (hp == hisPath) hisDb = null else his0Db = null
+                    }
+                } catch (e: Exception) {
+                    openErrors.put("his:${e.message}")
+                }
+            }
+            if (File(mcPath).exists()) {
+                try {
+                    mcDb = SQLiteDatabase.openDatabase(mcPath, null, SQLiteDatabase.OPEN_READONLY)
+                    runCatching {
+                        mcDb.query("media_collect_state", arrayOf("mediaId"), "isCollected = ?", arrayOf("1"), null, null, "updateTime DESC").use { c ->
+                            while (c.moveToNext()) {
+                                val mid = c.getString(0)?.trim().orEmpty()
+                                if (mid.isNotEmpty()) likedIds.add(mid)
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    openErrors.put("mc:${e.message}")
+                }
+            }
+
+            // 解析 NetCache 官方缓存响应（歌单列表、昵称头像、喜欢预览）
+            val ncFolder = File(ncDir)
+            if (ncFolder.isDirectory) {
+                val files = ncFolder.listFiles()?.filter { it.isFile && it.length() in 2..4_000_000L }?.take(80) ?: emptyList()
+                for (f in files) {
+                    runCatching {
+                        val text = f.readText(Charsets.UTF_8).trimStart()
+                        if (!text.startsWith("{")) return@runCatching
+                        val jo = JSONObject(text)
+                        if (jo.optInt("status_code", 0) != 0) return@runCatching
+                        val pls = jo.optJSONArray("playlists")
+                        if (pls != null) {
+                            for (i in 0 until pls.length()) {
+                                val pjo = pls.optJSONObject(i) ?: continue
+                                addPlaylist(pjo)
+                            }
+                        }
+                        val trs = jo.optJSONArray("tracks")
+                        if (trs != null) {
+                            for (i in 0 until trs.length()) {
+                                val tobj = trs.optJSONObject(i) ?: continue
+                                val ct = compactQishuiTrack(tobj)
+                                if (ct != null) {
+                                    val tid = ct.optString("id")
+                                    if (tid.isNotEmpty()) {
+                                        trackMap[tid] = ct
+                                        extraLiked[tid] = ct
+                                    }
+                                }
+                            }
+                        }
+                        scanTracks(jo, 0)
+                    }
+                }
+            }
+        } finally {
+            runCatching { rpDb?.close() }
+            runCatching { mcDb?.close() }
+            runCatching { hisDb?.close() }
+            runCatching { his0Db?.close() }
+            for (p in listOf(rpPath, mcPath, hisPath, his0Path)) {
+                for (suffix in listOf("", "-wal", "-shm")) {
+                    runCatching { File(p + suffix).delete() }
+                }
+            }
+            runCatching { File(ncDir).deleteRecursively() }
+        }
+
+        val likedArr = JSONArray()
+        val likedSeen = mutableSetOf<String>()
+        for (lid in likedIds) {
+            val tObj = trackMap[lid] ?: continue
+            if (likedSeen.add(lid)) likedArr.put(tObj)
+        }
+        // 若本地 collect 表为空，优先使用喜欢歌单的 playlistOrderList 映射曲目，再并入 NetCache 喜欢预览曲目
+        if (likedArr.length() == 0) {
+            val likedPlId = plIsLikedMap.entries.firstOrNull { it.value }?.key
+            val orderIds = if (likedPlId != null) plTrackIdsMap[likedPlId].orEmpty() else emptyList()
+            for (oid in orderIds) {
+                val tObj = trackMap[oid] ?: continue
+                if (likedSeen.add(oid)) likedArr.put(tObj)
+            }
+            for ((k, v) in extraLiked) {
+                if (likedSeen.add(k)) likedArr.put(v)
+            }
+        }
+
+        val playlistTracksObj = JSONObject()
+        for ((pid, ids) in plTrackIdsMap) {
+            val arr = JSONArray()
+            val s = mutableSetOf<String>()
+            for (tid in ids) {
+                val tObj = trackMap[tid] ?: continue
+                if (s.add(tid)) arr.put(tObj)
+            }
+            if (arr.length() > 0) playlistTracksObj.put(pid, arr)
+        }
+
+        // recent 重新按时间序从 trackMap 与 history 再收集一次（前面 scanTracks 可能覆盖 trackMap 引用但 id 一致）
+        return JSONObject()
+            .put("ok", true)
+            .put("userId", uid)
+            .put("nickname", nick)
+            .put("avatarUrl", avatarUrl)
+            .put("playlists", playlistsArr)
+            .put("playlistTracks", playlistTracksObj)
+            .put("likedTracks", likedArr)
+            .put("localLikedTotal", maxOf(likedIds.size, likedArr.length()))
+            .put("recentTracks", recentArr)
+            .put("openErrors", openErrors)
+            .toString()
+    }
+
 }

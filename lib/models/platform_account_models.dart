@@ -70,18 +70,30 @@ class AccountImportSelection {
     this.importLiked = true,
     this.likedToFavorites = true,
     this.likedAsPlaylist = false,
+    this.likedTargetPlaylistId = '',
     this.importRecent = true,
     this.recentToHistory = true,
     this.recentAsPlaylist = false,
+    this.recentTargetPlaylistId = '',
+    this.playlistsImportMode = 'platform',
+    this.myPlaylistsTargetPlaylistId = '',
     this.selectedPlaylists = const [],
   });
 
   final bool importLiked;
   final bool likedToFavorites;
   final bool likedAsPlaylist;
+
+  /// 加入指定已有自建歌单的 id（非空表示用户选择加入某个已有歌单）
+  final String likedTargetPlaylistId;
   final bool importRecent;
   final bool recentToHistory;
   final bool recentAsPlaylist;
+  final String recentTargetPlaylistId;
+
+  /// 我的歌单落库方式：'platform' 归入平台分类（默认，不额外建独立歌单）/ 'separate' 另建独立歌单 / 'existing' 加入已有歌单
+  final String playlistsImportMode;
+  final String myPlaylistsTargetPlaylistId;
   final List<PlatformRemotePlaylist> selectedPlaylists;
 
   bool get hasAnySelection =>

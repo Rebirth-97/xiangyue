@@ -39,6 +39,7 @@ class ImmersionSideDrawer extends StatefulWidget {
     this.onToggleFavoriteSong,
     this.onSelectSleepTimer,
     this.onPreviewNotice,
+    this.onAppendQueueSongs,
   });
 
   /// `false` = IP 在左，从左滑出；`true` = IP 在右，从右滑出
@@ -71,6 +72,7 @@ class ImmersionSideDrawer extends StatefulWidget {
   final ValueChanged<SongInfo>? onToggleFavoriteSong;
   final ValueChanged<String>? onSelectSleepTimer;
   final ValueChanged<String>? onPreviewNotice;
+  final void Function(List<SongInfo> moreSongs)? onAppendQueueSongs;
 
   @override
   State<ImmersionSideDrawer> createState() => _ImmersionSideDrawerState();
@@ -99,6 +101,13 @@ class _ImmersionSideDrawerState extends State<ImmersionSideDrawer>
   String? _switchingToTrackId;
   bool _hasPromptedPlayOnOpen = false;
   List<VibeFlowTrackItem> _liveTracks = DiscoveryUiRepository.vibeFlowTracks;
+  bool _isLoadingMoreVibe = false;
+  int _vibeFeedPage = 0;
+  MusicCategoryTile? _activeCategoryTile;
+  MusicCategoryGroup? _activeCategoryGroup;
+  int _categoryPage = 0;
+  bool _loadingMoreCategory = false;
+  final List<SongInfo> _categoryLoadedSongs = [];
 
   List<VibeFlowTrackItem> get _tracks => _liveTracks;
 
@@ -284,6 +293,8 @@ class _ImmersionSideDrawerState extends State<ImmersionSideDrawer>
       settings: widget.settings,
       recentlyPlayed: widget.recentlyPlayed,
       favorites: widget.favorites,
+      page: 0,
+      pageSize: 40,
     );
     if (!mounted || list.isEmpty) return;
     var resolvedList = list;
@@ -314,6 +325,52 @@ class _ImmersionSideDrawerState extends State<ImmersionSideDrawer>
     });
     if (autoPlayFirst) {
       _playVibeIndex(0);
+    }
+  }
+
+  Future<void> _loadMoreImmersionFeed() async {
+    if (_isLoadingMoreVibe || _tracks.isEmpty) return;
+    _isLoadingMoreVibe = true;
+    final mode = _selectedMode;
+    final nextPage = _vibeFeedPage + 1;
+    try {
+      final excludeKeys = [
+        for (final t in _tracks)
+          '${t.title.trim().toLowerCase()}|${t.artist.trim().toLowerCase()}',
+      ];
+      final more = await DiscoveryRecommendationService.fetchImmersionFeed(
+        mode: mode,
+        settings: widget.settings,
+        recentlyPlayed: widget.recentlyPlayed,
+        favorites: widget.favorites,
+        page: nextPage,
+        pageSize: 30,
+        excludeKeys: excludeKeys,
+      );
+      if (!mounted || mode != _selectedMode) return;
+      final existingIds = {for (final t in _tracks) t.id};
+      final existingKeys = {
+        for (final t in _tracks)
+          '${t.title.trim().toLowerCase()}|${t.artist.trim().toLowerCase()}',
+      };
+      final fresh = <VibeFlowTrackItem>[
+        for (final t in more)
+          if (existingIds.add(t.id) &&
+              existingKeys.add('${t.title.trim().toLowerCase()}|${t.artist.trim().toLowerCase()}'))
+            t,
+      ];
+      setState(() {
+        if (fresh.isNotEmpty) {
+          _liveTracks = [..._tracks, ...fresh];
+        }
+        _vibeFeedPage = nextPage;
+      });
+      if (fresh.isNotEmpty) {
+        widget.onVibeFeedChanged?.call(mode, _liveTracks);
+      }
+    } catch (_) {
+    } finally {
+      _isLoadingMoreVibe = false;
     }
   }
 
@@ -395,9 +452,21 @@ class _ImmersionSideDrawerState extends State<ImmersionSideDrawer>
     final tracks = await DiscoveryRecommendationService.fetchCategoryTracks(
       tile: tile,
       defaultQuality: widget.settings.audio.defaultQuality,
+      page: 0,
+      pageSize: 150,
     );
     if (!mounted) return;
-    setState(() => _loadingCategoryId = null);
+    setState(() {
+      _loadingCategoryId = null;
+      if (tracks.isNotEmpty) {
+        _activeCategoryTile = tile;
+        _activeCategoryGroup = group;
+        _categoryPage = 0;
+        _categoryLoadedSongs
+          ..clear()
+          ..addAll(tracks);
+      }
+    });
     if (tracks.isEmpty) {
       _emitHint('暂未找到「${tile.label}」相关歌曲');
       return;
@@ -411,6 +480,43 @@ class _ImmersionSideDrawerState extends State<ImmersionSideDrawer>
       });
     } else if (widget.onPlaySong != null) {
       widget.onPlaySong!(tracks.first);
+    }
+  }
+
+  Future<void> _loadMoreCategoryTracks() async {
+    final tile = _activeCategoryTile;
+    final group = _activeCategoryGroup;
+    if (tile == null || group == null || _loadingMoreCategory) return;
+    setState(() => _loadingMoreCategory = true);
+    final nextPage = _categoryPage + 1;
+    try {
+      final excludeKeys = [
+        for (final s in _categoryLoadedSongs)
+          '${s.title.trim().toLowerCase()}|${s.artist.trim().toLowerCase()}',
+      ];
+      final more = await DiscoveryRecommendationService.fetchCategoryTracks(
+        tile: tile,
+        defaultQuality: widget.settings.audio.defaultQuality,
+        page: nextPage,
+        pageSize: 120,
+        excludeKeys: excludeKeys,
+      );
+      if (!mounted || _activeCategoryTile?.id != tile.id) return;
+      if (more.isNotEmpty) {
+        final existingIds = {for (final s in _categoryLoadedSongs) s.id};
+        final fresh = [for (final s in more) if (existingIds.add(s.id)) s];
+        if (fresh.isNotEmpty) {
+          setState(() {
+            _categoryLoadedSongs.addAll(fresh);
+            _categoryPage = nextPage;
+          });
+          widget.onAppendQueueSongs?.call(fresh);
+          _emitHint('已为「${tile.label}」追加 ${fresh.length} 首同频曲目，当前累计 ${_categoryLoadedSongs.length} 首');
+        }
+      }
+    } catch (_) {
+    } finally {
+      if (mounted) setState(() => _loadingMoreCategory = false);
     }
   }
 
@@ -767,7 +873,28 @@ class _ImmersionSideDrawerState extends State<ImmersionSideDrawer>
             },
           ),
         ),
-        const SizedBox(height: 10),
+        const SizedBox(height: 8),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                _isLoadingMoreVibe ? Icons.sync_rounded : Icons.all_inclusive_rounded,
+                size: 12,
+                color: Colors.white54,
+              ),
+              const SizedBox(width: 4),
+              Text(
+                _isLoadingMoreVibe
+                    ? '正在加载更多「${_selectedMode.label}」好歌…'
+                    : '${_selectedMode.label} · 已载入 ${_tracks.length} 首 · 上下滑无限流',
+                style: const TextStyle(color: Colors.white54, fontSize: 10.5),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 4),
         // 主体竖向 PageView（仿汽水音乐上下滑切换歌曲，卡片间保留清晰 12px 间距）
         Expanded(
           child: Padding(
@@ -786,6 +913,9 @@ class _ImmersionSideDrawerState extends State<ImmersionSideDrawer>
                   });
                   if (!_isSyncingPageProgrammatically) {
                     _playVibeIndex(idx);
+                  }
+                  if (idx >= _tracks.length - 5) {
+                    _loadMoreImmersionFeed();
                   }
                 },
                 itemBuilder: (context, idx) => Padding(
@@ -1341,6 +1471,35 @@ class _ImmersionSideDrawerState extends State<ImmersionSideDrawer>
           ),
         ),
         const SizedBox(height: 12),
+
+        if (_activeCategoryTile != null) ...[
+          Padding(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: _buildExploreCard(
+              title: '当前分类：${_activeCategoryTile!.label}',
+              subtitle: '已载入 ${_categoryLoadedSongs.length} 首 · 无数量上限 · 严格贴合该分类情绪',
+              child: SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  onPressed: _loadingMoreCategory ? null : _loadMoreCategoryTracks,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: widget.palette.accentColor,
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  icon: Icon(
+                    _loadingMoreCategory ? Icons.sync_rounded : Icons.add_circle_outline_rounded,
+                    size: 16,
+                  ),
+                  label: Text(
+                    _loadingMoreCategory ? '正在追加同分类好歌…' : '继续追加同分类好歌（无限扩充）',
+                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
 
         // 2. 四大专业歌曲分类导航
         ...DiscoveryUiRepository.categoryGroups.map(

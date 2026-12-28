@@ -53,6 +53,8 @@ class SettingsSheet extends StatefulWidget {
     this.favoriteSongIds,
     this.onToggleFavoriteById,
     this.onDownloadSong,
+    this.initialTab = 0,
+    this.initialSourceSubTab = 0,
   });
 
   final PlayerSettings settings;
@@ -81,6 +83,8 @@ class SettingsSheet extends StatefulWidget {
   final ValueChanged<String>? onToggleFavoriteById;
   final Future<void> Function(SongInfo song, BuildContext dialogContext)?
   onDownloadSong;
+  final int initialTab;
+  final int initialSourceSubTab;
 
   @override
   State<SettingsSheet> createState() => _SettingsSheetState();
@@ -121,6 +125,13 @@ class _SettingsSheetState extends State<SettingsSheet> {
   bool _isDownloadingCurrent = false;
 
   PlayerSettings get _settings => widget.settings;
+
+  @override
+  void initState() {
+    super.initState();
+    _selectedTab = widget.initialTab.clamp(0, _tabs.length - 1);
+    _sourceSubTab = widget.initialSourceSubTab.clamp(0, 2);
+  }
 
   @override
   void dispose() {
@@ -2832,37 +2843,42 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 ),
                 content: SizedBox(
                   width: 360,
-                  height: 420,
+                  height: (MediaQuery.sizeOf(ctx).height * 0.68).clamp(380.0, 560.0),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
-                        children: List.generate(_settings.sourceRepos.length, (
-                          i,
-                        ) {
-                          final r = _settings.sourceRepos[i];
-                          final active = repoIdx == i;
-                          return ChoiceChip(
-                            label: Text(r.name),
-                            selected: active,
-                            backgroundColor: const Color(0xFFF0F5FA),
-                            selectedColor: _accentGreen.withValues(alpha: 0.15),
-                            checkmarkColor: _accentGreen,
-                            side: BorderSide(
-                              color: active
-                                  ? _accentGreen
-                                  : const Color(0xFFD5E3F0),
-                            ),
-                            labelStyle: TextStyle(
-                              color: active ? _accentGreen : _inkPrimary,
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                            onSelected: (_) => loadRepo(i, setDialogState),
-                          );
-                        }),
+                      SizedBox(
+                        height: 38,
+                        child: ListView.separated(
+                          scrollDirection: Axis.horizontal,
+                          physics: const BouncingScrollPhysics(),
+                          itemCount: _settings.sourceRepos.length,
+                          separatorBuilder: (_, _) => const SizedBox(width: 6),
+                          itemBuilder: (_, i) {
+                            final r = _settings.sourceRepos[i];
+                            final active = repoIdx == i;
+                            return ChoiceChip(
+                              label: Text(r.name),
+                              selected: active,
+                              visualDensity: VisualDensity.compact,
+                              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              backgroundColor: const Color(0xFFF0F5FA),
+                              selectedColor: _accentGreen.withValues(alpha: 0.15),
+                              checkmarkColor: _accentGreen,
+                              side: BorderSide(
+                                color: active
+                                    ? _accentGreen
+                                    : const Color(0xFFD5E3F0),
+                              ),
+                              labelStyle: TextStyle(
+                                color: active ? _accentGreen : _inkPrimary,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                              onSelected: (_) => loadRepo(i, setDialogState),
+                            );
+                          },
+                        ),
                       ),
                       if (activeRepo != null) ...[
                         const SizedBox(height: 8),
@@ -3048,100 +3064,139 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                       ),
                                     );
                                   }
-                                  return ListView.separated(
-                                    itemCount: visibleItems.length,
-                                    separatorBuilder: (_, _) => const Divider(
-                                      height: 1,
-                                      color: _borderSoft,
-                                    ),
-                                    itemBuilder: (_, i) {
-                                      final item = visibleItems[i];
-                                      final busy = importingUrl == item.downloadUrl;
-                                      final installed = _settings.customSources
-                                          .where((s) => s.sourceUrl == item.downloadUrl && !s.isInvalid)
-                                          .firstOrNull;
-                                      final isOn = installed?.enabled ?? false;
-                                      final latLabel = installed?.avgLatencyMs != null
-                                          ? ' · 有效 ${installed!.avgLatencyMs}ms'
-                                          : '';
-                                      return ListTile(
-                                        dense: true,
-                                        contentPadding: EdgeInsets.zero,
-                                        title: Text(
-                                          item.name,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                            color: _inkPrimary,
-                                            fontSize: 13,
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                        ),
-                                        subtitle: Text(
-                                          '${item.repoTag}$latLabel',
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                            color: _inkSecondary,
-                                            fontSize: 11,
-                                          ),
-                                        ),
-                                        trailing: busy
-                                            ? SizedBox(
-                                                width: 22,
-                                                height: 22,
-                                                child: CircularProgressIndicator(
-                                                  strokeWidth: 2,
-                                                  color: _themeAccent,
-                                                ),
-                                              )
-                                            : Switch(
-                                                value: isOn,
-                                                activeThumbColor: _themeAccent,
-                                                onChanged: importingUrl != null
-                                                    ? null
-                                                    : (v) async {
-                                                        if (installed != null) {
-                                                          setDialogState(() {
-                                                            installed.enabled = v;
-                                                          });
-                                                          _notifyChanged();
-                                                          return;
-                                                        }
-                                                        if (!v) return;
-                                                        setDialogState(
-                                                          () => importingUrl = item.downloadUrl,
-                                                        );
-                                                        final r = await CustomAudioSourceService
-                                                            .validateAndImportRepoItem(
-                                                          item,
-                                                          isBuiltInRepo: activeRepo?.isDefault ?? true,
-                                                        );
-                                                        if (!ctx.mounted) return;
-                                                        if (r.valid && r.imported != null) {
-                                                          _settings.customSources.insert(0, r.imported!);
-                                                          setDialogState(() => importingUrl = null);
-                                                          _jsBannerText = '已启用「${r.imported!.name}」(${r.message})';
-                                                          _jsBannerSuccess = true;
-                                                          _notifyChanged();
-                                                        } else {
-                                                          if (!_settings.invalidSourceUrls.contains(item.downloadUrl)) {
-                                                            _settings.invalidSourceUrls.add(item.downloadUrl);
-                                                          }
-                                                          setDialogState(() {
-                                                            importingUrl = null;
-                                                            items = items
-                                                                .where((e) => e.downloadUrl != item.downloadUrl)
-                                                                .toList();
-                                                          });
-                                                          _jsBannerText = '「${item.name}」已失效，已自动隐藏';
-                                                          _jsBannerSuccess = false;
-                                                          _notifyChanged();
-                                                        }
-                                                      },
+                                  return Material(
+                                    color: Colors.transparent,
+                                    child: ListView.separated(
+                                      physics: const BouncingScrollPhysics(),
+                                      padding: const EdgeInsets.symmetric(vertical: 2),
+                                      itemCount: visibleItems.length,
+                                      separatorBuilder: (_, _) => const SizedBox(height: 6),
+                                      itemBuilder: (_, i) {
+                                        final item = visibleItems[i];
+                                        final busy = importingUrl == item.downloadUrl;
+                                        final installed = _settings.customSources
+                                            .where((s) => s.sourceUrl == item.downloadUrl && !s.isInvalid)
+                                            .firstOrNull;
+                                        final isOn = installed?.enabled ?? false;
+                                        final latLabel = installed?.avgLatencyMs != null
+                                            ? ' · 有效 ${installed!.avgLatencyMs}ms'
+                                            : '';
+                                        Future<void> toggleSource(bool v) async {
+                                          if (importingUrl != null) return;
+                                          if (installed != null) {
+                                            setDialogState(() {
+                                              installed.enabled = v;
+                                            });
+                                            _notifyChanged();
+                                            return;
+                                          }
+                                          if (!v) return;
+                                          setDialogState(
+                                            () => importingUrl = item.downloadUrl,
+                                          );
+                                          final r = await CustomAudioSourceService
+                                              .validateAndImportRepoItem(
+                                            item,
+                                            isBuiltInRepo: activeRepo?.isDefault ?? true,
+                                          );
+                                          if (!ctx.mounted) return;
+                                          if (r.valid && r.imported != null) {
+                                            _settings.customSources.insert(0, r.imported!);
+                                            setDialogState(() => importingUrl = null);
+                                            _jsBannerText = '已启用「${r.imported!.name}」(${r.message})';
+                                            _jsBannerSuccess = true;
+                                            _notifyChanged();
+                                          } else {
+                                            if (!_settings.invalidSourceUrls.contains(item.downloadUrl)) {
+                                              _settings.invalidSourceUrls.add(item.downloadUrl);
+                                            }
+                                            setDialogState(() {
+                                              importingUrl = null;
+                                              items = items
+                                                  .where((e) => e.downloadUrl != item.downloadUrl)
+                                                  .toList();
+                                            });
+                                            _jsBannerText = '「${item.name}」已失效，已自动隐藏';
+                                            _jsBannerSuccess = false;
+                                            _notifyChanged();
+                                          }
+                                        }
+                                        return InkWell(
+                                          borderRadius: BorderRadius.circular(12),
+                                          onTap: busy || importingUrl != null
+                                              ? null
+                                              : () => toggleSource(!isOn),
+                                          child: Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 10,
+                                              vertical: 8,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color: isOn
+                                                  ? _accentGreen.withValues(alpha: 0.08)
+                                                  : const Color(0xFFF8FBFE),
+                                              borderRadius: BorderRadius.circular(12),
+                                              border: Border.all(
+                                                color: isOn
+                                                    ? _accentGreen.withValues(alpha: 0.45)
+                                                    : _borderSoft,
                                               ),
-                                      );
-                                    },
+                                            ),
+                                            child: Row(
+                                              children: [
+                                                Expanded(
+                                                  child: Column(
+                                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                                    mainAxisSize: MainAxisSize.min,
+                                                    children: [
+                                                      Text(
+                                                        item.name,
+                                                        maxLines: 1,
+                                                        overflow: TextOverflow.ellipsis,
+                                                        style: const TextStyle(
+                                                          color: _inkPrimary,
+                                                          fontSize: 13,
+                                                          fontWeight: FontWeight.w600,
+                                                        ),
+                                                      ),
+                                                      const SizedBox(height: 2),
+                                                      Text(
+                                                        '${item.repoTag}$latLabel',
+                                                        maxLines: 1,
+                                                        overflow: TextOverflow.ellipsis,
+                                                        style: const TextStyle(
+                                                          color: _inkSecondary,
+                                                          fontSize: 11,
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 8),
+                                                if (busy)
+                                                  SizedBox(
+                                                    width: 22,
+                                                    height: 22,
+                                                    child: CircularProgressIndicator(
+                                                      strokeWidth: 2,
+                                                      color: _themeAccent,
+                                                    ),
+                                                  )
+                                                else
+                                                  Switch(
+                                                    value: isOn,
+                                                    activeThumbColor: _themeAccent,
+                                                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                                    onChanged: importingUrl != null
+                                                        ? null
+                                                        : (v) => toggleSource(v),
+                                                  ),
+                                              ],
+                                            ),
+                                          ),
+                                        );
+                                      },
+                                    ),
                                   );
                                 },
                               ),
@@ -3521,6 +3576,18 @@ class _SettingsSheetState extends State<SettingsSheet> {
                       platform: platform,
                       defaultQuality: _settings.audio.defaultQuality,
                       accentColor: _themeAccent,
+                      customPlaylists: _settings.customPlaylists,
+                      onCreateCustomPlaylist: (name, desc) {
+                        final pl = CustomPlaylist(
+                          id: 'pl_user_${DateTime.now().millisecondsSinceEpoch}_${_settings.customPlaylists.length}',
+                          name: name,
+                          description: desc,
+                          tracks: <SongInfo>[],
+                        );
+                        _settings.customPlaylists.add(pl);
+                        _notifyChanged();
+                        return pl;
+                      },
                       onAccountSessionChanged: _notifyChanged,
                       onBatchImported: (p, res, sel) {
                         widget.onAccountBatchImported?.call(p, res, sel);
@@ -3538,8 +3605,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     ),
                     label: Text(
                       platform.hasLoginSession
-                          ? 'Root 已认证 · 多选同步（我喜欢 / 最近播放 / 歌单）'
-                          : 'Root 一键获取认证信息',
+                          ? '账号已认证 · 多选同步（我喜欢 / 最近播放 / 歌单）'
+                          : (platform.id == 'qishui'
+                                ? '账号登录 · 抖音一键 / 手机号 / Root'
+                                : '账号登录 · Root 一键获取认证'),
                       style: const TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.w700,

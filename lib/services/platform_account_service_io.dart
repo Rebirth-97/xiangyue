@@ -1,11 +1,15 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/mock_music_data.dart';
 import '../models/platform_account_models.dart';
 import '../models/player_settings.dart';
+import 'kugou_crypto.dart';
+import 'platform_login_crypto.dart';
 import 'platform_playlist_importer_io.dart';
 
 /// 第三方音乐平台账号登录（Android 原生 WebView Cookie 捕获）与账号数据多选同步服务。
@@ -21,6 +25,7 @@ class PlatformAccountService {
     'netease',
     'qqmusic',
     'kuwo',
+    'qishui',
   };
 
   static bool supportsAccountLogin(String platformId) =>
@@ -418,19 +423,8 @@ class PlatformAccountService {
         appId: (decoded['appid'] ?? '').toString(),
       );
       if (!built.ok) return built;
-      if (platformId == 'qishui') {
-        final alive = await _checkQishuiSessionAlive(built.cookie);
-        if (alive == false) {
-          return PlatformWebLoginResult(
-            ok: false,
-            cookie: built.cookie,
-            userId: built.userId,
-            token: built.token,
-            nickname: built.nickname,
-            message: '已提取到本机汽水 Cookie，但服务端判定登录会话已失效（1000016）：官方汽水 App 当前本身处于未登录状态。请先在官方汽水音乐 App 内手动登录成功（抖音一键登录或手机号登录），再回到本页重新点击「Root 一键导入」。',
-          );
-        }
-      }
+      // 注意：/luna/* 裸请求缺 TicketGuard 签名时官方网关可能返回 1000016/1000006，并不代表官方 App 本地会话失效。
+      // 本地已提取到有效 sessionid 即视为凭证就绪，由 Overview 融合本地官方缓存与免签名分享通道拉取歌单。
       final customMsg = (decoded['message'] ?? '').toString().trim();
       return PlatformWebLoginResult(
         ok: true,
@@ -442,6 +436,331 @@ class PlatformAccountService {
       );
     } catch (e) {
       return PlatformWebLoginResult(ok: false, message: 'Root 提取异常：$e');
+    }
+  }
+
+  /// 汽水抖音一键登录：拉起抖音 App（com.ss.android.ugc.aweme）确认账号环境，回到享乐后在内嵌官方 OAuth 页完成授权。
+  static Future<PlatformWebLoginResult> loginQishuiOfficial({
+    required String mode,
+    String phone = '',
+    int timeoutSeconds = 180,
+  }) async {
+    if (!Platform.isAndroid) {
+      return const PlatformWebLoginResult(
+        ok: false,
+        message: '汽水官方协同登录仅支持 Android 手机端',
+      );
+    }
+    final cleanPhone = phone.trim();
+    if (mode == 'phone' && !RegExp(r'^1\d{10}$').hasMatch(cleanPhone)) {
+      return const PlatformWebLoginResult(
+        ok: false,
+        message: '请先输入正确的 11 位手机号，再获取短信验证码登录',
+      );
+    }
+    try {
+      final raw = await _channel.invokeMethod<String>(
+        'startQishuiOfficialLogin',
+        <String, dynamic>{
+          'mode': mode,
+          'phone': cleanPhone,
+          'timeoutSeconds': timeoutSeconds,
+        },
+      );
+      if (raw == null || raw.isEmpty) {
+        return const PlatformWebLoginResult(ok: false, message: '官方登录未返回数据');
+      }
+      final decoded = jsonDecode(raw) as Map<String, dynamic>;
+      if (decoded['ok'] != true) {
+        return PlatformWebLoginResult(
+          ok: false,
+          message: decoded['error']?.toString() ?? '汽水官方登录未完成',
+        );
+      }
+      final built = buildManualMobileSession(
+        platformId: 'qishui',
+        rawCredential: raw,
+        userId: (decoded['userid'] ?? '').toString(),
+        appId: '8478',
+      );
+      if (!built.ok) return built;
+      final msg = (decoded['message'] ?? '').toString().trim();
+      return PlatformWebLoginResult(
+        ok: true,
+        cookie: built.cookie,
+        userId: built.userId,
+        token: built.token,
+        nickname: (decoded['nickname'] ?? built.nickname).toString(),
+        message: msg.isNotEmpty ? msg : built.message,
+      );
+    } catch (e) {
+      return PlatformWebLoginResult(ok: false, message: '汽水官方登录异常：$e');
+    }
+  }
+
+  static Future<void> cancelQishuiOfficialLogin() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod<String>('cancelQishuiOfficialLogin');
+    } catch (_) {}
+  }
+
+  /// 汽水音乐·纯 App 内官方网页短信发码：绝不拉起汽水音乐 App；不装汽水也可正常发码。
+  /// 若官方下发 1108 滑块风控，在享乐内嵌可见容器弹出官方滑块，通过后自动重试发码。
+  static Future<({bool ok, String message})> sendQishuiSmsCode(
+    String mobile,
+  ) async {
+    if (!Platform.isAndroid) {
+      return (ok: false, message: '汽水音乐手机号登录仅支持 Android 端');
+    }
+    final p = mobile.trim();
+    if (!RegExp(r'^1\d{10}$').hasMatch(p)) {
+      return (ok: false, message: '请输入正确的 11 位手机号');
+    }
+    try {
+      final raw = await _channel.invokeMethod<String>(
+        'qishuiSendSmsCode',
+        <String, dynamic>{'phone': p},
+      );
+      if (raw == null || raw.isEmpty) return (ok: false, message: '发码无返回结果');
+      final m = jsonDecode(raw) as Map<String, dynamic>;
+      final ok = m['ok'] == true;
+      return (
+        ok: ok,
+        message: ok
+            ? (m['message']?.toString() ?? '验证码已发送，请查收短信')
+            : (m['message']?.toString() ?? '短信发送失败，请稍后重试'),
+      );
+    } catch (e) {
+      return (ok: false, message: '汽水音乐发码异常：$e');
+    }
+  }
+
+  /// 汽水音乐·纯 App 内官方短信验证码提交：严格校验验证码并换取真实 OAuth code 与登录 Cookie。
+  /// 绝不在未输入验证码或验证码错误时返回成功。
+  static Future<PlatformWebLoginResult> loginQishuiWithSmsCode({
+    required String mobile,
+    required String code,
+  }) async {
+    if (!Platform.isAndroid) {
+      return const PlatformWebLoginResult(
+        ok: false,
+        message: '汽水音乐手机号登录仅支持 Android 端',
+      );
+    }
+    final p = mobile.trim();
+    final c = code.trim();
+    if (!RegExp(r'^1\d{10}$').hasMatch(p)) {
+      return const PlatformWebLoginResult(ok: false, message: '请输入正确的 11 位手机号');
+    }
+    if (!RegExp(r'^\d{4,6}$').hasMatch(c)) {
+      return const PlatformWebLoginResult(
+        ok: false,
+        message: '请先输入收到的短信验证码再登录，未输入验证码不会判定登录成功',
+      );
+    }
+    try {
+      final raw = await _channel.invokeMethod<String>(
+        'qishuiLoginWithSms',
+        <String, dynamic>{'phone': p, 'code': c},
+      );
+      if (raw == null || raw.isEmpty) {
+        return const PlatformWebLoginResult(ok: false, message: '登录校验未返回结果');
+      }
+      final decoded = jsonDecode(raw) as Map<String, dynamic>;
+      if (decoded['ok'] != true) {
+        return PlatformWebLoginResult(
+          ok: false,
+          message: (decoded['error'] ?? decoded['message'] ?? '短信验证码登录失败')
+              .toString(),
+        );
+      }
+      final built = buildManualMobileSession(
+        platformId: 'qishui',
+        rawCredential: raw,
+        userId: (decoded['userid'] ?? '').toString(),
+        appId: '8478',
+      );
+      if (!built.ok) return built;
+      final uid = built.userId.isNotEmpty
+          ? built.userId
+          : (decoded['userid'] ?? '').toString();
+      if (built.cookie.isEmpty || uid.isEmpty) {
+        return const PlatformWebLoginResult(
+          ok: false,
+          message: '官方未返回有效登录会话凭证，本次未判定登录成功',
+        );
+      }
+      final msg = (decoded['message'] ?? '').toString().trim();
+      return PlatformWebLoginResult(
+        ok: true,
+        cookie: built.cookie,
+        userId: uid,
+        token: built.token,
+        nickname: (decoded['nickname'] ?? built.nickname).toString(),
+        message: msg.isNotEmpty ? msg : '手机号短信验证码登录成功',
+      );
+    } catch (e) {
+      return PlatformWebLoginResult(ok: false, message: '汽水音乐手机号登录异常：$e');
+    }
+  }
+
+  static String _qishuiWebInstallIdCache = '';
+
+  static Future<String> getQishuiLunaInstallId() async {
+    if (_qishuiWebInstallIdCache.isNotEmpty) return _qishuiWebInstallIdCache;
+    if (!Platform.isAndroid) return '';
+    try {
+      final iid = await _channel.invokeMethod<String>('getQishuiLunaInstallId');
+      if (iid != null && iid.isNotEmpty && iid != '0') {
+        _qishuiWebInstallIdCache = iid;
+        return iid;
+      }
+    } catch (_) {}
+    return '';
+  }
+
+  static Future<bool> isQishuiWebSession({
+    required String cookie,
+    required String userId,
+  }) async {
+    if (!Platform.isAndroid || cookie.trim().isEmpty) return false;
+    try {
+      return await _channel.invokeMethod<bool>(
+            'isQishuiWebSession',
+            <String, dynamic>{'cookie': cookie, 'userId': userId},
+          ) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<PlatformAccountOverview?> _fetchQishuiWebSessionOverview({
+    required String cookie,
+    required String userId,
+    required String token,
+  }) async {
+    String cookieWithInstall = cookie;
+    final iid = await getQishuiLunaInstallId();
+    if (iid.isNotEmpty && !cookieWithInstall.contains('install_id=')) {
+      cookieWithInstall = '$cookieWithInstall; install_id=$iid';
+    }
+    final headers = <String, String>{
+      ..._qishuiHeaders(cookieWithInstall),
+      'aid': '8478',
+    };
+    final uid = userId.trim();
+    String nickname = '';
+    String avatarUrl = '';
+    try {
+      final infoTxt = await _httpGetUtf8(
+        _https('beta-luna.douyin.com/luna/user/info?user_id=$uid'),
+        headers: headers,
+      );
+      final infoJson = jsonDecode(infoTxt) as Map?;
+      final user =
+          (infoJson?['user'] ??
+                  (infoJson?['data'] is Map
+                      ? (infoJson!['data'] as Map)['user']
+                      : null))
+              as Map?;
+      if (user != null) {
+        nickname = (user['nickname'] ?? user['name'] ?? '').toString().trim();
+        avatarUrl = _qishuiCoverUrl(
+          user['larger_avatar_url'] ?? user['avatar_thumb'] ?? user['avatar'],
+          user['avatar_url'],
+        );
+      }
+    } catch (_) {}
+
+    PlatformRemotePlaylist? liked;
+    final playlists = <PlatformRemotePlaylist>[];
+    final seenIds = <String>{};
+    int totalNum = 0;
+    if (uid.isNotEmpty) {
+      try {
+        final txt = await _httpGetUtf8(
+          _https(
+            'beta-luna.douyin.com/luna/user/playlist?user_id=$uid&cursor=0&count=100',
+          ),
+          headers: headers,
+        );
+        final decoded = jsonDecode(txt) as Map?;
+        if (decoded != null && decoded['playlists'] is List) {
+          totalNum = (decoded['total_num'] as num?)?.toInt() ?? 0;
+          for (final item in (decoded['playlists'] as List)) {
+            if (item is! Map) continue;
+            final id = (item['id'] ?? '').toString().trim();
+            if (id.isEmpty || !seenIds.add(id)) continue;
+            final title = (item['title'] ?? item['name'] ?? '汽水歌单')
+                .toString()
+                .trim();
+            final count =
+                (item['count_tracks'] as num?)?.toInt() ??
+                (item['count'] as num?)?.toInt() ??
+                0;
+            final cover = _qishuiCoverUrl(
+              item['url_cover'] ?? item['cover'],
+              item['cover_url'],
+            );
+            final isLiked = title.endsWith('喜欢的音乐') && !title.contains('抖音');
+            if (isLiked) {
+              liked = PlatformRemotePlaylist(
+                id: id,
+                name: '我喜欢的音乐',
+                trackCount: count,
+                isLikedPlaylist: true,
+                isCreated: false,
+                coverUrl: cover,
+              );
+            } else {
+              playlists.add(
+                PlatformRemotePlaylist(
+                  id: id,
+                  name: title,
+                  trackCount: count,
+                  isLikedPlaylist: false,
+                  isCreated: true,
+                  coverUrl: cover,
+                ),
+              );
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    final statusNote = (liked != null || playlists.isNotEmpty)
+        ? '已通过汽水官方 OAuth 登录会话读取账号歌单（共 ${liked != null ? 1 + playlists.length : playlists.length} 个歌单${totalNum > 0 ? '，云端计数 $totalNum' : ''}），不依赖汽水 App 本地缓存；导入后自动跨平台换源'
+        : '官方 OAuth 登录态已确认（UID $uid），暂未读取到公开/自建歌单（可在官方汽水新建歌单后点「刷新概览」）';
+
+    return PlatformAccountOverview(
+      profile: PlatformAccountProfile(
+        platformId: 'qishui',
+        userId: uid,
+        nickname: nickname.isNotEmpty ? nickname : '汽水用户',
+        avatarUrl: avatarUrl,
+        cookie: cookieWithInstall,
+        token: token,
+      ),
+      likedPlaylist: liked,
+      recentTracks: const <SongInfo>[],
+      playlists: playlists,
+      statusNote: statusNote,
+    );
+  }
+
+  static Future<Map<String, dynamic>?> readQishuiLocalLibrary() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      final raw = await _channel.invokeMethod<String>('readQishuiLocalLibrary');
+      if (raw == null || raw.isEmpty) return null;
+      final m = jsonDecode(raw);
+      if (m is Map<String, dynamic> && m['ok'] == true) return m;
+      return null;
+    } catch (_) {
+      return null;
     }
   }
 
@@ -652,6 +971,1149 @@ class PlatformAccountService {
     return (userId: '', token: '', nickname: '');
   }
 
+  /// 打开 Android 原生 WebView 登录窗口（支持手机号验证码 / 扫码）
+  static Future<PlatformWebLoginResult> loginWithWebView(
+    ThirdPartyPlatform platform,
+  ) async {
+    if (!Platform.isAndroid) {
+      return const PlatformWebLoginResult(
+        ok: false,
+        message: '手机号/扫码网页登录仅在 Android 手机端支持',
+      );
+    }
+
+    final cfg = _loginConfigFor(platform.id);
+    if (cfg == null) {
+      return PlatformWebLoginResult(
+        ok: false,
+        message: '${platform.name} 暂未开放账号登录，请使用链接或歌单 ID 导入',
+      );
+    }
+
+    try {
+      final raw = await _channel.invokeMethod<String>('openPlatformWebLogin', {
+        'platformId': platform.id,
+        'platformName': platform.name,
+        'loginUrl': cfg.loginUrl,
+        'cookieDomains': cfg.cookieDomains,
+        'useDesktopUa': cfg.useDesktopUa,
+      });
+      if (raw == null || raw.isEmpty) {
+        return const PlatformWebLoginResult(
+          ok: false,
+          cancelled: true,
+          message: '已取消登录',
+        );
+      }
+      final decoded = jsonDecode(raw) as Map<String, dynamic>;
+      if (decoded['cancelled'] == true) {
+        return const PlatformWebLoginResult(
+          ok: false,
+          cancelled: true,
+          message: '已取消登录',
+        );
+      }
+      if (decoded['ok'] != true) {
+        return PlatformWebLoginResult(
+          ok: false,
+          message: decoded['error']?.toString() ?? '登录未完成',
+        );
+      }
+
+      final cookie = (decoded['cookie'] ?? '').toString().trim();
+      final extraJson = (decoded['extraJson'] ?? '{}').toString();
+      ({String userId, String token, String nickname}) creds = (
+        userId: '',
+        token: '',
+        nickname: '',
+      );
+      try {
+        creds = extractSessionCredentials(
+          platformId: platform.id,
+          cookie: cookie,
+          extraJson: extraJson,
+        );
+      } catch (_) {}
+
+      if (cookie.isEmpty && creds.token.isEmpty) {
+        return const PlatformWebLoginResult(
+          ok: false,
+          message: '未检测到有效登录态 Cookie，请确认已在页面中完成登录后再点击「提取凭证」',
+        );
+      }
+
+      return PlatformWebLoginResult(
+        ok: true,
+        cookie: cookie,
+        userId: creds.userId,
+        token: creds.token,
+        nickname: creds.nickname,
+        message: '登录成功，正在拉取账号歌单与记录...',
+      );
+    } catch (e) {
+      return PlatformWebLoginResult(ok: false, message: '登录凭证处理失败：$e');
+    }
+  }
+
+  /// 对齐酷狗 Android 客户端（v22009）网关请求头
+  static Map<String, String> _kugouGatewayHeaders({
+    String dfid = '-',
+    String mid = '',
+    Object? clienttime,
+    String cookie = '',
+    String userId = '',
+    String xRouter = '',
+    String clientVer = '22009',
+    String? userAgent,
+    Map<String, String>? extra,
+  }) => {
+    'User-Agent':
+        userAgent ?? 'Android16-AndroidPhone-$clientVer-14-0-CloudList-wifi',
+    'dfid': dfid.isEmpty ? '-' : dfid,
+    if (mid.isNotEmpty) 'mid': mid,
+    if (clienttime != null) 'clienttime': '$clienttime',
+    if (cookie.isNotEmpty) 'Cookie': cookie,
+    if (userId.isNotEmpty) 'userid': userId,
+    if (userId.isNotEmpty) 'KG-FAKE': userId,
+    if (xRouter.isNotEmpty) 'x-router': xRouter,
+    'clientver': clientVer,
+    'kg-rc': '1',
+    'kg-thash': '5d816a0',
+    'kg-rec': '1',
+    'kg-rf': 'B9EDA08A64250DEFFBCADDEE00F8F25F',
+    ...?extra,
+  };
+
+  static final Map<String, ({String dfid, String mid})> _kugouDeviceCache = {};
+
+  /// 向酷狗移动端设备风控接口注册设备，换取真实有效的 dfid（与 mid 绑定，降低扫码/短信/歌单风控）
+  static Future<({String dfid, String mid})> registerKugouDevice({
+    bool isLite = false,
+  }) async {
+    final appId = isLite ? '3116' : '1005';
+    final cached = _kugouDeviceCache[appId];
+    if (cached != null && cached.dfid.isNotEmpty && cached.dfid != '-') {
+      return cached;
+    }
+    String mid = '';
+    try {
+      final sp = await SharedPreferences.getInstance();
+      mid = sp.getString('kg_dev_mid_$appId') ?? '';
+      if (mid.length < 16) {
+        mid = _randomHex(32);
+        await sp.setString('kg_dev_mid_$appId', mid);
+      }
+    } catch (_) {
+      mid = _randomHex(32);
+    }
+    final clientVer = isLite ? '11440' : '20489';
+    final clientTime = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final params = <String, String>{
+      'appid': appId,
+      'clientver': clientVer,
+      'clienttime': '$clientTime',
+      'mid': mid,
+      'uuid': '-',
+      'dfid': '-',
+      'platid': '4',
+      'userid': '0',
+    };
+    final rawPayload = jsonEncode({
+      'mid': mid,
+      'uuid': '-',
+      'appid': appId,
+      'userid': '0',
+    });
+    final body = base64Encode(utf8.encode(rawPayload));
+    final sig = PlatformPlaylistImporter.signKugouParams(
+      params,
+      body: body,
+      isLite: isLite,
+    );
+    final qs = params.entries
+        .map((e) => '${e.key}=${Uri.encodeQueryComponent(e.value)}')
+        .join('&');
+    try {
+      final txt = await _httpPostJsonStr(
+        _https(
+          'userservice.kugou.com/risk/v1/r_register_dev?$qs&signature=$sig',
+        ),
+        body,
+        headers: _kugouGatewayHeaders(
+          mid: mid,
+          clienttime: clientTime,
+          clientVer: clientVer,
+        ),
+      );
+      final decoded = jsonDecode(txt) as Map?;
+      final dfid = (decoded?['data']?['dfid'] ?? '').toString().trim();
+      if (dfid.isNotEmpty && dfid != '-') {
+        final pair = (dfid: dfid, mid: mid);
+        _kugouDeviceCache[appId] = pair;
+        return pair;
+      }
+    } catch (_) {}
+    return (dfid: '-', mid: mid);
+  }
+
+  /// 酷狗客户端原生扫码：生成官方登录二维码（支持标准版 appid=1005 与概念版 appid=3116）
+  static Future<KugouQrCodeSession> createKugouQrCode({
+    bool isLite = false,
+  }) async {
+    try {
+      final dev = await registerKugouDevice(isLite: isLite);
+      final targetAppId = isLite ? '3116' : '1005';
+      final clientVer = isLite ? '11440' : '20489';
+      final clientTime = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final params = <String, String>{
+        'appid': targetAppId,
+        'type': '1',
+        'plat': '4',
+        'qrcode_txt':
+            '${_https('h5.kugou.com/apps/loginQRCode/html/index.html')}?appid=$targetAppId&',
+        'srcappid': '2919',
+        'clientver': clientVer,
+        'clienttime': '$clientTime',
+        'mid': dev.mid,
+        'uuid': '-',
+        'dfid': dev.dfid,
+      };
+      final sig = PlatformPlaylistImporter.signKugouParams(
+        params,
+        isLite: isLite,
+      );
+      final qs = params.entries
+          .map((e) => '${e.key}=${Uri.encodeQueryComponent(e.value)}')
+          .join('&');
+      final txt = await _httpGetUtf8(
+        _https('login-user.kugou.com/v2/qrcode?$qs&signature=$sig'),
+        headers: {'Referer': _https('www.kugou.com/')},
+      );
+      final parsed = parseKugouQrCreateJson(jsonDecode(txt));
+      return KugouQrCodeSession(
+        ok: parsed.ok,
+        qrKey: parsed.qrKey,
+        qrImageBase64: parsed.qrImageBase64,
+        qrUrl: parsed.qrUrl,
+        dfid: dev.dfid,
+        mid: dev.mid,
+        message: parsed.message,
+      );
+    } catch (e) {
+      return KugouQrCodeSession(ok: false, message: '生成酷狗二维码异常：$e');
+    }
+  }
+
+  /// 纯解析酷狗 /v2/qrcode 响应（便于单元测试）
+  static KugouQrCodeSession parseKugouQrCreateJson(Object? decoded) {
+    if (decoded is! Map) {
+      return const KugouQrCodeSession(ok: false, message: '酷狗二维码响应格式无效');
+    }
+    final data = decoded['data'] is Map ? decoded['data'] as Map : const {};
+    final qrKey = (data['qrcode'] ?? '').toString().trim();
+    final qrImg = (data['qrcode_img'] ?? '').toString().trim();
+    if (qrKey.isEmpty) {
+      return KugouQrCodeSession(
+        ok: false,
+        message: (decoded['error'] ?? decoded['message'] ?? '获取二维码失败')
+            .toString(),
+      );
+    }
+    return KugouQrCodeSession(
+      ok: true,
+      qrKey: qrKey,
+      qrImageBase64: qrImg,
+      qrUrl:
+          '${_https('h5.kugou.com/apps/loginQRCode/html/index.html')}?qrcode=$qrKey',
+      message: '二维码已生成，请使用酷狗音乐 App 扫码',
+    );
+  }
+
+  /// 酷狗客户端原生扫码：轮询扫码状态（支持标准版 1005 / 概念版 3116）
+  static Future<KugouQrCheckResult> checkKugouQrCode(
+    String qrKey, {
+    bool isLite = false,
+    String dfid = '-',
+    String mid = '',
+  }) async {
+    try {
+      final targetAppId = isLite ? '3116' : '1005';
+      final clientVer = isLite ? '11440' : '20489';
+      final clientTime = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final params = <String, String>{
+        'plat': '4',
+        'appid': targetAppId,
+        'srcappid': '2919',
+        'qrcode': qrKey,
+        'clientver': clientVer,
+        'clienttime': '$clientTime',
+        'mid': mid.isEmpty ? _randomHex(32) : mid,
+        'uuid': '-',
+        'dfid': dfid.isEmpty ? '-' : dfid,
+      };
+      final sig = PlatformPlaylistImporter.signKugouParams(
+        params,
+        isLite: isLite,
+      );
+      final qs = params.entries
+          .map((e) => '${e.key}=${Uri.encodeQueryComponent(e.value)}')
+          .join('&');
+      final txt = await _httpGetUtf8(
+        _https(
+          'login-user.kugou.com/v2/get_userinfo_qrcode?$qs&signature=$sig',
+        ),
+        headers: {'Referer': _https('www.kugou.com/')},
+      );
+      return parseKugouQrCheckJson(jsonDecode(txt));
+    } catch (e) {
+      return KugouQrCheckResult(status: 1, message: '轮询二维码状态异常：$e');
+    }
+  }
+
+  /// 纯解析酷狗 /v2/get_userinfo_qrcode 轮询响应（便于单元测试）
+  static KugouQrCheckResult parseKugouQrCheckJson(Object? decoded) {
+    if (decoded is! Map) {
+      return const KugouQrCheckResult(status: 0, message: '二维码状态解析失败');
+    }
+    final data = decoded['data'] is Map ? decoded['data'] as Map : const {};
+    final status = _safeInt(data['status'], fallback: 0);
+    final nick = (data['nickname'] ?? '').toString().trim();
+    final uid = (data['userid'] ?? '').toString().trim();
+    final token = (data['token'] ?? '').toString().trim();
+    final msg = switch (status) {
+      0 => '二维码已过期，请刷新重试',
+      1 => '等待扫码...',
+      2 => nick.isNotEmpty ? '已扫码（$nick），请在手机上点击确认登录' : '已扫码，请在手机上点击确认登录',
+      4 => '扫码登录成功',
+      _ => (decoded['error'] ?? '等待确认').toString(),
+    };
+    return KugouQrCheckResult(
+      status: status,
+      userId: uid,
+      token: token,
+      nickname: nick,
+      message: msg,
+    );
+  }
+
+  /// 酷狗客户端原生手机号登录（步骤 1：发送短信验证码，支持标准版 1005 与概念版 3116）
+  static Future<({bool ok, String message})> sendKugouSmsCode(
+    String mobile, {
+    bool isLite = false,
+  }) async {
+    final phone = mobile.trim();
+    if (!RegExp(r'^1\d{10}$').hasMatch(phone)) {
+      return (ok: false, message: '请输入正确的 11 位中国大陆手机号');
+    }
+    try {
+      final dev = await registerKugouDevice(isLite: isLite);
+      final appId = isLite ? '3116' : '1005';
+      final clientVer = isLite ? '11440' : '20489';
+      final clientTime = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final params = <String, String>{
+        'appid': appId,
+        'clientver': clientVer,
+        'clienttime': '$clientTime',
+        'mid': dev.mid,
+        'uuid': '-',
+        'dfid': dev.dfid,
+      };
+      final body = jsonEncode({'businessid': 5, 'mobile': phone, 'plat': 3});
+      final sig = PlatformPlaylistImporter.signKugouParams(
+        params,
+        body: body,
+        isLite: isLite,
+      );
+      final qs = params.entries
+          .map((e) => '${e.key}=${Uri.encodeQueryComponent(e.value)}')
+          .join('&');
+      final txt = await _httpPostJsonStr(
+        _https('gateway.kugou.com/v7/send_mobile_code?$qs&signature=$sig'),
+        body,
+        headers: _kugouGatewayHeaders(
+          dfid: dev.dfid,
+          mid: dev.mid,
+          clienttime: clientTime,
+          clientVer: clientVer,
+          xRouter: 'login.user.kugou.com',
+        ),
+      );
+      final decoded = jsonDecode(txt) as Map?;
+      final status = _safeInt(decoded?['status'], fallback: 0);
+      final errCode = _safeInt(
+        decoded?['error_code'],
+        fallback: _safeInt(decoded?['err_code'], fallback: -1),
+      );
+      if (status == 1 && errCode == 0) {
+        return (
+          ok: true,
+          message: '短信验证码已发送（${isLite ? '概念版 3116' : '标准版 1005'}），请查收',
+        );
+      }
+      if (errCode == 20028) {
+        return (
+          ok: false,
+          message: '酷狗触发安全滑块风控 (20028)，建议使用上方「Root 一键获取」或下方粘贴移动端凭证',
+        );
+      }
+      final errMsg = (decoded?['data'] ?? decoded?['error'] ?? '').toString();
+      return (
+        ok: false,
+        message:
+            '验证码发送失败 (err=$errCode${errMsg.isNotEmpty ? ' $errMsg' : ''})，可使用「Root 一键获取」或粘贴移动端凭证',
+      );
+    } catch (e) {
+      return (ok: false, message: '发送酷狗验证码异常：$e');
+    }
+  }
+
+  static String _randomAlphaNumLower(int length) {
+    const chars = '0123456789abcdefghijklmnopqrstuvwxyz';
+    final rng = Random.secure();
+    return List.generate(
+      length,
+      (_) => chars[rng.nextInt(chars.length)],
+    ).join();
+  }
+
+  /// 酷狗客户端原生手机号登录（步骤 2：AES-256-CBC + RSA-1024 加密提交，支持标准版 1005 与概念版 3116）
+  static Future<PlatformWebLoginResult> loginKugouWithSmsCode({
+    required String mobile,
+    required String code,
+    bool isLite = false,
+  }) async {
+    final phone = mobile.trim();
+    final sms = code.trim();
+    if (!RegExp(r'^1\d{10}$').hasMatch(phone) || sms.length < 4) {
+      return const PlatformWebLoginResult(
+        ok: false,
+        message: '请输入正确的手机号和短信验证码',
+      );
+    }
+    try {
+      final dev = await registerKugouDevice(isLite: isLite);
+      final appId = isLite ? '3116' : '1005';
+      final clientVer = isLite ? '11440' : '20489';
+      final dateTimeMs = DateTime.now().millisecondsSinceEpoch;
+      final clientTime = dateTimeMs ~/ 1000;
+      final seed = _randomAlphaNumLower(16);
+      final aesKey = PlatformPlaylistImporter.computeMd5Hex(seed);
+      final aesIv = aesKey.substring(16);
+
+      final encryptedParams = KugouCrypto.aes256CbcEncryptHex(
+        jsonEncode({'mobile': phone, 'code': sms}),
+        aesKey,
+        aesIv,
+      );
+      final pkUpper = KugouCrypto.rsaRawEncryptUpperHex(
+        jsonEncode({'clienttime_ms': dateTimeMs, 'key': seed}),
+        isLite: isLite,
+      );
+      final paramsKey = KugouCrypto.signParamsKey(
+        dateTimeMs,
+        isLite: isLite,
+        appId: appId,
+        clientVer: clientVer,
+      );
+
+      final maskedMobile =
+          '${phone.substring(0, 2)}*****${phone.substring(10, 11)}';
+      final bodyMap = <String, dynamic>{
+        'plat': 1,
+        'support_multi': 1,
+        't1': isLite ? KugouCrypto.encryptLiteT1(dateTimeMs) : 0,
+        't2': isLite ? KugouCrypto.encryptLiteT2(dateTimeMs) : 0,
+        'clienttime_ms': dateTimeMs,
+        'mobile': maskedMobile,
+        'key': paramsKey,
+        'pk': pkUpper,
+        'params': encryptedParams,
+        if (isLite) 'dfid': dev.dfid,
+        if (isLite) 'dev': 'XIANGYUE01',
+        if (isLite) 'gitversion': '5f0b7c4',
+        if (!isLite) 't3': 'MCwwLDAsMCwwLDAsMCwwLDA=',
+      };
+      final body = jsonEncode(bodyMap);
+      final params = <String, String>{
+        'dfid': dev.dfid,
+        'mid': dev.mid,
+        'uuid': '-',
+        'appid': appId,
+        'clientver': clientVer,
+        'clienttime': '$clientTime',
+      };
+      final sig = PlatformPlaylistImporter.signKugouParams(
+        params,
+        body: body,
+        isLite: isLite,
+      );
+      final qs = params.entries
+          .map((e) => '${e.key}=${Uri.encodeQueryComponent(e.value)}')
+          .join('&');
+      final txt = await _httpPostJsonStr(
+        _https(
+          'loginserviceretry.kugou.com/v7/login_by_verifycode?$qs&signature=$sig',
+        ),
+        body,
+        headers: _kugouGatewayHeaders(
+          dfid: dev.dfid,
+          mid: dev.mid,
+          clienttime: clientTime,
+          clientVer: clientVer,
+          userAgent: 'Android16-1070-11440-130-0-LOGIN-wifi',
+          extra: const {'support-calm': '1'},
+        ),
+      );
+      final decoded = jsonDecode(txt) as Map?;
+      final status = _safeInt(decoded?['status'], fallback: 0);
+      final errCode = _safeInt(
+        decoded?['error_code'],
+        fallback: _safeInt(decoded?['err_code'], fallback: -1),
+      );
+      if (status == 1 && decoded?['data'] is Map) {
+        final data = Map<String, dynamic>.from(decoded!['data'] as Map);
+        String uid = (data['userid'] ?? '').toString().trim();
+        String token = (data['token'] ?? '').toString().trim();
+        String nick = (data['nickname'] ?? data['username'] ?? '')
+            .toString()
+            .trim();
+        final secuHex = (data['secu_params'] ?? '').toString().trim();
+        if (secuHex.length >= 32) {
+          try {
+            final decrypted = KugouCrypto.aes256CbcDecryptUtf8(
+              secuHex,
+              aesKey,
+              aesIv,
+            ).trim();
+            if (decrypted.startsWith('{')) {
+              final secObj = jsonDecode(decrypted);
+              if (secObj is Map) {
+                if (token.isEmpty) {
+                  token = (secObj['token'] ?? '').toString().trim();
+                }
+                if (uid.isEmpty || uid == '0') {
+                  uid = (secObj['userid'] ?? '').toString().trim();
+                }
+                if (nick.isEmpty) {
+                  nick = (secObj['nickname'] ?? '').toString().trim();
+                }
+              }
+            } else if (token.isEmpty && decrypted.isNotEmpty) {
+              token = decrypted;
+            }
+          } catch (_) {}
+        }
+        if (uid.isNotEmpty && uid != '0' && token.isNotEmpty) {
+          return buildManualMobileSession(
+            platformId: 'kugou',
+            rawCredential: jsonEncode({
+              'userid': uid,
+              'token': token,
+              'nickname': nick,
+              'appid': appId,
+              'dfid': dev.dfid,
+              'mid': dev.mid,
+              'clientver': clientVer,
+            }),
+            userId: uid,
+            appId: appId,
+          );
+        }
+      }
+      if (errCode == 20028) {
+        return const PlatformWebLoginResult(
+          ok: false,
+          message: '酷狗手机号登录触发安全风控 (20028)，建议使用上方「Root 一键获取」或粘贴移动端凭证',
+        );
+      }
+      final errMsg = (decoded?['error'] ?? decoded?['data'] ?? '').toString();
+      return PlatformWebLoginResult(
+        ok: false,
+        message:
+            '酷狗手机号登录失败 (err=$errCode${errMsg.isNotEmpty ? ' $errMsg' : ''})',
+      );
+    } catch (e) {
+      return PlatformWebLoginResult(ok: false, message: '酷狗手机号登录异常：$e');
+    }
+  }
+
+  /// 网易云官方纯自实现登录链路：发送短信验证码（支持 URS 411 上行短信）
+  static Future<NetEaseSmsSendResult> sendNetEaseSmsCode(String mobile) async {
+    if (mobile.trim().isEmpty) {
+      return const NetEaseSmsSendResult(ok: false, message: '请输入手机号');
+    }
+    try {
+      final raw = await _channel.invokeMethod<String>(
+        'neteaseOfficialSendSms',
+        <String, dynamic>{'mobile': mobile.trim()},
+      );
+      final map = jsonDecode(raw ?? '{}') as Map<String, dynamic>;
+      final needUplink = map['needUplinkSms'] == true;
+      return NetEaseSmsSendResult(
+        ok: map['ok'] == true,
+        message: (map['message'] ?? '').toString(),
+        needUplinkSms: needUplink,
+        smsNumber: (map['smsNumber'] ?? '').toString(),
+        smsContent: (map['smsContent'] ?? '').toString(),
+      );
+    } on PlatformException catch (e) {
+      return NetEaseSmsSendResult(
+        ok: false,
+        message: '调用官方登录桥失败：${e.message ?? e.code}',
+      );
+    } catch (e) {
+      return NetEaseSmsSendResult(ok: false, message: '官方发码请求异常：$e');
+    }
+  }
+
+  /// 网易云官方纯自实现登录链路：拉起系统短信 App 发送上行短信
+  static Future<({bool ok, String message})> openNetEaseSmsUnlock({
+    required String smsNumber,
+    required String smsContent,
+  }) async {
+    try {
+      final raw = await _channel.invokeMethod<String>(
+        'neteaseOfficialOpenUplink',
+        <String, dynamic>{'smsNumber': smsNumber, 'smsContent': smsContent},
+      );
+      final map = jsonDecode(raw ?? '{}') as Map<String, dynamic>;
+      return (
+        ok: map['ok'] == true,
+        message:
+            (map['message'] ??
+                    (map['ok'] == true ? '已打开短信应用，请点击发送后返回重试' : '打开短信应用失败'))
+                .toString(),
+      );
+    } catch (e) {
+      return (ok: false, message: '打开短信应用异常：$e');
+    }
+  }
+
+  /// 网易云官方纯自实现登录链路：验证码 / 上行回执 / 二次放号 / 密保问答登录
+  static Future<PlatformWebLoginResult> loginNetEaseWithSmsCode({
+    required String mobile,
+    required String code,
+    String extraStep = '',
+    String answer = '',
+  }) async {
+    try {
+      final raw = await _channel.invokeMethod<String>(
+        'neteaseOfficialLogin',
+        <String, dynamic>{
+          'mobile': mobile.trim(),
+          'code': code.trim(),
+          'extraStep': extraStep,
+          'answer': answer.trim(),
+        },
+      );
+      final map = jsonDecode(raw ?? '{}') as Map<String, dynamic>;
+      final ok = map['ok'] == true;
+      final rawCookie = (map['cookie'] ?? '').toString();
+      return PlatformWebLoginResult(
+        ok: ok,
+        cancelled: map['cancelled'] == true,
+        cookie: ok && rawCookie.isNotEmpty
+            ? ensureNetEaseMobileCookie(rawCookie)
+            : '',
+        userId: (map['userId'] ?? '').toString(),
+        token: (map['token'] ?? '').toString(),
+        nickname: (map['nickname'] ?? '').toString(),
+        message: (map['message'] ?? '').toString(),
+        extraStep: (map['extraStep'] ?? '').toString(),
+        stepData: (map['stepData'] ?? '').toString(),
+        questionText: (map['questionText'] ?? '').toString(),
+        smsNumber: (map['smsNumber'] ?? '').toString(),
+        smsContent: (map['smsContent'] ?? '').toString(),
+        needUplinkSms: map['needUplinkSms'] == true,
+      );
+    } on PlatformException catch (e) {
+      return PlatformWebLoginResult(
+        ok: false,
+        message: '调用官方登录接口失败：${e.message ?? e.code}',
+      );
+    } catch (e) {
+      return PlatformWebLoginResult(ok: false, message: '官方登录请求异常：$e');
+    }
+  }
+
+  // QQ 音乐官方登录服务（music.login.LoginServer）：SendPhoneAuthCode / Login
+  // 触发腾讯安全验证时返回 code=20276 + securityURL，需要先过滑块再原样重发。
+  static const String _qqMusicUa =
+      'Mozilla/5.0 (Linux; Android 16) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Mobile Safari/537.36';
+
+  static Map<String, dynamic>? _qqCommCache;
+
+  static Future<Map<String, dynamic>> _qqComm() async {
+    final cached = _qqCommCache;
+    if (cached != null) return Map<String, dynamic>.from(cached);
+    String udid = '';
+    String qimei = '';
+    String mvalue = '';
+    String uid = '';
+    String sid = '';
+    try {
+      final sp = await SharedPreferences.getInstance();
+      udid = sp.getString('qq_dev_udid') ?? '';
+      qimei = sp.getString('qq_dev_qimei') ?? '';
+      mvalue = sp.getString('qq_dev_mvalue') ?? '';
+      uid = sp.getString('qq_anon_uid') ?? '';
+      sid = sp.getString('qq_anon_sid') ?? '';
+      if (!RegExp(r'^[0-9a-f]{32}$').hasMatch(udid)) {
+        udid = _randomHex(32);
+        await sp.setString('qq_dev_udid', udid);
+      }
+      if (!RegExp(r'^[0-9a-f]{40}$').hasMatch(qimei)) {
+        qimei = _randomHex(40);
+        await sp.setString('qq_dev_qimei', qimei);
+      }
+      if (mvalue.isEmpty) {
+        final raw = List<int>.generate(16, (_) => Random.secure().nextInt(256));
+        mvalue = base64Encode(raw);
+        await sp.setString('qq_dev_mvalue', mvalue);
+      }
+      if (!RegExp(r'^\d{10}$').hasMatch(uid)) {
+        uid = '${Random.secure().nextInt(9) + 1}${_randomDigits(9)}';
+        await sp.setString('qq_anon_uid', uid);
+      }
+      if (sid.isEmpty) {
+        sid = '${DateTime.now().millisecondsSinceEpoch}UnknownUserId';
+        await sp.setString('qq_anon_sid', sid);
+      }
+    } catch (_) {
+      if (udid.length != 32) udid = _randomHex(32);
+      if (qimei.length != 40) qimei = _randomHex(40);
+      if (mvalue.isEmpty) {
+        mvalue = base64Encode(List<int>.generate(16, (_) => 7));
+      }
+      if (uid.length != 10) {
+        uid = '${Random.secure().nextInt(9) + 1}${_randomDigits(9)}';
+      }
+      if (sid.isEmpty) {
+        sid = '${DateTime.now().millisecondsSinceEpoch}UnknownUserId';
+      }
+    }
+    final comm = <String, dynamic>{
+      'ct': '11',
+      'cv': '21000708',
+      'v': '21000708',
+      'format': 'json',
+      'inCharset': 'utf-8',
+      'outCharset': 'utf-8',
+      'chid': '73387',
+      'os_ver': '16',
+      'phonetype': 'NX809J',
+      'OpenUDID': udid,
+      'udid': udid,
+      'aid': '2ce131a909da4066',
+      'QIMEI36': qimei,
+      'tmeAppID': 'qqmusic',
+      'modeSwitch': '6',
+      'teenMode': '0',
+      'ui_mode': '1',
+      'M-Value': mvalue,
+      'tmeLoginType': '0',
+      'tmeLoginMethod': '3',
+      'uid': uid,
+      'sid': sid,
+      'wid': uid,
+      'nettype': '1030',
+      'devicelevel': '0',
+      'newdevicelevel': '0',
+      'deviceScore': '0.0',
+    };
+    _qqCommCache = comm;
+    return Map<String, dynamic>.from(comm);
+  }
+
+  static Future<
+    ({int code, Map<String, dynamic>? data, String msg, String securityUrl})
+  >
+  _qqLoginServerCall(String method, Map<String, dynamic> param) async {
+    final comm = await _qqComm();
+    final body = jsonEncode(<String, dynamic>{
+      'comm': comm,
+      'req': <String, dynamic>{
+        'module': 'music.login.LoginServer',
+        'method': method,
+        'param': param,
+      },
+    });
+    final txt = await _httpPostJsonStr(
+      _https('u.y.qq.com/cgi-bin/musicu.fcg'),
+      body,
+      headers: <String, String>{
+        'Referer': _https('y.qq.com/'),
+        'Origin': _https('y.qq.com'),
+        'User-Agent': _qqMusicUa,
+      },
+    );
+    final decoded = jsonDecode(txt) as Map?;
+    final node =
+        (decoded?['req'] ??
+                decoded?['music.login.LoginServer.$method'] ??
+                decoded?['music.login.LoginServer'])
+            as Map?;
+    final data = node?['data'] as Map?;
+    final code = _safeInt(
+      node?['code'],
+      fallback: _safeInt(
+        data?['code'],
+        fallback: _safeInt(decoded?['code'], fallback: -1),
+      ),
+    );
+    final msg =
+        (data?['errMsg'] ??
+                data?['msg'] ??
+                node?['msg'] ??
+                decoded?['msg'] ??
+                '')
+            .toString()
+            .trim();
+    final secUrl = (data?['securityURL'] ?? node?['securityURL'] ?? '')
+        .toString()
+        .trim();
+    return (
+      code: code,
+      data: data == null ? null : Map<String, dynamic>.from(data),
+      msg: msg,
+      securityUrl: secUrl,
+    );
+  }
+
+  /// 唤起原生滑块窗口（QqCaptchaActivity），返回是否已通过验证
+  static Future<bool> _openQqCaptchaSlider(String url) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      final raw = await _channel.invokeMethod<String>('openQqCaptcha', {
+        'url': url,
+      });
+      if (raw == null || raw.isEmpty) return false;
+      final decoded = jsonDecode(raw) as Map<String, dynamic>;
+      return decoded['ok'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// QQ 音乐官方协议：发送手机短信验证码（遇到 20276 自动唤起滑块并在通过后重发）
+  static Future<({bool ok, String message})> sendQqSmsCode(
+    String mobile,
+  ) async {
+    final phone = mobile.trim();
+    if (!RegExp(r'^1\d{10}$').hasMatch(phone)) {
+      return (ok: false, message: '请输入正确的 11 位中国大陆手机号');
+    }
+    try {
+      for (int attempt = 0; attempt <= 2; attempt++) {
+        final r = await _qqLoginServerCall(
+          'SendPhoneAuthCode',
+          <String, dynamic>{
+            'tmeAppid': 'qqmusic',
+            'phoneNo': phone,
+            'areaCode': '86',
+          },
+        );
+        if (r.code == 0) {
+          return (ok: true, message: 'QQ 音乐短信验证码已发送，请查收（6 位）');
+        }
+        if (r.code == 20276) {
+          if (r.securityUrl.isEmpty) {
+            return (
+              ok: false,
+              message: 'QQ 音乐短信发送需要安全验证，但未获取到验证地址，请稍后重试或使用「Root 一键获取」',
+            );
+          }
+          if (attempt >= 2) {
+            return (ok: false, message: 'QQ 音乐安全验证未通过，短信未能发送，请重新点击发送并完成滑块');
+          }
+          final passed = await _openQqCaptchaSlider(r.securityUrl);
+          if (!passed) {
+            return (ok: false, message: '已取消 QQ 音乐安全验证（滑块），短信未发送');
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 800));
+          continue;
+        }
+        return (
+          ok: false,
+          message:
+              'QQ 音乐短信发送失败 (code=${r.code}${r.msg.isNotEmpty ? ' ${r.msg}' : ''})',
+        );
+      }
+      return (ok: false, message: 'QQ 音乐短信发送失败，请稍后重试');
+    } catch (e) {
+      return (ok: false, message: '发送 QQ 音乐验证码异常：$e');
+    }
+  }
+
+  /// QQ 音乐官方协议：手机号 + 短信验证码登录
+  static Future<PlatformWebLoginResult> loginQqWithSmsCode({
+    required String mobile,
+    required String code,
+  }) async {
+    final phone = mobile.trim();
+    final sms = code.trim();
+    if (!RegExp(r'^1\d{10}$').hasMatch(phone) || sms.length < 4) {
+      return const PlatformWebLoginResult(
+        ok: false,
+        message: '请输入正确的手机号和短信验证码',
+      );
+    }
+    try {
+      final r = await _qqLoginServerCall('Login', <String, dynamic>{
+        'code': sms,
+        'phoneNo': phone,
+        'loginMode': 1,
+      });
+      final data = r.data;
+      final uin =
+          (data?['musicid'] ?? data?['str_musicid'] ?? data?['uin'] ?? '')
+              .toString()
+              .trim();
+      final key =
+          (data?['musickey'] ?? data?['qm_keyst'] ?? data?['qqmusic_key'] ?? '')
+              .toString()
+              .trim();
+      final nick = (data?['nick'] ?? data?['nickname'] ?? '').toString().trim();
+      if (r.code == 0 && uin.isNotEmpty && uin != '0' && key.isNotEmpty) {
+        final cookie = 'uin=$uin; qm_keyst=$key; qqmusic_key=$key';
+        return PlatformWebLoginResult(
+          ok: true,
+          cookie: cookie,
+          userId: uin,
+          token: key,
+          nickname: nick,
+          message: 'QQ 音乐手机号验证码登录成功',
+        );
+      }
+      if (r.code == 20276) {
+        return const PlatformWebLoginResult(
+          ok: false,
+          message: 'QQ 音乐登录需要安全验证，请重新发送验证码并完成滑块后再登录',
+        );
+      }
+      return PlatformWebLoginResult(
+        ok: false,
+        message:
+            'QQ 音乐验证码登录失败 (code=${r.code}${r.msg.isNotEmpty ? ' ${r.msg}' : ''})',
+      );
+    } catch (e) {
+      return PlatformWebLoginResult(ok: false, message: 'QQ 音乐手机号登录异常：$e');
+    }
+  }
+
+  static String _randomDigits(int count) {
+    final rng = Random.secure();
+    return List.generate(count, (_) => rng.nextInt(10)).join();
+  }
+
+  static String _randomHex(int count) {
+    const chars = '0123456789abcdef';
+    final rng = Random.secure();
+    return List.generate(count, (_) => chars[rng.nextInt(16)]).join();
+  }
+
+  static String _md5Upper(String s) =>
+      PlatformPlaylistImporter.computeMd5Hex(s).toUpperCase();
+
+  static ({String devId, String user})? _kuwoSmsDeviceCache;
+
+  static Future<({String devId, String user})> _kuwoSmsDevice() async {
+    final cached = _kuwoSmsDeviceCache;
+    if (cached != null) return cached;
+    String devId = '';
+    String user = '';
+    try {
+      final sp = await SharedPreferences.getInstance();
+      devId = sp.getString('kw_sms_dev_id') ?? '';
+      user = sp.getString('kw_sms_user') ?? '';
+      if (!RegExp(r'^\d{10}$').hasMatch(devId)) {
+        devId = '${Random.secure().nextInt(9) + 1}${_randomDigits(9)}';
+        await sp.setString('kw_sms_dev_id', devId);
+      }
+      if (!RegExp(r'^[0-9a-f]{16}$').hasMatch(user)) {
+        user = _randomHex(16);
+        await sp.setString('kw_sms_user', user);
+      }
+    } catch (_) {
+      if (!RegExp(r'^\d{10}$').hasMatch(devId)) {
+        devId = '${Random.secure().nextInt(9) + 1}${_randomDigits(9)}';
+      }
+      if (user.length != 16) user = _randomHex(16);
+    }
+    return _kuwoSmsDeviceCache = (devId: devId, user: user);
+  }
+
+  static String _kuwoSmsSecret(String phone, String type, String tmMs) {
+    final inner =
+        '${_md5Upper('imbadboy@!153')}${_md5Upper('$phone$type$tmMs')}';
+    return _md5Upper(inner);
+  }
+
+  static Future<Map<String, dynamic>> _kuwoEncryptedGet(
+    String endpoint,
+    String plainQuery,
+    String sx,
+  ) async {
+    final encBytes = PlatformLoginCrypto.kuwoEncrypt(utf8.encode(plainQuery));
+    final qParam = Uri.encodeComponent(base64Encode(encBytes));
+    final raw = await _httpGetRawBytes(
+      'http://ar.i.kuwo.cn/US_NEW/kuwo/$endpoint?f=ar&q=$qParam',
+      headers: {
+        'User-Agent': 'Dalvik/2.1.0 (Linux; U; Android 16; NX809J Build/BP2A.250605.031.A3)',
+      },
+    );
+    final bodyText = utf8.decode(raw, allowMalformed: true).trim();
+    String jsonText;
+    if (bodyText.startsWith('{')) {
+      jsonText = bodyText;
+    } else {
+      final b64 = bodyText.replaceAll(RegExp(r'\s+'), '');
+      final plainBytes = PlatformLoginCrypto.kuwoDecrypt(base64Decode(b64), sx);
+      jsonText = utf8
+          .decode(
+            PlatformLoginCrypto.stripTrailingNuls(plainBytes),
+            allowMalformed: true,
+          )
+          .trim();
+    }
+    final decoded = jsonDecode(jsonText);
+    if (decoded is Map<String, dynamic>) return decoded;
+    if (decoded is Map) return Map<String, dynamic>.from(decoded);
+    throw const FormatException('酷我服务端返回了无法解析的数据');
+  }
+
+  static String _kuwoSmsTmKey(String phone) => 'kw_sms_tm_$phone';
+
+  static Future<void> _kuwoRememberSmsTm(String phone, String tm) async {
+    if (tm.isEmpty) return;
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.setString(_kuwoSmsTmKey(phone), tm);
+    } catch (_) {}
+  }
+
+  static Future<String> _kuwoRememberedSmsTm(String phone) async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      return (sp.getString(_kuwoSmsTmKey(phone)) ?? '').trim();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// 酷我音乐移动端协议：发送短信验证码
+  static Future<({bool ok, String message})> sendKuwoSmsCode(
+    String mobile,
+  ) async {
+    final phone = mobile.trim();
+    if (!RegExp(r'^1\d{10}$').hasMatch(phone)) {
+      return (ok: false, message: '请输入正确的 11 位中国大陆手机号');
+    }
+    try {
+      final dev = await _kuwoSmsDevice();
+      try {
+        final sxProbe = _randomDigits(8);
+        await _kuwoEncryptedGet(
+          'checkLoginType',
+          'dev_id=${dev.devId}&user=${dev.user}&dev_name=kwplayer_ar_12.2.8.0'
+              '&src=kwplayer_ar_12.2.8.0_40.apk&urlencode=1&devResolution=1080*2400'
+              '&devType=NX809J&sx=$sxProbe&from=android&version=12.2.8.0',
+          sxProbe,
+        );
+      } catch (_) {}
+      const type = '4';
+      final tm = '${DateTime.now().millisecondsSinceEpoch}';
+      final sx = _randomDigits(8);
+      final secret = _kuwoSmsSecret(phone, type, tm);
+      final plainQuery =
+          'mobile=$phone&type=$type&tm=$tm&secret=$secret'
+          '&src=kwplayer_ar_12.2.8.0_40.apk&version=12.2.8.0'
+          '&dev_id=${dev.devId}&user=${dev.user}&dev_name=kwplayer_ar_12.2.8.0'
+          '&devType=NX809J&sx=$sx&from=android&devResolution=1080*2400';
+      final decoded = await _kuwoEncryptedGet('send_sms', plainQuery, sx);
+      final status = _safeInt(decoded['status'], fallback: -1);
+      if (decoded['result'] == 'succ') {
+        final srvTm = (decoded['tm'] ?? '').toString().trim();
+        await _kuwoRememberSmsTm(phone, srvTm);
+        return (ok: true, message: '酷我音乐短信验证码已发送，请查收（5 位）');
+      }
+      final msg = (decoded['msg'] ?? decoded['message'] ?? '')
+          .toString()
+          .trim();
+      return (
+        ok: false,
+        message: '酷我短信发送失败 (status=$status${msg.isNotEmpty ? ' $msg' : ''})',
+      );
+    } catch (e) {
+      return (ok: false, message: '发送酷我验证码异常：$e');
+    }
+  }
+
+  /// 酷我音乐移动端协议：手机号 + 短信验证码登录
+  static Future<PlatformWebLoginResult> loginKuwoWithSmsCode({
+    required String mobile,
+    required String code,
+  }) async {
+    final phone = mobile.trim();
+    final sms = code.trim();
+    if (!RegExp(r'^1\d{10}$').hasMatch(phone) || sms.length < 4) {
+      return const PlatformWebLoginResult(
+        ok: false,
+        message: '请输入正确的手机号和短信验证码',
+      );
+    }
+    try {
+      final dev = await _kuwoSmsDevice();
+      final rememberedTm = await _kuwoRememberedSmsTm(phone);
+      final tm = rememberedTm.isNotEmpty
+          ? rememberedTm
+          : '${DateTime.now().millisecondsSinceEpoch ~/ 1000}';
+      final sx = _randomDigits(8);
+      final devName = Uri.encodeComponent('安卓设备');
+      final plainQuery =
+          'mobile=$phone&code=$sms&tm=$tm'
+          '&src=kwplayer_ar_12.2.8.0_40.apk&version=12.2.8.0'
+          '&dev_id=${dev.devId}&dev_name=$devName'
+          '&devType=NX809J&sx=$sx&from=android&devResolution=1080*2400';
+      final decoded = await _kuwoEncryptedGet('login_sms', plainQuery, sx);
+      final userInfo = decoded['userInfo'] as Map?;
+      final uid = (decoded['uid'] ?? userInfo?['uid'] ?? '').toString().trim();
+      final sid = (decoded['sid'] ?? '').toString().trim();
+      final nick = (decoded['nick'] ?? userInfo?['nickName'] ?? '')
+          .toString()
+          .trim();
+      if (decoded['result'] == 'succ' &&
+          uid.isNotEmpty &&
+          uid != '0' &&
+          sid.isNotEmpty) {
+        final cookie = StringBuffer(
+          'uid=$uid; sid=$sid; loginUid=$uid; loginSid=$sid; websid=$sid',
+        );
+        if (nick.isNotEmpty) {
+          cookie.write('; nickname=${Uri.encodeComponent(nick)}');
+        }
+        return PlatformWebLoginResult(
+          ok: true,
+          cookie: cookie.toString(),
+          userId: uid,
+          token: sid,
+          nickname: nick,
+          message: '酷我音乐手机号登录成功',
+        );
+      }
+      final status = _safeInt(decoded['status'], fallback: -1);
+      final msg = (decoded['msg'] ?? decoded['message'] ?? '')
+          .toString()
+          .trim();
+      return PlatformWebLoginResult(
+        ok: false,
+        message: '酷我登录失败 (status=$status${msg.isNotEmpty ? ' $msg' : ''})',
+      );
+    } catch (e) {
+      return PlatformWebLoginResult(ok: false, message: '酷我手机号登录异常：$e');
+    }
+  }
+
   static Future<({bool ok, String message})> saveQrImageToGallery(
     Uint8List bytes,
   ) async {
@@ -681,26 +2143,6 @@ class PlatformAccountService {
   }
 
   /// 退出登录并清理 WebView Cookie
-  static Map<String, String> _kugouGatewayHeaders({
-    String dfid = '-',
-    String mid = '',
-    Object? clienttime,
-    String cookie = '',
-    String userId = '',
-    String xRouter = '',
-    String clientVer = '22009',
-  }) =>
-      {
-        'User-Agent': 'Android15-1070-11083-46-0-NetMusic-wifi',
-        'dfid': dfid.isEmpty ? '-' : dfid,
-        if (mid.isNotEmpty) 'mid': mid,
-        if (clienttime != null) 'clienttime': '$clienttime',
-        if (cookie.isNotEmpty) 'Cookie': cookie,
-        if (userId.isNotEmpty) 'userid': userId,
-        if (xRouter.isNotEmpty) 'x-router': xRouter,
-        'clientver': clientVer,
-      };
-
   static Future<void> logout(ThirdPartyPlatform platform) async {
     platform.authCookie = '';
     platform.authUserId = '';
@@ -2002,6 +3444,18 @@ class PlatformAccountService {
     return '';
   }
 
+  static Future<bool> _isQishuiOfficialLoggedOutByRoot() async {
+    if (!Platform.isAndroid) return false;
+    try {
+      final raw = await _channel.invokeMethod<String>('readQishuiLocalLibrary');
+      if (raw == null || raw.isEmpty) return false;
+      final m = jsonDecode(raw);
+      return m is Map && m['officialLoggedOut'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static Future<PlatformAccountOverview?> _fetchQishuiOverview({
     required String cookie,
     required String userId,
@@ -2014,14 +3468,25 @@ class PlatformAccountService {
     );
     if (cookie.trim().isEmpty && creds.token.isEmpty) return null;
 
+    // 独立 Web 会话（手机号验证码 / 抖音一键 OAuth 在享乐内获取）：完全不依赖汽水 App，不校验官方 Root 登录态，也不混读官方本地缓存
+    if (await isQishuiWebSession(cookie: cookie, userId: userId)) {
+      return _fetchQishuiWebSessionOverview(
+        cookie: cookie,
+        userId: userId,
+        token: token,
+      );
+    }
+
+    // 若本机汽水官方已退出登录（官方 is_login=false），绝不返回基于旧本地 SQLite/NetCacheLoader 缓存拼出的假概览
+    if (await _isQishuiOfficialLoggedOutByRoot()) return null;
+
     final headers = _qishuiHeaders(cookie);
     String uid = userId.trim().isNotEmpty ? userId.trim() : creds.userId;
     String nickname = creds.nickname;
     String avatarUrl = '';
 
-    // 原生会话有效性检查：1000016 表示官方会话在服务端已过期，返回 null 交由 UI 提示重新登录官方 App 后导入
-    final alive = await _checkQishuiSessionAlive(cookie);
-    if (alive == false) return null;
+    // 不在裸请求 1000016 时直接判死：原生网关会因缺 TicketGuard 签名拦截，本地官方缓存仍有效
+    await _checkQishuiSessionAlive(cookie);
 
     // 1. 拉取汽水账号资料（官方原生 /luna/user/info）
     if (uid.isNotEmpty) {
@@ -2064,14 +3529,15 @@ class PlatformAccountService {
         headers: headers,
       );
       final decoded = jsonDecode(txt) as Map?;
-      if (_qishuiStatusCode(decoded) == 1000016) return null;
-      final parsed = parseQishuiPlaylistsJson(decoded);
-      if (parsed.liked != null) {
-        liked = parsed.liked;
-        seenIds.add(parsed.liked!.id);
-      }
-      for (final pl in parsed.others) {
-        if (seenIds.add(pl.id)) playlists.add(pl);
+      if (_qishuiStatusCode(decoded) != 1000016) {
+        final parsed = parseQishuiPlaylistsJson(decoded);
+        if (parsed.liked != null) {
+          liked = parsed.liked;
+          seenIds.add(parsed.liked!.id);
+        }
+        for (final pl in parsed.others) {
+          if (seenIds.add(pl.id)) playlists.add(pl);
+        }
       }
     } catch (_) {}
 
@@ -2106,6 +3572,85 @@ class PlatformAccountService {
       }
     } catch (_) {}
 
+    List<SongInfo> recentTracks = const <SongInfo>[];
+    String statusNote = (liked == null && playlists.isEmpty)
+        ? '汽水原生会话校验通过，但暂未读取到自建/收藏歌单（若官方 App 内刚新建歌单，可重新点「提取凭证/刷新」）'
+        : '已读取汽水原生歌单；导入的曲目会自动通过已启用的自定义 JS 音源跨平台同名换源播放';
+
+    // 4. 融合汽水官方本地缓存歌单与喜欢曲目（补全 /luna/me/* 受 TicketGuard 签名拦截拿不到的数据）
+    final hadRemoteData = liked != null || playlists.isNotEmpty;
+    if (Platform.isAndroid) {
+      final local = await readQishuiLocalLibrary();
+      if (local != null) {
+        if (nickname.trim().isEmpty || nickname == '汽水用户') {
+          final ln = (local['nickname'] ?? '').toString().trim();
+          if (ln.isNotEmpty) nickname = ln;
+        }
+        if (avatarUrl.isEmpty) {
+          final la = (local['avatarUrl'] ?? '').toString().trim();
+          if (la.isNotEmpty) avatarUrl = la;
+        }
+        if (uid.isEmpty) {
+          final lu = (local['userId'] ?? '').toString().trim();
+          if (lu.isNotEmpty) uid = lu;
+        }
+        final plList = (local['playlists'] as List? ?? const <dynamic>[])
+            .whereType<Map>()
+            .map((e) => e.cast<String, dynamic>())
+            .toList();
+        final localLikedTracks = (local['likedTracks'] as List? ?? const [])
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+        for (final item in plList) {
+          final id = (item['id'] ?? '').toString().trim();
+          if (id.isEmpty) continue;
+          final name = (item['title'] ?? '汽水歌单').toString();
+          final isLiked = item['isLiked'] == true || name.contains('我喜欢');
+          if (isLiked) {
+            liked ??= PlatformRemotePlaylist(
+              id: id,
+              name: name,
+              trackCount: (item['count'] as num?)?.toInt() ?? 0,
+              isLikedPlaylist: true,
+              isCreated: false,
+              coverUrl: (item['coverUrl'] ?? '').toString(),
+            );
+            continue;
+          }
+          if (seenIds.add(id)) {
+            playlists.add(
+              PlatformRemotePlaylist(
+                id: id,
+                name: name,
+                trackCount: (item['count'] as num?)?.toInt() ?? 0,
+                isLikedPlaylist: false,
+                isCreated: true,
+                coverUrl: (item['coverUrl'] ?? '').toString(),
+              ),
+            );
+          }
+        }
+        if (liked == null && localLikedTracks.isNotEmpty) {
+          liked = PlatformRemotePlaylist(
+            id: _kQishuiLocalLikedPlaylistId,
+            name: '我喜欢的音乐',
+            trackCount: localLikedTracks.length,
+            isLikedPlaylist: true,
+            isCreated: false,
+          );
+        }
+        final rt = local['recentTracks'] as List? ?? const <dynamic>[];
+        final parsedRt = _parseQishuiCompactTracks(rt, defaultQuality);
+        if (parsedRt.isNotEmpty) recentTracks = parsedRt;
+        if (!hadRemoteData && (playlists.isNotEmpty || liked != null)) {
+          statusNote = recentTracks.isNotEmpty
+              ? '已通过 Root 从汽水官方本地缓存读取歌单与喜欢曲目，并附带 ${recentTracks.length} 首最近播放；歌单内歌曲通过官方免签名分享通道拉取，导入后自动跨平台同名换源'
+              : '已通过 Root 从汽水官方本地缓存读取歌单；歌单内歌曲通过官方免签名分享通道拉取，导入后自动跨平台同名换源（如需读取更多自建歌单，可在官方汽水内播放一次后重新提取）';
+        }
+      }
+    }
+
     return PlatformAccountOverview(
       profile: PlatformAccountProfile(
         platformId: 'qishui',
@@ -2116,12 +3661,57 @@ class PlatformAccountService {
         token: token.isNotEmpty ? token : creds.token,
       ),
       likedPlaylist: liked,
-      recentTracks: const <SongInfo>[],
+      recentTracks: recentTracks,
       playlists: playlists,
-      statusNote: (liked == null && playlists.isEmpty)
-          ? '汽水原生会话校验通过，但暂未读取到自建/收藏歌单（若官方 App 内刚新建歌单，可重新点「提取凭证/刷新」）'
-          : '已读取汽水原生歌单；导入的曲目会自动通过已启用的自定义 JS 音源跨平台同名换源播放',
+      statusNote: statusNote,
     );
+  }
+
+  static const String _kQishuiLocalLikedPlaylistId = '__qishui_local_liked__';
+
+  static List<SongInfo> _parseQishuiCompactTracks(
+    List<dynamic> raw,
+    AudioQuality defaultQuality,
+  ) {
+    final out = <SongInfo>[];
+    final seen = <String>{};
+    for (final e in raw) {
+      if (e is! Map) continue;
+      final m = e is Map<String, dynamic> ? e : e.cast<String, dynamic>();
+      final name = (m['name'] ?? '').toString().trim();
+      if (name.isEmpty) continue;
+      final tid = (m['id'] ?? '').toString().trim();
+      final artist = (m['artist'] ?? '汽水音乐').toString().trim();
+      final key = tid.isNotEmpty ? tid : '$name|$artist';
+      if (!seen.add(key)) continue;
+      final durMs = (m['duration'] as num?)?.toInt() ?? 0;
+      final cover = (m['cover'] ?? '').toString();
+      out.add(
+        SongInfo(
+          id: tid.isNotEmpty ? 'qs_$tid' : 'qs_${key.hashCode}',
+          title: name,
+          artist: artist.isNotEmpty ? artist : '汽水音乐',
+          quality: defaultQuality,
+          duration: Duration(milliseconds: durMs.clamp(0, 36000000)),
+          initialPosition: Duration.zero,
+          lyrics: [
+            LyricLine(timestamp: Duration.zero, text: '$name - $artist'),
+          ],
+          formatCode: '汽水歌单(换源)',
+          onlineSource: 'tx',
+          coverUri: cover.isEmpty ? null : cover,
+          onlineMeta: {
+            'noHash': true,
+            'importPlatform': 'qishui',
+            'name': name,
+            'title': name,
+            'singer': artist,
+            'artist': artist,
+          },
+        ),
+      );
+    }
+    return out;
   }
 
   /// 纯解析汽水音乐歌单目录 JSON（便于单元测试）
@@ -2461,12 +4051,210 @@ class PlatformAccountService {
     return res.songs;
   }
 
+  static Future<List<SongInfo>> _fetchQishuiPlaylistDetailPaged(
+    String playlistId,
+    AudioQuality defaultQuality,
+  ) async {
+    final out = <SongInfo>[];
+    final seen = <String>{};
+    String cursor = '0';
+    for (int page = 0; page < 80; page++) {
+      try {
+        final url = _https(
+          'beta-luna.douyin.com/luna/playlist/detail?playlist_id=$playlistId&cursor=$cursor&count=100',
+        );
+        final txt = await _httpGetUtf8(
+          url,
+          headers: const <String, String>{
+            'User-Agent': 'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36',
+            'Accept': 'application/json, text/plain, */*',
+          },
+        );
+        final dec = jsonDecode(txt);
+        if (dec is! Map) break;
+        if (dec['status_code'] != null && dec['status_code'] != 0) break;
+        final rawList =
+            (dec['media_resources'] as List?) ??
+            (dec['medias'] as List?) ??
+            const <dynamic>[];
+        if (rawList.isEmpty) break;
+        final compactBatch = <Map<String, dynamic>>[];
+        for (final item in rawList) {
+          if (item is! Map) continue;
+          final entity = item['entity'] is Map
+              ? item['entity'] as Map
+              : const <String, dynamic>{};
+          Map? track;
+          if (entity['track'] is Map) {
+            track = entity['track'] as Map;
+          } else if (entity['track_wrapper'] is Map &&
+              (entity['track_wrapper'] as Map)['track'] is Map) {
+            track = (entity['track_wrapper'] as Map)['track'] as Map;
+          } else if (item['track'] is Map) {
+            track = item['track'] as Map;
+          }
+          if (track == null) continue;
+          final name = (track['name'] ?? track['title'] ?? '')
+              .toString()
+              .trim();
+          if (name.isEmpty) continue;
+          final tid = (track['id'] ?? item['id'] ?? '').toString().trim();
+          String artist = '';
+          if (track['artists'] is List) {
+            artist = (track['artists'] as List)
+                .whereType<Map>()
+                .map((a) => (a['name'] ?? '').toString().trim())
+                .where((s) => s.isNotEmpty)
+                .join(' / ');
+          }
+          if (artist.isEmpty) artist = '汽水音乐';
+          String cover = '';
+          final cm = track['url_cover'];
+          if (cm is Map) {
+            final urls = cm['urls'];
+            final uri = (cm['uri'] ?? '').toString();
+            if (urls is List && urls.isNotEmpty && uri.isNotEmpty) {
+              cover = '${urls.first}$uri';
+            } else if ((cm['url'] ?? '').toString().startsWith('http')) {
+              cover = cm['url'].toString();
+            }
+          }
+          compactBatch.add({
+            'id': tid,
+            'name': name,
+            'artist': artist,
+            'duration': (track['duration'] as num?)?.toInt() ?? 0,
+            'cover': cover,
+          });
+        }
+        for (final s in _parseQishuiCompactTracks(
+          compactBatch,
+          defaultQuality,
+        )) {
+          if (seen.add(s.id)) out.add(s);
+        }
+        final nextCur = (dec['next_cursor'] ?? '').toString().trim();
+        if (nextCur.isEmpty || nextCur == cursor) break;
+        if (dec['has_more'] == false) break;
+        cursor = nextCur;
+      } catch (_) {
+        break;
+      }
+    }
+    return out;
+  }
+
   static Future<List<SongInfo>> _fetchQishuiAuthenticatedPlaylist({
     required PlatformRemotePlaylist playlist,
     required PlatformAccountProfile profile,
     required AudioQuality defaultQuality,
     void Function(int loaded, int total)? onProgress,
   }) async {
+    // 本地喜欢回退歌单：直接从官方 media_collect_state + playable 缓存组装
+    if (playlist.id == _kQishuiLocalLikedPlaylistId) {
+      final local = await readQishuiLocalLibrary();
+      final list = local?['likedTracks'] as List? ?? const <dynamic>[];
+      final songs = _parseQishuiCompactTracks(list, defaultQuality);
+      onProgress?.call(songs.length, songs.length);
+      return songs;
+    }
+
+    // 1. 优先走免 Cookie 免签名的官方 playlist/detail 游标分页接口（支持数千首全量，避免分享预览仅 6 首截断）
+    if (RegExp(r'^\d{6,25}$').hasMatch(playlist.id.trim())) {
+      final fetched = await _fetchQishuiPlaylistDetailPaged(
+        playlist.id.trim(),
+        defaultQuality,
+      );
+      // 合并官方本地缓存 playlistOrderList 中已缓存的曲目（补齐部分仅本地可见曲目；Web 独立会话跳过防串号）
+      final merged = <SongInfo>[...fetched];
+      final seenIds = merged.map((e) => e.id).toSet();
+      final isWebSess = await isQishuiWebSession(
+        cookie: profile.cookie,
+        userId: profile.userId,
+      );
+      if (!isWebSess && Platform.isAndroid) {
+        try {
+          final local = await readQishuiLocalLibrary();
+          final pt = local?['playlistTracks'];
+          final rawLocal = pt is Map ? pt[playlist.id.trim()] : null;
+          if (rawLocal is List && rawLocal.isNotEmpty) {
+            final localSongs = _parseQishuiCompactTracks(
+              rawLocal,
+              defaultQuality,
+            );
+            for (final s in localSongs) {
+              if (seenIds.add(s.id)) merged.add(s);
+            }
+          }
+        } catch (_) {}
+      }
+      if (merged.isNotEmpty) {
+        onProgress?.call(merged.length, merged.length);
+        return merged;
+      }
+    }
+
+    // 2. 官方分享页 __loader 接口（免签名兜底，网页预览最多前 6 首）
+    if (RegExp(r'^\d{6,25}$').hasMatch(playlist.id.trim())) {
+      try {
+        final loaderUrl =
+            'https://music.douyin.com/qishui/share/playlist?playlist_id=${playlist.id.trim()}&__loader=playlist_page';
+        final loaderTxt = await _httpGetUtf8(
+          loaderUrl,
+          headers: const <String, String>{
+            'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+            'Accept': 'application/json, text/plain, */*',
+          },
+        );
+        final dec = jsonDecode(loaderTxt);
+        if (dec is Map && dec['medias'] is List) {
+          final parsed = PlatformPlaylistImporter.parseQishuiShareMedias(
+            dec,
+            defaultQuality: defaultQuality,
+          );
+          if (parsed.songs.isNotEmpty) {
+            onProgress?.call(parsed.songs.length, parsed.songs.length);
+            return parsed.songs;
+          }
+        }
+      } catch (_) {}
+
+      // 兼容少数需要从 HTML _ROUTER_DATA 兜底解析的歌单页
+      try {
+        final html = await _httpGetUtf8(
+          'https://music.douyin.com/qishui/share/playlist?playlist_id=${playlist.id.trim()}',
+          headers: const <String, String>{
+            'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+          },
+        );
+        final matches = RegExp(
+          r'<script[^>]*>([\s\S]*?_ROUTER_DATA\s*=[\s\S]*?)</script>',
+        ).allMatches(html).toList();
+        if (matches.isNotEmpty) {
+          final body = matches.first.group(1) ?? '';
+          final s = body.indexOf('{');
+          final e = body.lastIndexOf('}');
+          if (s >= 0 && e > s) {
+            final dec = jsonDecode(body.substring(s, e + 1));
+            if (dec is Map && dec['loaderData'] is Map) {
+              final ld = (dec['loaderData'] as Map)['playlist_page'];
+              if (ld is Map) {
+                final parsed = PlatformPlaylistImporter.parseQishuiShareMedias(
+                  ld,
+                  defaultQuality: defaultQuality,
+                );
+                if (parsed.songs.isNotEmpty) {
+                  onProgress?.call(parsed.songs.length, parsed.songs.length);
+                  return parsed.songs;
+                }
+              }
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    // 2. 回退原生鉴权接口（适用于个别原生网关在非 1000006 策略下放行的情况）
     final headers = _qishuiHeaders(profile.cookie);
     final out = <SongInfo>[];
     final seen = <String>{};

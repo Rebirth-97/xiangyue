@@ -72,6 +72,7 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
 
   late DiscoveryPlatform _platform;
   final ScrollController _platformScrollController = ScrollController();
+  late final ScrollController _mainScrollController;
   DiscoveryPlaybackSnapshot _playback = const DiscoveryPlaybackSnapshot();
   _HubSectionTab _sectionTab = _HubSectionTab.all;
   String _selectedPlaylistCategory = '全部';
@@ -93,6 +94,7 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
   void initState() {
     super.initState();
     _platform = widget.initialPlatform;
+    _mainScrollController = ScrollController()..addListener(_onMainScrollForGuess);
     _playback = widget.playbackStateListenable?.value ?? const DiscoveryPlaybackSnapshot();
     widget.playbackStateListenable?.addListener(_onPlaybackStateChanged);
     _loadPlatformBundle(_platform, forceRefresh: false);
@@ -123,10 +125,17 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
     }
   }
 
+  bool _guessRefreshLoading = false;
+  bool _loadingMoreGuess = false;
+  final Map<DiscoveryPlatform, List<DiscoveryTrackPreview>> _guessOverrideBatches = {};
+  final Map<DiscoveryPlatform, List<DiscoveryTrackPreview>> _guessExtraTracks = {};
+  final Map<DiscoveryPlatform, int> _guessPageCounter = {};
+
   @override
   void dispose() {
     widget.playbackStateListenable?.removeListener(_onPlaybackStateChanged);
     _platformScrollController.dispose();
+    _mainScrollController.dispose();
     super.dispose();
   }
 
@@ -207,15 +216,116 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
     _loadPlatformBundle(next, forceRefresh: false);
   }
 
-  void _cycleGuessBatch() {
+  List<DiscoveryTrackPreview> _currentGuessTracks(GuessYouLikeFeed feed) {
+    if (feed.batches.isEmpty) return const <DiscoveryTrackPreview>[];
+    final batchIndex = (_guessBatchByPlatform[_platform] ?? 0) % feed.batches.length;
+    final base = _guessOverrideBatches[_platform] ?? feed.batches[batchIndex];
+    final extra = _guessExtraTracks[_platform] ?? const <DiscoveryTrackPreview>[];
+    final seen = <String>{};
+    final out = <DiscoveryTrackPreview>[];
+    for (final t in [...base, ...extra]) {
+      final k = '${t.title.trim().toLowerCase()}|${t.artist.trim().toLowerCase()}';
+      if (seen.add(k)) out.add(t);
+    }
+    return out;
+  }
+
+  void _onMainScrollForGuess() {
+    if (_sectionTab != _HubSectionTab.guess || _loadingMoreGuess) return;
+    if (!_mainScrollController.hasClients) return;
+    final pos = _mainScrollController.position;
+    if (pos.pixels >= pos.maxScrollExtent - 320) {
+      _loadMoreGuessTracks();
+    }
+  }
+
+  Future<void> _cycleGuessBatch() async {
+    if (_guessRefreshLoading) return;
     HapticFeedback.lightImpact();
-    final batches = _bundle.guessYouLike.batches;
-    if (batches.isEmpty) return;
-    final cur = _guessBatchByPlatform[_platform] ?? 0;
     setState(() {
-      _guessBatchByPlatform[_platform] = (cur + 1) % batches.length;
+      _guessRefreshLoading = true;
       _refreshSpinTurns += 1.0;
     });
+    try {
+      final cur = _currentGuessTracks(_bundle.guessYouLike);
+      final excludeKeys = [
+        for (final t in cur) '${t.title.trim().toLowerCase()}|${t.artist.trim().toLowerCase()}',
+      ];
+      final nextPage = (_guessPageCounter[_platform] ?? 1) + 1;
+      final fresh = await DiscoveryRecommendationService.fetchGuessYouLikeTracks(
+        platform: _platform,
+        settings: widget.settings,
+        page: nextPage,
+        pageSize: 30,
+        recentlyPlayed: widget.recentlyPlayed,
+        favorites: widget.favorites,
+        excludeKeys: excludeKeys,
+      );
+      if (!mounted) return;
+      final batches = _bundle.guessYouLike.batches;
+      setState(() {
+        _guessPageCounter[_platform] = nextPage + 1;
+        _guessExtraTracks[_platform] = const <DiscoveryTrackPreview>[];
+        if (fresh.isNotEmpty) {
+          _guessOverrideBatches[_platform] = fresh;
+        }
+        if (batches.isNotEmpty) {
+          _guessBatchByPlatform[_platform] =
+              ((_guessBatchByPlatform[_platform] ?? 0) + 1) % batches.length;
+        }
+      });
+    } catch (_) {
+    } finally {
+      if (mounted) setState(() => _guessRefreshLoading = false);
+    }
+  }
+
+  Future<void> _loadMoreGuessTracks() async {
+    if (_loadingMoreGuess) return;
+    setState(() => _loadingMoreGuess = true);
+    try {
+      final cur = _currentGuessTracks(_bundle.guessYouLike);
+      final excludeKeys = [
+        for (final t in cur) '${t.title.trim().toLowerCase()}|${t.artist.trim().toLowerCase()}',
+      ];
+      final nextPage = _guessPageCounter[_platform] ?? 1;
+      final more = await DiscoveryRecommendationService.fetchGuessYouLikeTracks(
+        platform: _platform,
+        settings: widget.settings,
+        page: nextPage,
+        pageSize: 30,
+        recentlyPlayed: widget.recentlyPlayed,
+        favorites: widget.favorites,
+        excludeKeys: excludeKeys,
+      );
+      if (!mounted) return;
+      if (more.isNotEmpty) {
+        final feed = _bundle.guessYouLike;
+        final batchIndex = (_guessBatchByPlatform[_platform] ?? 0) %
+            (feed.batches.isEmpty ? 1 : feed.batches.length);
+        final base = _guessOverrideBatches[_platform] ??
+            (feed.batches.isEmpty ? const <DiscoveryTrackPreview>[] : feed.batches[batchIndex]);
+        final baseKeys = {
+          for (final t in base) '${t.title.trim().toLowerCase()}|${t.artist.trim().toLowerCase()}',
+        };
+        final prevExtra = _guessExtraTracks[_platform] ?? const <DiscoveryTrackPreview>[];
+        final seen = <String>{};
+        final nextExtra = <DiscoveryTrackPreview>[];
+        for (final t in [...prevExtra, ...more]) {
+          final k = '${t.title.trim().toLowerCase()}|${t.artist.trim().toLowerCase()}';
+          if (baseKeys.contains(k) || !seen.add(k)) continue;
+          nextExtra.add(t);
+        }
+        setState(() {
+          _guessExtraTracks[_platform] = nextExtra;
+          _guessPageCounter[_platform] = nextPage + 1;
+        });
+        _notifyPreview('「猜你喜欢」已追加至 ${base.length + nextExtra.length} 首，下滑到底可继续无限扩充');
+      }
+    } catch (_) {
+    } finally {
+      if (mounted) setState(() => _loadingMoreGuess = false);
+    }
   }
 
   void _openDetail(_DetailPreviewPayload payload) {
@@ -549,6 +659,7 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
 
     return ListView(
       key: ValueKey('rec_feed_${_platform.id}_${_sectionTab.name}'),
+      controller: _mainScrollController,
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
       physics: const BouncingScrollPhysics(),
       children: [
@@ -787,8 +898,7 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
   }
 
   Widget _buildGuessYouLikeCard(GuessYouLikeFeed feed, Color brandColor) {
-    final batchIndex = (_guessBatchByPlatform[_platform] ?? 0) % feed.batches.length;
-    final tracks = feed.batches[batchIndex];
+    final tracks = _currentGuessTracks(feed);
 
     return Container(
       padding: const EdgeInsets.all(14),
@@ -816,7 +926,7 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Text(
-                  '猜你喜欢 · ${feed.matchPercent}% 契合',
+                  '猜你喜欢${tracks.length}首',
                   style: TextStyle(
                     color: brandColor,
                     fontSize: 11,
@@ -839,7 +949,7 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
               ),
               InkWell(
                 borderRadius: BorderRadius.circular(999),
-                onTap: _cycleGuessBatch,
+                onTap: _guessRefreshLoading ? null : _cycleGuessBatch,
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                   child: Row(
@@ -853,7 +963,7 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
                       ),
                       const SizedBox(width: 3),
                       Text(
-                        '换一批',
+                        _guessRefreshLoading ? '刷新中…' : '换一批',
                         style: TextStyle(
                           color: brandColor,
                           fontSize: 11.5,
@@ -896,8 +1006,33 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
               t,
               brandColor,
               contextTracks: tracks,
-              queueTitle: feed.radarTitle,
+              queueTitle: '${feed.radarTitle}猜你喜欢',
             ),
+          ),
+          const SizedBox(height: 6),
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              onPressed: _loadingMoreGuess ? null : _loadMoreGuessTracks,
+              icon: Icon(
+                _loadingMoreGuess ? Icons.sync_rounded : Icons.all_inclusive_rounded,
+                size: 16,
+                color: brandColor,
+              ),
+              label: Text(
+                _loadingMoreGuess ? '正在加载同风格好歌…' : '继续加载更多（无限流 · 无上限）',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: brandColor,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '曲目数量无上限 · 下滑至底部自动续载 · 结合收藏与常听歌手精准匹配',
+            style: const TextStyle(color: _inkSecondary, fontSize: 10.5),
           ),
         ],
       ),

@@ -18,6 +18,91 @@ class PlatformAccountService {
   static bool supportsAccountLogin(String platformId) =>
       supportedAccountPlatforms.contains(platformId);
 
+  static Future<PlatformWebLoginResult> loginWithWebView(
+    ThirdPartyPlatform platform,
+  ) async {
+    return const PlatformWebLoginResult(
+      ok: false,
+      message: 'Web 端受浏览器跨域限制，请在 Android 手机端使用手机号/扫码登录',
+    );
+  }
+
+  static Future<KugouQrCodeSession> createKugouQrCode({
+    bool isLite = false,
+  }) async {
+    return const KugouQrCodeSession(
+      ok: false,
+      message: '请在 Android 手机端使用酷狗扫码登录',
+    );
+  }
+
+  static Future<KugouQrCheckResult> checkKugouQrCode(
+    String qrKey, {
+    bool isLite = false,
+    String dfid = '-',
+    String mid = '',
+  }) async {
+    return const KugouQrCheckResult(status: 0, message: 'Web 端不支持');
+  }
+
+  static Future<NetEaseSmsSendResult> sendNetEaseSmsCode(String mobile) async {
+    return const NetEaseSmsSendResult(
+      ok: false,
+      message: '请在 Android 手机端使用手机号验证码登录',
+    );
+  }
+
+  static Future<PlatformWebLoginResult> loginNetEaseWithSmsCode({
+    required String mobile,
+    required String code,
+    String extraStep = '',
+    String answer = '',
+  }) async {
+    return const PlatformWebLoginResult(
+      ok: false,
+      message: '请在 Android 手机端使用手机号验证码登录',
+    );
+  }
+
+  static Future<({bool ok, String message})> openNetEaseSmsUnlock({
+    required String smsNumber,
+    required String smsContent,
+  }) async {
+    return (ok: false, message: '上行短信跳转仅在 Android 端支持');
+  }
+
+  static Future<({bool ok, String message})> sendQqSmsCode(
+    String mobile,
+  ) async {
+    return (ok: false, message: '请在 Android 手机端使用手机号验证码登录');
+  }
+
+  static Future<PlatformWebLoginResult> loginQqWithSmsCode({
+    required String mobile,
+    required String code,
+  }) async {
+    return const PlatformWebLoginResult(
+      ok: false,
+      message: '请在 Android 手机端使用手机号验证码登录',
+    );
+  }
+
+  static Future<({bool ok, String message})> sendKuwoSmsCode(
+    String mobile,
+  ) async {
+    return (ok: false, message: '请在 Android 手机端使用手机号验证码登录');
+  }
+
+  static Future<PlatformWebLoginResult> loginKuwoWithSmsCode({
+    required String mobile,
+    required String code,
+  }) async {
+    return const PlatformWebLoginResult(
+      ok: false,
+      message: '请在 Android 手机端使用手机号验证码登录',
+    );
+  }
+
   static PlatformWebLoginResult buildManualMobileSession({
     required String platformId,
     required String rawCredential,
@@ -36,6 +121,44 @@ class PlatformAccountService {
       message: 'Root 一键获取移动端认证仅在 Android 手机端支持',
     );
   }
+
+  static Future<PlatformWebLoginResult> loginQishuiOfficial({
+    required String mode,
+    String phone = '',
+    int timeoutSeconds = 180,
+  }) async {
+    return const PlatformWebLoginResult(
+      ok: false,
+      message: '汽水官方协同登录仅支持 Android 手机端',
+    );
+  }
+
+  static Future<void> cancelQishuiOfficialLogin() async {}
+
+  static Future<({bool ok, String message})> sendQishuiSmsCode(
+    String mobile,
+  ) async {
+    return (ok: false, message: '汽水音乐手机号登录仅支持 Android 手机端');
+  }
+
+  static Future<PlatformWebLoginResult> loginQishuiWithSmsCode({
+    required String mobile,
+    required String code,
+  }) async {
+    return const PlatformWebLoginResult(
+      ok: false,
+      message: '汽水音乐手机号登录仅支持 Android 手机端',
+    );
+  }
+
+  static Future<bool> isQishuiWebSession({
+    required String cookie,
+    required String userId,
+  }) async => false;
+
+  static Future<String> getQishuiLunaInstallId() async => '';
+
+  static Future<Map<String, dynamic>?> readQishuiLocalLibrary() async => null;
 
   static Future<({bool ok, String message})> sendKugouSmsCode(
     String mobile, {

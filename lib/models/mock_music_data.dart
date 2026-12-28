@@ -1,22 +1,19 @@
 /// 歌词行模型
 class LyricLine {
-  const LyricLine({
-    required this.timestamp,
-    required this.text,
-  });
+  const LyricLine({required this.timestamp, required this.text});
 
   final Duration timestamp;
   final String text;
 
   Map<String, dynamic> toJson() => {
-        'ms': timestamp.inMilliseconds,
-        'text': text,
-      };
+    'ms': timestamp.inMilliseconds,
+    'text': text,
+  };
 
   factory LyricLine.fromJson(Map<String, dynamic> json) => LyricLine(
-        timestamp: Duration(milliseconds: (json['ms'] as num?)?.toInt() ?? 0),
-        text: (json['text'] as String?) ?? '',
-      );
+    timestamp: Duration(milliseconds: (json['ms'] as num?)?.toInt() ?? 0),
+    text: (json['text'] as String?) ?? '',
+  );
 }
 
 /// 音质枚举（对应本地无损分级与自定义音源 4 档标准）
@@ -26,7 +23,12 @@ enum AudioQuality {
   hq('HQ', 'HQ', '320k', '高品 320kbps'),
   standard('标准', 'SD', '128k', '标准 128kbps');
 
-  const AudioQuality(this.badgeLabel, this.iconCode, this.lxQualityCode, this.description);
+  const AudioQuality(
+    this.badgeLabel,
+    this.iconCode,
+    this.lxQualityCode,
+    this.description,
+  );
 
   final String badgeLabel;
   final String iconCode;
@@ -42,7 +44,7 @@ enum AudioQuality {
     for (final v in AudioQuality.values) {
       if (v.name == name) return v;
     }
-    return AudioQuality.hiRes;
+    return AudioQuality.standard;
   }
 }
 
@@ -114,7 +116,8 @@ class SongInfo {
   final String? audioSpecLabel;
 
   /// 是否为支持切换音质的第三方/在线平台歌曲（本地/NAS 固定格式文件返回 false）
-  bool get isSwitchableOnlineTrack => onlineSource != null && onlineSource!.isNotEmpty;
+  bool get isSwitchableOnlineTrack =>
+      onlineSource != null && onlineSource!.isNotEmpty;
 
   /// 在本地曲库歌单中是否尚未下载到本地磁盘（远程/NAS/平台曲库无需提示，仅本地曲库展示提示）
   bool get isUndownloadedForLocalLibrary {
@@ -122,7 +125,8 @@ class SongInfo {
       final u = fileUri?.trim() ?? '';
       return u.isEmpty || u.startsWith('http://') || u.startsWith('https://');
     }
-    final localSaved = onlineMeta?['downloadedLocalPath']?.toString().trim() ?? '';
+    final localSaved =
+        onlineMeta?['downloadedLocalPath']?.toString().trim() ?? '';
     return localSaved.isEmpty;
   }
 
@@ -164,22 +168,22 @@ class SongInfo {
   }
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        'title': title,
-        'artist': artist,
-        'quality': quality.name,
-        'durationMs': duration.inMilliseconds,
-        'initialPositionMs': initialPosition.inMilliseconds,
-        'lyrics': lyrics.map((l) => l.toJson()).toList(),
-        if (sourceId != null) 'sourceId': sourceId,
-        if (fileUri != null) 'fileUri': fileUri,
-        if (formatCode != null) 'formatCode': formatCode,
-        if (fileSizeBytes != null) 'fileSizeBytes': fileSizeBytes,
-        if (onlineSource != null) 'onlineSource': onlineSource,
-        if (onlineMeta != null) 'onlineMeta': onlineMeta,
-        if (coverUri != null) 'coverUri': coverUri,
-        if (audioSpecLabel != null) 'audioSpecLabel': audioSpecLabel,
-      };
+    'id': id,
+    'title': title,
+    'artist': artist,
+    'quality': quality.name,
+    'durationMs': duration.inMilliseconds,
+    'initialPositionMs': initialPosition.inMilliseconds,
+    'lyrics': lyrics.map((l) => l.toJson()).toList(),
+    if (sourceId != null) 'sourceId': sourceId,
+    if (fileUri != null) 'fileUri': fileUri,
+    if (formatCode != null) 'formatCode': formatCode,
+    if (fileSizeBytes != null) 'fileSizeBytes': fileSizeBytes,
+    if (onlineSource != null) 'onlineSource': onlineSource,
+    if (onlineMeta != null) 'onlineMeta': onlineMeta,
+    if (coverUri != null) 'coverUri': coverUri,
+    if (audioSpecLabel != null) 'audioSpecLabel': audioSpecLabel,
+  };
 
   factory SongInfo.fromJson(Map<String, dynamic> json) {
     final rawLyrics = json['lyrics'] as List<dynamic>? ?? const [];
@@ -189,8 +193,12 @@ class SongInfo {
       title: (json['title'] as String?) ?? '未知曲目',
       artist: (json['artist'] as String?) ?? '未知歌手',
       quality: AudioQuality.fromName(json['quality'] as String?),
-      duration: Duration(milliseconds: (json['durationMs'] as num?)?.toInt() ?? 0),
-      initialPosition: Duration(milliseconds: (json['initialPositionMs'] as num?)?.toInt() ?? 0),
+      duration: Duration(
+        milliseconds: (json['durationMs'] as num?)?.toInt() ?? 0,
+      ),
+      initialPosition: Duration(
+        milliseconds: (json['initialPositionMs'] as num?)?.toInt() ?? 0,
+      ),
       lyrics: rawLyrics
           .whereType<Map<String, dynamic>>()
           .map(LyricLine.fromJson)
@@ -225,18 +233,54 @@ class MockMusicData {
         LyricLine(timestamp: Duration(seconds: 26), text: '露珠在窗台折射柔和光线'),
         LyricLine(timestamp: Duration(seconds: 40), text: '戴上耳机隔绝喧嚣的街巷'),
         LyricLine(timestamp: Duration(seconds: 56), text: '云朵在远方慢慢舒展翅膀'),
-        LyricLine(timestamp: Duration(minutes: 1, seconds: 10), text: '穿过斑驳树影洒落在肩上'),
-        LyricLine(timestamp: Duration(minutes: 1, seconds: 24), text: '呼吸着空气里青草的芬芳'),
-        LyricLine(timestamp: Duration(minutes: 1, seconds: 38), text: '听风轻拂过树梢，带着清晨的微光'),
-        LyricLine(timestamp: Duration(minutes: 1, seconds: 48), text: '这一刻世界很静，只有旋律在流淌'),
-        LyricLine(timestamp: Duration(minutes: 2, seconds: 2), text: '气泡载着心事飘向晴朗的天窗'),
-        LyricLine(timestamp: Duration(minutes: 2, seconds: 16), text: '每个音符都在光影里轻轻晃荡'),
-        LyricLine(timestamp: Duration(minutes: 2, seconds: 32), text: '把疲惫都留在昨夜未眠的月光'),
-        LyricLine(timestamp: Duration(minutes: 2, seconds: 48), text: '此刻只需闭上眼感受心跳节拍'),
-        LyricLine(timestamp: Duration(minutes: 3, seconds: 5), text: '海风吹散云雾露出盛夏的晴空'),
-        LyricLine(timestamp: Duration(minutes: 3, seconds: 22), text: '温柔的旋律陪我走过漫长白昼'),
-        LyricLine(timestamp: Duration(minutes: 3, seconds: 40), text: '听风轻拂过树梢，带着清晨的微光'),
-        LyricLine(timestamp: Duration(minutes: 3, seconds: 56), text: '愿这首歌永远停在最美的时光'),
+        LyricLine(
+          timestamp: Duration(minutes: 1, seconds: 10),
+          text: '穿过斑驳树影洒落在肩上',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 1, seconds: 24),
+          text: '呼吸着空气里青草的芬芳',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 1, seconds: 38),
+          text: '听风轻拂过树梢，带着清晨的微光',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 1, seconds: 48),
+          text: '这一刻世界很静，只有旋律在流淌',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 2, seconds: 2),
+          text: '气泡载着心事飘向晴朗的天窗',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 2, seconds: 16),
+          text: '每个音符都在光影里轻轻晃荡',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 2, seconds: 32),
+          text: '把疲惫都留在昨夜未眠的月光',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 2, seconds: 48),
+          text: '此刻只需闭上眼感受心跳节拍',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 3, seconds: 5),
+          text: '海风吹散云雾露出盛夏的晴空',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 3, seconds: 22),
+          text: '温柔的旋律陪我走过漫长白昼',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 3, seconds: 40),
+          text: '听风轻拂过树梢，带着清晨的微光',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 3, seconds: 56),
+          text: '愿这首歌永远停在最美的时光',
+        ),
       ],
     ),
     SongInfo(
@@ -252,16 +296,46 @@ class MockMusicData {
         LyricLine(timestamp: Duration(seconds: 24), text: '阳光在水面跳跃成碎金点点'),
         LyricLine(timestamp: Duration(seconds: 36), text: '云影在远方海面轻轻停驻'),
         LyricLine(timestamp: Duration(seconds: 48), text: '透明气泡升起在云端漫游'),
-        LyricLine(timestamp: Duration(minutes: 1, seconds: 2), text: '带走所有未曾说出口的温柔'),
-        LyricLine(timestamp: Duration(minutes: 1, seconds: 16), text: '耳机里的和弦像海浪般轻柔'),
-        LyricLine(timestamp: Duration(minutes: 1, seconds: 30), text: '时间慢下来停留在这一秒钟'),
-        LyricLine(timestamp: Duration(minutes: 1, seconds: 44), text: '微风拂过指尖唤醒沉睡的梦'),
-        LyricLine(timestamp: Duration(minutes: 1, seconds: 58), text: '在湛蓝天际写下夏日的回响'),
-        LyricLine(timestamp: Duration(minutes: 2, seconds: 14), text: '白色浪花卷起一路清凉微风'),
-        LyricLine(timestamp: Duration(minutes: 2, seconds: 30), text: '把每个瞬间折成发光的纸船'),
-        LyricLine(timestamp: Duration(minutes: 2, seconds: 46), text: '沿着日光漂向遥远的灯塔旁'),
-        LyricLine(timestamp: Duration(minutes: 3, seconds: 2), text: '此刻心跳和海浪同频共振着'),
-        LyricLine(timestamp: Duration(minutes: 3, seconds: 20), text: '直到星光点亮远方整片海洋'),
+        LyricLine(
+          timestamp: Duration(minutes: 1, seconds: 2),
+          text: '带走所有未曾说出口的温柔',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 1, seconds: 16),
+          text: '耳机里的和弦像海浪般轻柔',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 1, seconds: 30),
+          text: '时间慢下来停留在这一秒钟',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 1, seconds: 44),
+          text: '微风拂过指尖唤醒沉睡的梦',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 1, seconds: 58),
+          text: '在湛蓝天际写下夏日的回响',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 2, seconds: 14),
+          text: '白色浪花卷起一路清凉微风',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 2, seconds: 30),
+          text: '把每个瞬间折成发光的纸船',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 2, seconds: 46),
+          text: '沿着日光漂向遥远的灯塔旁',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 3, seconds: 2),
+          text: '此刻心跳和海浪同频共振着',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 3, seconds: 20),
+          text: '直到星光点亮远方整片海洋',
+        ),
       ],
     ),
     SongInfo(
@@ -277,16 +351,46 @@ class MockMusicData {
         LyricLine(timestamp: Duration(seconds: 28), text: '白色云层透出温暖的鹅黄'),
         LyricLine(timestamp: Duration(seconds: 42), text: '把思绪调成最舒缓的频道'),
         LyricLine(timestamp: Duration(seconds: 56), text: '远处街道还未醒来的宁静'),
-        LyricLine(timestamp: Duration(minutes: 1, seconds: 8), text: '让清澈的琴声在耳畔环绕'),
-        LyricLine(timestamp: Duration(minutes: 1, seconds: 22), text: '不需要言语也能听懂心跳'),
-        LyricLine(timestamp: Duration(minutes: 1, seconds: 36), text: '所有美好都在此刻静静停靠'),
-        LyricLine(timestamp: Duration(minutes: 1, seconds: 52), text: '沿着光的方向继续轻声歌唱'),
-        LyricLine(timestamp: Duration(minutes: 2, seconds: 8), text: '微风穿过树叶奏响轻快节拍'),
-        LyricLine(timestamp: Duration(minutes: 2, seconds: 24), text: '露水折射出七彩透明的光环'),
-        LyricLine(timestamp: Duration(minutes: 2, seconds: 40), text: '每段旋律都像温柔的晴朗约定'),
-        LyricLine(timestamp: Duration(minutes: 2, seconds: 58), text: '陪我把漫长旅途走成一首诗'),
-        LyricLine(timestamp: Duration(minutes: 3, seconds: 16), text: '让每一次聆听都充满晴朗力量'),
-        LyricLine(timestamp: Duration(minutes: 3, seconds: 36), text: '在晨光里慢慢收藏整季温柔'),
+        LyricLine(
+          timestamp: Duration(minutes: 1, seconds: 8),
+          text: '让清澈的琴声在耳畔环绕',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 1, seconds: 22),
+          text: '不需要言语也能听懂心跳',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 1, seconds: 36),
+          text: '所有美好都在此刻静静停靠',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 1, seconds: 52),
+          text: '沿着光的方向继续轻声歌唱',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 2, seconds: 8),
+          text: '微风穿过树叶奏响轻快节拍',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 2, seconds: 24),
+          text: '露水折射出七彩透明的光环',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 2, seconds: 40),
+          text: '每段旋律都像温柔的晴朗约定',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 2, seconds: 58),
+          text: '陪我把漫长旅途走成一首诗',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 3, seconds: 16),
+          text: '让每一次聆听都充满晴朗力量',
+        ),
+        LyricLine(
+          timestamp: Duration(minutes: 3, seconds: 36),
+          text: '在晨光里慢慢收藏整季温柔',
+        ),
       ],
     ),
   ];

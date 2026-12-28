@@ -1,0 +1,3 @@
+-keep class com.aegis.sdk.** { *; }
+-keep class com.xiangyue.daoyan.music.NetEaseOfficialLogin$AegisKeyCallback { *; }
+-keepclasseswithmembernames class * { native <methods>; }
