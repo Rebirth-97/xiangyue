@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.util.Base64
 import android.util.Size
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
@@ -34,6 +35,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class MainActivity : FlutterActivity() {
+
     private val channelName = "com.xiangyue.music/js_runtime"
     private val localMediaChannelName = "com.xiangyue.music/local_media"
     private val mediaNotificationChannelName = "com.xiangyue.music/media_notification"
@@ -201,6 +203,44 @@ class MainActivity : FlutterActivity() {
                 "openExternalUrl" -> {
                     val url = call.argument<String>("url") ?: ""
                     result.success(openExternalUrlInternal(url))
+                }
+                "clearPlatformCookies" -> {
+                    try {
+                        val cm = android.webkit.CookieManager.getInstance()
+                        cm.removeAllCookies { cm.flush() }
+                        result.success(true)
+                    } catch (_: Exception) {
+                        result.success(false)
+                    }
+                }
+                "saveImageToGallery" -> {
+                    val bytes = call.argument<ByteArray>("bytes")
+                    val fileName = call.argument<String>("fileName") ?: "xiangyue_qr.png"
+                    if (bytes == null || bytes.isEmpty()) {
+                        result.success(JSONObject().put("ok", false).put("error", "图片数据为空").toString())
+                    } else {
+                        Thread {
+                            val payload = saveImageToGalleryInternal(bytes, fileName)
+                            mainHandler.post { result.success(payload) }
+                        }.start()
+                    }
+                }
+                "extractMobileAppAuthWithRoot" -> {
+                    val platformId = call.argument<String>("platformId") ?: ""
+                    val preferLite = call.argument<Boolean>("preferLite") ?: false
+                    if (platformId == "qishui") {
+                        result.success(
+                            JSONObject()
+                                .put("ok", false)
+                                .put("error", "汽水音乐当前仅支持通过右上角「导入曲库」的歌单分享链接解析导入")
+                                .toString()
+                        )
+                    } else {
+                        Thread {
+                            val payload = extractMobileAppAuthWithRootInternal(platformId, preferLite)
+                            mainHandler.post { result.success(payload) }
+                        }.start()
+                    }
                 }
                 else -> result.notImplemented()
             }
@@ -1195,6 +1235,39 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun saveImageToGalleryInternal(bytes: ByteArray, fileName: String): String {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                    put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/png")
+                    put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "Pictures/XiangYue")
+                    put(android.provider.MediaStore.Images.Media.IS_PENDING, 1)
+                }
+                val resolver = contentResolver
+                val uri = resolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: return JSONObject().put("ok", false).put("error", "无法创建相册图片条目").toString()
+                resolver.openOutputStream(uri)?.use { it.write(bytes) }
+                values.clear()
+                values.put(android.provider.MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                JSONObject().put("ok", true).put("message", "已保存到相册 Pictures/XiangYue/$fileName").toString()
+            } else {
+                val dir = File(
+                    android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_PICTURES),
+                    "XiangYue"
+                )
+                if (!dir.exists()) dir.mkdirs()
+                val outFile = File(dir, fileName)
+                FileOutputStream(outFile).use { it.write(bytes) }
+                android.media.MediaScannerConnection.scanFile(this, arrayOf(outFile.absolutePath), arrayOf("image/png"), null)
+                JSONObject().put("ok", true).put("message", "已保存到相册 ${outFile.absolutePath}").toString()
+            }
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("error", e.message ?: "保存相册失败").toString()
+        }
+    }
+
     private fun openExternalUrlInternal(url: String): Boolean {
         return try {
             if (url.isBlank()) return false
@@ -1206,5 +1279,602 @@ class MainActivity : FlutterActivity() {
         } catch (_: Exception) {
             false
         }
+    }
+
+    private fun runSuScriptWithArgs(suCmd: List<String>, script: String, timeoutSec: Long = 12L): Pair<Int, String> {
+        return try {
+            val proc = ProcessBuilder(suCmd)
+                .redirectErrorStream(true)
+                .start()
+            proc.outputStream.bufferedWriter(Charsets.UTF_8).use { writer ->
+                writer.write("export PATH=/system/bin:/system/xbin:/vendor/bin:/data/adb/ksu/bin:\$PATH\n")
+                writer.write(script)
+                writer.write("\nexit\n")
+                writer.flush()
+            }
+            val outputBuf = StringBuilder()
+            val readerThread = Thread {
+                try {
+                    proc.inputStream.bufferedReader(Charsets.UTF_8).use { br ->
+                        val ch = CharArray(4096)
+                        while (true) {
+                            val n = br.read(ch)
+                            if (n < 0) break
+                            if (outputBuf.length < 131072) {
+                                outputBuf.append(ch, 0, n)
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+            readerThread.start()
+            val finished = proc.waitFor(timeoutSec, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                return Pair(-1, "TIMEOUT")
+            }
+            readerThread.join(1000L)
+            Pair(proc.exitValue(), outputBuf.toString())
+        } catch (e: Exception) {
+            Pair(-2, e.message ?: "SU_UNAVAILABLE")
+        }
+    }
+
+    /// 自动使用 su -M (--mount-master) 进入全局挂载命名空间，无视 Android 应用隔离与系统权限限制
+    private fun runSuScript(script: String, timeoutSec: Long = 14L): Pair<Int, String> {
+        val candidates = listOf(
+            listOf("su", "-M"),
+            listOf("su", "--mount-master"),
+            listOf("su")
+        )
+        var lastResult = Pair(-2, "SU_UNAVAILABLE")
+        for (cmd in candidates) {
+            val res = runSuScriptWithArgs(cmd, script, timeoutSec)
+            lastResult = res
+            if (res.second.contains("uid=0")) {
+                return res
+            }
+        }
+        return lastResult
+    }
+
+    private fun extractMobileAppAuthWithRootInternal(platformId: String, preferLite: Boolean): String {
+        return when (platformId) {
+            "kugou" -> extractKugouAuthWithRoot()
+            "netease" -> extractNetEaseAuthWithRoot()
+            "qqmusic" -> extractQqMusicAuthWithRoot()
+            "kuwo" -> extractKuwoAuthWithRoot()
+            "qishui" -> extractQishuiAuthWithRoot()
+            else -> JSONObject()
+                .put("ok", false)
+                .put("error", "当前平台暂未适配 Root 自动提取，请直接在下方粘贴移动端 App 认证信息")
+                .toString()
+        }
+    }
+
+    private fun extractKugouAuthWithRoot(): String {
+        // 酷狗仅保留标准版 com.kugou.android（appid=1005），通过全局挂载命名空间直读 /data/user/0 与 /data/data
+        val pkg = "com.kugou.android"
+        val script = """
+            id
+            FOUND_DIR=""
+            for base in /data/user/0 /data/data /data/mirror/data_ce/null/0; do
+              if [ -d "${'$'}base/$pkg" ]; then
+                FOUND_DIR="${'$'}base/$pkg"
+                echo "FOUND_PKG=$pkg"
+                echo "FOUND_DIR=${'$'}FOUND_DIR"
+                break
+              fi
+            done
+            if [ -n "${'$'}FOUND_DIR" ]; then
+              dir="${'$'}FOUND_DIR/cache/.cronet/disk_cache"
+              if [ -d "${'$'}dir" ]; then
+                for f in ${'$'}(ls -t "${'$'}dir"/*_0 2>/dev/null | head -n 120); do
+                  if grep -a -q "token=" "${'$'}f" 2>/dev/null; then
+                    line=${'$'}(head -c 3072 "${'$'}f" 2>/dev/null | tr '\0' '\n' | grep -a -E "kugou\.com.*token=" | head -n 1)
+                    if [ -n "${'$'}line" ]; then
+                      echo "CRONET_PKG=$pkg"
+                      echo "CRONET_URL=${'$'}line"
+                    fi
+                  fi
+                done
+              fi
+              if [ -f "${'$'}FOUND_DIR/shared_prefs/LOGINUSERSINFO.xml" ]; then
+                echo "LOGIN_XML_START=$pkg"
+                cat "${'$'}FOUND_DIR/shared_prefs/LOGINUSERSINFO.xml" 2>/dev/null
+                echo "LOGIN_XML_END"
+              fi
+            fi
+        """.trimIndent()
+
+        val (exitCode, out) = runSuScript(script, 14L)
+        if (exitCode == -2 || (!out.contains("uid=0") && exitCode != 0)) {
+            return JSONObject()
+                .put("ok", false)
+                .put("error", "未获取到 Root 权限（请在 KernelSU / Magisk 中允许《享乐》获取超级用户权限后重试）")
+                .toString()
+        }
+
+        val foundPkgs = mutableSetOf<String>()
+        var currentPkg = pkg
+        val urlRegex = Regex("""https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+""")
+        val cleanTokenRegex = Regex("""^[A-Za-z0-9_-]+""")
+
+        for (rawLine in out.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.startsWith("FOUND_PKG=")) {
+                foundPkgs.add(line.removePrefix("FOUND_PKG=").trim())
+                continue
+            }
+            if (line.startsWith("CRONET_PKG=")) {
+                currentPkg = line.removePrefix("CRONET_PKG=").trim()
+                continue
+            }
+            if (line.startsWith("CRONET_URL=")) {
+                val rawUrl = line.removePrefix("CRONET_URL=").trim()
+                val matchedUrl = urlRegex.find(rawUrl)?.value ?: continue
+                val uri = try { Uri.parse(matchedUrl) } catch (_: Exception) { null } ?: continue
+                val uidRaw = (uri.getQueryParameter("userid") ?: uri.getQueryParameter("kugouId") ?: "").trim()
+                val uid = Regex("""^\d+""").find(uidRaw)?.value ?: ""
+                val tkRaw = (uri.getQueryParameter("token") ?: "").trim()
+                val tk = cleanTokenRegex.find(tkRaw)?.value ?: ""
+                if (uid.isEmpty() || uid == "0" || tk.length < 16) continue
+
+                val dfidRaw = (uri.getQueryParameter("dfid") ?: "").trim()
+                val dfid = cleanTokenRegex.find(dfidRaw)?.value ?: "-"
+                val midRaw = (uri.getQueryParameter("mid") ?: "").trim()
+                val mid = cleanTokenRegex.find(midRaw)?.value ?: ""
+                val appidRaw = (uri.getQueryParameter("appid") ?: "").trim()
+                val appid = Regex("""^\d+""").find(appidRaw)?.value ?: "1005"
+                val verRaw = (uri.getQueryParameter("clientver") ?: "").trim()
+                val clientVer = Regex("""^\d+""").find(verRaw)?.value ?: "22009"
+
+                return JSONObject()
+                    .put("ok", true)
+                    .put("package", currentPkg)
+                    .put("userid", uid)
+                    .put("token", tk)
+                    .put("dfid", dfid)
+                    .put("mid", mid)
+                    .put("appid", appid)
+                    .put("clientver", clientVer)
+                    .put("message", "已通过 Root 从本机酷狗标准版提取移动端认证（UID $uid · appid=$appid）")
+                    .toString()
+            }
+        }
+
+        if (foundPkgs.isEmpty()) {
+            return JSONObject()
+                .put("ok", false)
+                .put("error", "未在 /data/user/0 或 /data/data 中检测到酷狗音乐标准版（com.kugou.android），请确认已安装标准版并授予全局 Root 权限")
+                .toString()
+        }
+
+        val uidMatch = Regex("""uid"\s+value="(\d+)"""").find(out)
+        val detectedUid = uidMatch?.groupValues?.getOrNull(1) ?: ""
+        val hint = if (detectedUid.isNotEmpty() && detectedUid != "0") {
+            "检测到本机酷狗标准版已登录（UID $detectedUid），但本地网络缓存中暂无带 Token 的请求记录。请先打开酷狗 App 点一下「我的」页面刷新后再回来点「Root 一键获取」。"
+        } else {
+            "已检测到酷狗标准版，但未找到有效的登录态缓存。请确认酷狗 App 已登录并刷新一次「我的」页面后再试。"
+        }
+        return JSONObject()
+            .put("ok", false)
+            .put("error", hint)
+            .toString()
+    }
+
+    /// 读取本机网易云音乐进程内的官方设备身份：反作弊 token（x-antiCheatToken）+ 官方 x-deviceId。
+    private fun extractNetEaseAuthWithRoot(): String {
+        val pkg = "com.netease.cloudmusic"
+        val script = """
+            id
+            FOUND_DIR=""
+            for base in /data/user/0 /data/data /data/mirror/data_ce/null/0; do
+              if [ -d "${'$'}base/$pkg" ]; then
+                FOUND_DIR="${'$'}base/$pkg"
+                echo "FOUND_PKG=$pkg"
+                break
+              fi
+            done
+            if [ -n "${'$'}FOUND_DIR" ]; then
+              mmkv="${'$'}FOUND_DIR/files/mmkv/cm_cookie_storage"
+              if [ -f "${'$'}mmkv" ]; then
+                echo "MMKV_FOUND=1"
+                tr '\0' '\n' < "${'$'}mmkv" 2>/dev/null | grep -a -E '"name":"(MUSIC_U|__csrf)"'
+              fi
+            fi
+        """.trimIndent()
+
+        val (exitCode, out) = runSuScript(script, 12L)
+        if (exitCode == -2 || (!out.contains("uid=0") && exitCode != 0)) {
+            return JSONObject()
+                .put("ok", false)
+                .put("error", "未获取到 Root 权限（请在 KernelSU / Magisk 中允许《享乐》获取超级用户权限后重试）")
+                .toString()
+        }
+        if (!out.contains("FOUND_PKG=$pkg")) {
+            return JSONObject()
+                .put("ok", false)
+                .put("error", "未检测到已安装的网易云音乐 App（$pkg）")
+                .toString()
+        }
+
+        // MMKV 为追加写入，同 key 取最后一次出现的最新值
+        val musicUList = Regex(""""name"\s*:\s*"MUSIC_U"[^\{\}]*?"value"\s*:\s*"([^"]{32,1200})"""")
+            .findAll(out)
+            .map { it.groupValues[1].trim() }
+            .filter { it.length >= 32 }
+            .toList()
+        val bestMusicU = musicUList.lastOrNull() ?: ""
+        if (bestMusicU.isEmpty()) {
+            return JSONObject()
+                .put("ok", false)
+                .put("error", "已检测到网易云音乐 App，但未在 cm_cookie_storage 中找到有效的 MUSIC_U。请先打开网易云 App 确认已登录并刷新「我的」页面后再试。")
+                .toString()
+        }
+        val csrfList = Regex(""""name"\s*:\s*"__csrf"[^\{\}]*?"value"\s*:\s*"([0-9A-Za-z]{16,64})"""")
+            .findAll(out)
+            .map { it.groupValues[1].trim() }
+            .toList()
+        val csrf = csrfList.lastOrNull() ?: ""
+        val cookie = buildString {
+            append("MUSIC_U=").append(bestMusicU)
+            if (csrf.isNotEmpty()) append("; __csrf=").append(csrf)
+            append("; os=android; appver=9.6.48; versioncode=9006048; osver=16; channel=xiaomi")
+        }
+        return JSONObject()
+            .put("ok", true)
+            .put("package", pkg)
+            .put("token", bestMusicU)
+            .put("cookie", cookie)
+            .put("message", "已通过 Root 从本机网易云音乐提取移动端 MUSIC_U 认证")
+            .toString()
+    }
+
+    private fun extractQqMusicAuthWithRoot(): String {
+        val pkg = "com.tencent.qqmusic"
+        val script = """
+            id
+            FOUND_DIR=""
+            for base in /data/user/0 /data/data /data/mirror/data_ce/null/0; do
+              if [ -d "${'$'}base/$pkg" ]; then
+                FOUND_DIR="${'$'}base/$pkg"
+                echo "FOUND_PKG=$pkg"
+                break
+              fi
+            done
+            if [ -n "${'$'}FOUND_DIR" ]; then
+              mmkv="${'$'}FOUND_DIR/files/mmkv/UserPreference"
+              if [ -f "${'$'}mmkv" ]; then
+                echo "MMKV_B64_BEGIN"
+                base64 "${'$'}mmkv" 2>/dev/null
+                echo "MMKV_B64_END"
+              fi
+            fi
+        """.trimIndent()
+
+        val (exitCode, out) = runSuScript(script, 12L)
+        if (exitCode == -2 || (!out.contains("uid=0") && exitCode != 0)) {
+            return JSONObject()
+                .put("ok", false)
+                .put("error", "未获取到 Root 权限（请在 KernelSU / Magisk 中允许《享乐》获取超级用户权限后重试）")
+                .toString()
+        }
+        if (!out.contains("FOUND_PKG=$pkg")) {
+            return JSONObject()
+                .put("ok", false)
+                .put("error", "未检测到已安装的 QQ 音乐 App（$pkg）")
+                .toString()
+        }
+
+        // 通过 base64 原样取回 MMKV 二进制，避免 toybox tr -cd '[:print:]' 语法差异把字节滤光；
+        // 再以 ISO-8859-1 做 1:1 字节映射解析，保证偏移与正则边界准确。
+        val b64Begin = out.indexOf("MMKV_B64_BEGIN")
+        val b64End = out.indexOf("MMKV_B64_END")
+        val b64Text = if (b64Begin >= 0 && b64End > b64Begin) {
+            out.substring(b64Begin + "MMKV_B64_BEGIN".length, b64End)
+                .replace(Regex("""\s+"""), "")
+        } else ""
+        val mmkvText = if (b64Text.isNotEmpty()) {
+            try {
+                String(Base64.decode(b64Text, Base64.DEFAULT), Charsets.ISO_8859_1)
+            } catch (_: Exception) {
+                ""
+            }
+        } else ""
+
+        // MMKV 为追加写入：同一 key 条目就近配对后面的 token（不超过下一个 key 条目起始位置），取最后一组完整配对。
+        val uinRegex = Regex("""KEY_(?:OPEN_SDK_)?MUSIC_(?:KEY|ID)(\d{5,15})@QMusicSPMMKV""")
+        val tokenRegex = Regex("""Q_H_L_[A-Za-z0-9_-]{40,260}""")
+        val uinMatches = uinRegex.findAll(mmkvText).toList()
+        val tokenMatches = tokenRegex.findAll(mmkvText).toList()
+        val pairs = mutableListOf<Pair<String, String>>()
+        for (i in uinMatches.indices) {
+            val uMatch = uinMatches[i]
+            val uinVal = uMatch.groupValues[1].trim()
+            if (uinVal.length < 5 || uinVal == "0") continue
+            val startAfter = uMatch.range.last + 1
+            val nextUinStart = uinMatches.getOrNull(i + 1)?.range?.first ?: (startAfter + 8192)
+            val limit = minOf(nextUinStart, startAfter + 8192)
+            val tokMatch = tokenMatches.firstOrNull { it.range.first in startAfter until limit }
+            if (tokMatch != null) {
+                pairs.add(uinVal to tokMatch.value)
+            }
+        }
+        val lastPair = pairs.lastOrNull()
+        val uin = lastPair?.first
+            ?: uinMatches.lastOrNull { it.groupValues[1] != "0" }?.groupValues?.get(1)?.trim().orEmpty()
+        val qmKeyst = lastPair?.second ?: tokenMatches.lastOrNull()?.value.orEmpty()
+
+        if (uin.isEmpty() || qmKeyst.isEmpty()) {
+            return JSONObject()
+                .put("ok", false)
+                .put("error", "已检测到 QQ 音乐 App，但未在 UserPreference 中找到完整的 uin 与 Q_H_L_ 密钥。请先打开 QQ 音乐 App 确认已登录并刷新「我的」页面后再试。")
+                .toString()
+        }
+        val cookie = "uin=$uin; qm_keyst=$qmKeyst; qqmusic_key=$qmKeyst"
+        return JSONObject()
+            .put("ok", true)
+            .put("package", pkg)
+            .put("userid", uin)
+            .put("token", qmKeyst)
+            .put("cookie", cookie)
+            .put("message", "已通过 Root 从本机 QQ 音乐提取移动端认证（UIN $uin）")
+            .toString()
+    }
+
+    private fun extractKuwoAuthWithRoot(): String {
+        val pkg = "cn.kuwo.player"
+        val script = """
+            id
+            FOUND_DIR=""
+            for base in /data/user/0 /data/data /data/mirror/data_ce/null/0; do
+              if [ -d "${'$'}base/$pkg" ]; then
+                FOUND_DIR="${'$'}base/$pkg"
+                echo "FOUND_PKG=$pkg"
+                break
+              fi
+            done
+            if [ -n "${'$'}FOUND_DIR" ]; then
+              mmkv="${'$'}FOUND_DIR/files/mmkv/cn.kuwo.player.mmkv.defaultconfig"
+              if [ -f "${'$'}mmkv" ]; then
+                echo "MMKV_FOUND=1"
+                strings "${'$'}mmkv" 2>/dev/null | grep -a -E -A 2 "#(current_login_uid|current_login_sid|login_uid|login_sid|login_nickname)$"
+              fi
+            fi
+        """.trimIndent()
+
+        val (exitCode, out) = runSuScript(script, 12L)
+        if (exitCode == -2 || (!out.contains("uid=0") && exitCode != 0)) {
+            return JSONObject()
+                .put("ok", false)
+                .put("error", "未获取到 Root 权限（请在 KernelSU / Magisk 中允许《享乐》获取超级用户权限后重试）")
+                .toString()
+        }
+        if (!out.contains("FOUND_PKG=$pkg")) {
+            return JSONObject()
+                .put("ok", false)
+                .put("error", "未检测到已安装的酷我音乐 App（$pkg）")
+                .toString()
+        }
+
+        val lines = out.lines().map { it.trim() }
+        var uid = ""
+        var sid = ""
+        var nick = ""
+        for (i in lines.indices) {
+            val l = lines[i]
+            val next = if (i + 1 < lines.size) lines[i + 1].trim() else ""
+            if (next.isEmpty() || next == "--" || next.startsWith("#")) continue
+            when {
+                l.endsWith("#current_login_uid") || l.endsWith("#login_uid") -> {
+                    val m = Regex("""(\d{5,15})""").find(next)?.groupValues?.getOrNull(1)
+                    if (!m.isNullOrEmpty() && m != "0") uid = m
+                }
+                l.endsWith("#current_login_sid") || l.endsWith("#login_sid") -> {
+                    val m = Regex("""([A-Za-z0-9_-]{6,64})""").find(next)?.groupValues?.getOrNull(1)
+                    if (!m.isNullOrEmpty() && m != "0") sid = m
+                }
+                l.endsWith("#login_nickname") -> {
+                    if (next.length <= 64) nick = next
+                }
+            }
+        }
+
+        if (uid.isEmpty() || sid.isEmpty()) {
+            return JSONObject()
+                .put("ok", false)
+                .put("error", "已检测到酷我音乐 App，但未在 defaultconfig 中找到有效的 login_uid / login_sid。请先打开酷我 App 确认已登录并刷新「我的」页面后再试。")
+                .toString()
+        }
+        val cookie = buildString {
+            append("uid=").append(uid)
+            append("; sid=").append(sid)
+            append("; loginUid=").append(uid)
+            append("; loginSid=").append(sid)
+            append("; websid=").append(sid)
+            if (nick.isNotEmpty()) append("; nickname=").append(nick)
+        }
+        return JSONObject()
+            .put("ok", true)
+            .put("package", pkg)
+            .put("userid", uid)
+            .put("token", sid)
+            .put("nickname", nick)
+            .put("cookie", cookie)
+            .put("message", "已通过 Root 从本机酷我音乐提取移动端认证（UID $uid）")
+            .toString()
+    }
+
+    /// 通过 Root 读取本机官方汽水音乐（com.luna.music）的登录会话 Cookie、账号 UID、昵称与 X-Tt-Token。
+    /// cookieStore.xml 存的是 hex 编码的 Java 序列化 HttpCookie（TC_STRING 序列依次为 [name, value, domain, path]）。
+    private fun extractQishuiAuthWithRoot(): String {
+        val pkg = "com.luna.music"
+        val script = """
+            id
+            FOUND_DIR=""
+            for base in /data/user/0 /data/data /data/mirror/data_ce/null/0; do
+              if [ -d "${'$'}base/$pkg" ]; then
+                FOUND_DIR="${'$'}base/$pkg"
+                echo "FOUND_PKG=$pkg"
+                break
+              fi
+            done
+            if [ -n "${'$'}FOUND_DIR" ]; then
+              SP="${'$'}FOUND_DIR/shared_prefs"
+              echo "===COOKIE_XML==="
+              if [ -f "${'$'}SP/cookieStore.xml" ]; then cat "${'$'}SP/cookieStore.xml"; fi
+              echo "===CSRF_XML==="
+              if [ -f "${'$'}SP/CsrfTokenManager_sp.xml" ]; then cat "${'$'}SP/CsrfTokenManager_sp.xml"; fi
+              echo "===LOCAL_USER==="
+              if [ -f "${'$'}SP/local_user.xml" ]; then cat "${'$'}SP/local_user.xml"; fi
+              echo "===ACCOUNT_SETTING==="
+              if [ -f "${'$'}SP/com.bytedance.sdk.account_setting.xml" ]; then cat "${'$'}SP/com.bytedance.sdk.account_setting.xml"; fi
+              echo "===TOKEN_SP==="
+              if [ -f "${'$'}SP/token_shared_preference.xml" ]; then cat "${'$'}SP/token_shared_preference.xml"; fi
+            fi
+        """.trimIndent()
+
+        val (exitCode, out) = runSuScript(script, 12L)
+        if (exitCode == -2 || (!out.contains("uid=0") && exitCode != 0)) {
+            return JSONObject()
+                .put("ok", false)
+                .put("error", "未获取到 Root 权限（请在 KernelSU / Magisk 中允许《享乐》获取超级用户权限后重试）")
+                .toString()
+        }
+        if (!out.contains("FOUND_PKG=$pkg")) {
+            return JSONObject()
+                .put("ok", false)
+                .put("error", "未检测到已安装的官方汽水音乐 App（$pkg）")
+                .toString()
+        }
+
+        val tags = listOf("COOKIE_XML", "CSRF_XML", "LOCAL_USER", "ACCOUNT_SETTING", "TOKEN_SP")
+        fun section(tag: String): String {
+            val marker = "===$tag==="
+            val start = out.indexOf(marker)
+            if (start < 0) return ""
+            val contentStart = start + marker.length
+            var end = out.length
+            for (other in tags) {
+                if (other == tag) continue
+                val idx = out.indexOf("===${other}===", contentStart)
+                if (idx >= 0 && idx < end) end = idx
+            }
+            return out.substring(contentStart, end)
+        }
+
+        fun unescapeXml(s: String): String = s
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&")
+
+        fun parseXmlStrings(xml: String): Map<String, String> {
+            val map = linkedMapOf<String, String>()
+            val re = Regex("""<string\s+name="([^"]+)"[^>]*>([\s\S]*?)</string>""")
+            for (m in re.findAll(xml)) {
+                map[unescapeXml(m.groupValues[1])] = unescapeXml(m.groupValues[2]).trim()
+            }
+            return map
+        }
+
+        fun decodeSerializedCookieStrings(hex: String): List<String> {
+            val clean = hex.trim()
+            if (clean.length < 40 || clean.length % 2 != 0) return emptyList()
+            if (!clean.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return emptyList()
+            val bytes = ByteArray(clean.length / 2)
+            try {
+                for (i in bytes.indices) {
+                    bytes[i] = clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+                }
+            } catch (_: Exception) {
+                return emptyList()
+            }
+            val result = mutableListOf<String>()
+            var i = 0
+            while (i + 3 <= bytes.size) {
+                if ((bytes[i].toInt() and 0xFF) == 0x74) {
+                    val len = ((bytes[i + 1].toInt() and 0xFF) shl 8) or (bytes[i + 2].toInt() and 0xFF)
+                    if (len in 1..4096 && i + 3 + len <= bytes.size) {
+                        val sub = bytes.copyOfRange(i + 3, i + 3 + len)
+                        if (sub.all { (it.toInt() and 0xFF) in 32..126 }) {
+                            result.add(String(sub, Charsets.UTF_8))
+                            i += 3 + len
+                            continue
+                        }
+                    }
+                }
+                i++
+            }
+            return result
+        }
+
+        val cookieValues = linkedMapOf<String, Pair<String, Int>>()
+        for ((fullKey, hexVal) in parseXmlStrings(section("COOKIE_XML"))) {
+            val cookieName = fullKey.substringAfterLast('|').trim()
+            if (cookieName.isEmpty()) continue
+            val ss = decodeSerializedCookieStrings(hexVal)
+            val idx = ss.indexOfFirst { it == cookieName }
+            if (idx < 0 || idx + 1 >= ss.size) continue
+            val value = ss[idx + 1].trim()
+            if (value.isEmpty() || value.contains(';') || value.contains('\n')) continue
+            val domain = if (idx + 2 < ss.size) ss[idx + 2] else ""
+            val priority = if (domain.contains("qishui.com")) 2 else 1
+            val prev = cookieValues[cookieName]
+            if (prev == null || priority >= prev.second) {
+                cookieValues[cookieName] = Pair(value, priority)
+            }
+        }
+
+        val csrfToken = parseXmlStrings(section("CSRF_XML"))["csrf_token"].orEmpty()
+        if (csrfToken.isNotEmpty() && !cookieValues.containsKey("passport_csrf_token")) {
+            cookieValues["passport_csrf_token"] = Pair(csrfToken, 2)
+        }
+
+        val sessionId = cookieValues["sessionid"]?.first.orEmpty()
+        if (sessionId.length < 16) {
+            return JSONObject()
+                .put("ok", false)
+                .put("error", "已检测到汽水音乐 App，但未从 cookieStore.xml 提取到有效 sessionid。请先打开汽水音乐 App 确认已登录并刷新一次「我的」页面后再试。")
+                .toString()
+        }
+
+        val localUserMap = parseXmlStrings(section("LOCAL_USER"))
+        val userJsonStr = localUserMap.entries
+            .firstOrNull { it.key.endsWith("_local_user_info") }
+            ?.value
+        var uid = ""
+        var nick = ""
+        if (!userJsonStr.isNullOrEmpty()) {
+            try {
+                val jo = JSONObject(userJsonStr)
+                uid = jo.optString("uid", "").trim()
+                nick = jo.optString("nickname", "").trim().ifEmpty { jo.optString("name", "").trim() }
+            } catch (_: Exception) {}
+        }
+        val accountSettingXml = section("ACCOUNT_SETTING")
+        if (uid.isEmpty()) {
+            uid = Regex("""name="user_id"\s+value="(\d+)"""").find(accountSettingXml)?.groupValues?.getOrNull(1).orEmpty()
+        }
+        if (nick.isEmpty()) {
+            val accountStrings = parseXmlStrings(accountSettingXml)
+            nick = (accountStrings["screen_name"] ?: accountStrings["user_name"]).orEmpty()
+        }
+        val xtToken = parseXmlStrings(section("TOKEN_SP"))["X-Tt-Token"].orEmpty()
+        val cookieStr = cookieValues.entries.joinToString("; ") { "${it.key}=${it.value.first}" }
+
+        return JSONObject()
+            .put("ok", true)
+            .put("package", pkg)
+            .put("cookie", cookieStr)
+            .put("userid", uid)
+            .put("appid", "8478")
+            .put("token", sessionId)
+            .put("nickname", nick)
+            .put("xt_token", xtToken)
+            .put("message", "已通过 Root 从本机汽水音乐提取登录认证（UID $uid${if (nick.isNotEmpty()) " · $nick" else ""}）")
+            .toString()
     }
 }

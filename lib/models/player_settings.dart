@@ -184,6 +184,10 @@ class ThirdPartyPlatform {
     this.accountHint = '',
     this.importedCount = 0,
     this.lastSyncLabel = '未导入',
+    this.authCookie = '',
+    this.authUserId = '',
+    this.authToken = '',
+    this.authNickname = '',
   });
 
   final String id;
@@ -195,6 +199,12 @@ class ThirdPartyPlatform {
   String accountHint;
   int importedCount;
   String lastSyncLabel;
+  String authCookie;
+  String authUserId;
+  String authToken;
+  String authNickname;
+
+  bool get hasLoginSession => authCookie.trim().isNotEmpty || authToken.trim().isNotEmpty;
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -206,6 +216,10 @@ class ThirdPartyPlatform {
         'accountHint': accountHint,
         'importedCount': importedCount,
         'lastSyncLabel': lastSyncLabel,
+        'authCookie': authCookie,
+        'authUserId': authUserId,
+        'authToken': authToken,
+        'authNickname': authNickname,
       };
 
   factory ThirdPartyPlatform.fromJson(Map<String, dynamic> json) => ThirdPartyPlatform(
@@ -220,6 +234,10 @@ class ThirdPartyPlatform {
         accountHint: (json['accountHint'] as String?) ?? '',
         importedCount: (json['importedCount'] as num?)?.toInt() ?? 0,
         lastSyncLabel: (json['lastSyncLabel'] as String?) ?? '未导入',
+        authCookie: (json['authCookie'] as String?) ?? '',
+        authUserId: (json['authUserId'] as String?) ?? '',
+        authToken: (json['authToken'] as String?) ?? '',
+        authNickname: (json['authNickname'] as String?) ?? '',
       );
 }
 
@@ -462,25 +480,28 @@ class CustomPlaylist {
       );
 }
 
-/// 在线自定义音源仓库连接配置（支持用户自由修改与新增）
+/// 在线自定义音源仓库连接配置（支持用户自由修改与新增，支持国内加速镜像）
 class AudioSourceRepoConfig {
   AudioSourceRepoConfig({
     required this.id,
     required this.name,
     required this.url,
     this.isDefault = false,
-  });
+    List<String>? mirrorUrls,
+  }) : mirrorUrls = mirrorUrls ?? const [];
 
   final String id;
   String name;
   String url;
   final bool isDefault;
+  final List<String> mirrorUrls;
 
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': name,
         'url': url,
         'isDefault': isDefault,
+        if (mirrorUrls.isNotEmpty) 'mirrorUrls': mirrorUrls,
       };
 
   factory AudioSourceRepoConfig.fromJson(Map<String, dynamic> json) => AudioSourceRepoConfig(
@@ -488,6 +509,10 @@ class AudioSourceRepoConfig {
         name: (json['name'] as String?) ?? '自定义音源库',
         url: (json['url'] as String?) ?? '',
         isDefault: (json['isDefault'] as bool?) ?? false,
+        mirrorUrls: (json['mirrorUrls'] as List<dynamic>?)
+            ?.map((e) => e.toString())
+            .where((e) => e.trim().isNotEmpty)
+            .toList(),
       );
 }
 
@@ -506,6 +531,9 @@ class CustomAudioSource {
     required this.rawScript,
     this.enabled = true,
     this.lastTestStatus = '未测试',
+    this.isInvalid = false,
+    this.avgLatencyMs,
+    this.isBuiltInRepoOrigin = false,
   })  : supportedPlatforms = supportedPlatforms ?? const ['wy', 'tx', 'kg', 'kw'],
         supportedQualities = supportedQualities ?? const ['128k', '320k', 'flac', 'flac24bit'];
 
@@ -523,6 +551,9 @@ class CustomAudioSource {
   final String rawScript;
   bool enabled;
   String lastTestStatus;
+  bool isInvalid;
+  int? avgLatencyMs;
+  bool isBuiltInRepoOrigin;
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -537,6 +568,9 @@ class CustomAudioSource {
         'rawScript': rawScript,
         'enabled': enabled,
         'lastTestStatus': lastTestStatus,
+        'isInvalid': isInvalid,
+        if (avgLatencyMs != null) 'avgLatencyMs': avgLatencyMs,
+        'isBuiltInRepoOrigin': isBuiltInRepoOrigin,
       };
 
   factory CustomAudioSource.fromJson(Map<String, dynamic> json) => CustomAudioSource(
@@ -556,6 +590,9 @@ class CustomAudioSource {
         rawScript: (json['rawScript'] as String?) ?? '',
         enabled: (json['enabled'] as bool?) ?? true,
         lastTestStatus: (json['lastTestStatus'] as String?) ?? '未测试',
+        isInvalid: (json['isInvalid'] as bool?) ?? false,
+        avgLatencyMs: (json['avgLatencyMs'] as num?)?.toInt(),
+        isBuiltInRepoOrigin: (json['isBuiltInRepoOrigin'] as bool?) ?? false,
       );
 }
 
@@ -571,10 +608,14 @@ class PlayerSettings {
     List<CustomPlaylist>? customPlaylists,
     List<CustomAudioSource>? customSources,
     List<AudioSourceRepoConfig>? sourceRepos,
+    List<String>? deletedBuiltInRepoIds,
+    List<String>? invalidSourceUrls,
     this.isBottomLayoutMirrored = false,
     this.useCoverAsBackground = true,
     this.characterRole = IpCharacterRole.boy,
     this.themePreset = AppThemePreset.freshGreen,
+    this.globalFixedThemeEnabled = false,
+    this.hasRunInitialSourceAutoSetup = false,
     this.enableBubbleAnimation = true,
     String activeLibraryKey = 'src:src_local_default',
     List<String>? activeLibraryKeys,
@@ -588,6 +629,8 @@ class PlayerSettings {
         customPlaylists = customPlaylists ?? [],
         customSources = customSources ?? [],
         sourceRepos = sourceRepos ?? _defaultSourceRepos(),
+        deletedBuiltInRepoIds = deletedBuiltInRepoIds ?? [],
+        invalidSourceUrls = invalidSourceUrls ?? [],
         activeLibraryKeys = _normalizeKeys(activeLibraryKeys, fallback: activeLibraryKey);
 
   final List<LibrarySource> librarySources;
@@ -599,10 +642,18 @@ class PlayerSettings {
   final List<CustomPlaylist> customPlaylists;
   final List<CustomAudioSource> customSources;
   final List<AudioSourceRepoConfig> sourceRepos;
+  final List<String> deletedBuiltInRepoIds;
+  final List<String> invalidSourceUrls;
   bool isBottomLayoutMirrored;
   bool useCoverAsBackground;
   IpCharacterRole characterRole;
   AppThemePreset themePreset;
+
+  /// 全局统一主题聚合开关（默认关闭：播放页、侧滑栏与音乐气泡随歌曲情绪自动换色；开启后全局统一采用所选固定主题配色）
+  bool globalFixedThemeEnabled;
+
+  /// 是否已执行过首次启动最优多平台音源自动检测下载
+  bool hasRunInitialSourceAutoSetup;
   bool enableBubbleAnimation;
 
   /// 当前正在组合/显示的一个或多个曲库/歌单标识列表（支持单选或多库组合）：
@@ -668,6 +719,7 @@ class PlayerSettings {
 
   /// 返回单个曲库/歌单 key 的简短可读名称
   String describeLibraryKeyName(String key) {
+    if (key == 'temp_queue') return '临时播放歌单';
     if (key == 'fav') return '收藏夹';
     if (key.startsWith('pl:')) {
       final id = key.substring(3);
@@ -694,6 +746,37 @@ class PlayerSettings {
 
   static List<AudioSourceRepoConfig> _defaultSourceRepos() => [
         AudioSourceRepoConfig(
+          id: 'repo_lx_official_list',
+          name: '洛雪可用音源聚合',
+          url: 'https://lxmusic.ijinshan.com/sound-source/list/',
+          isDefault: true,
+        ),
+        AudioSourceRepoConfig(
+          id: 'repo_mf_imwzh',
+          name: 'MusicFree 精选源 (imwzh)',
+          url: 'https://www.imwzh.com/musicfree/',
+          isDefault: true,
+          mirrorUrls: const ['https://www.imwzh.com/musicfree/plugins.json'],
+        ),
+        AudioSourceRepoConfig(
+          id: 'repo_mf_maotoumao_gitee',
+          name: 'MusicFree 插件源 (maotoumao)',
+          url: 'https://gitee.com/maotoumao/MusicFreePlugins/raw/master/plugins.json',
+          isDefault: true,
+        ),
+        AudioSourceRepoConfig(
+          id: 'repo_mf_hebijunge',
+          name: 'MusicFree 社区源 (hebijunge)',
+          url: 'https://hebijunge.github.io/musicfree-plugins/',
+          isDefault: true,
+          mirrorUrls: const [
+            'https://hebijunge.github.io/musicfree-plugins/plugins.json',
+            'https://ghfast.top/https://raw.githubusercontent.com/hebijunge/musicfree-plugins/main/plugins.json',
+            'https://ghfast.top/https://raw.githubusercontent.com/hebijunge/musicfree-plugins/master/plugins.json',
+            'https://gh-proxy.com/https://raw.githubusercontent.com/hebijunge/musicfree-plugins/main/plugins.json',
+          ],
+        ),
+        AudioSourceRepoConfig(
           id: 'repo_lx_77f77',
           name: '洛雪优质源 (77f77)',
           url:
@@ -702,7 +785,7 @@ class PlayerSettings {
         ),
         AudioSourceRepoConfig(
           id: 'repo_mf_nairocy',
-          name: 'MusicFree (nairocy)',
+          name: 'MusicFree 聚合源 (nairocy)',
           url: 'https://music.nairocy.com/down',
           isDefault: true,
         ),
@@ -718,10 +801,14 @@ class PlayerSettings {
         'customPlaylists': customPlaylists.map((p) => p.toJson()).toList(),
         'customSources': customSources.map((c) => c.toJson()).toList(),
         'sourceRepos': sourceRepos.map((r) => r.toJson()).toList(),
+        'deletedBuiltInRepoIds': deletedBuiltInRepoIds,
+        'invalidSourceUrls': invalidSourceUrls,
         'isBottomLayoutMirrored': isBottomLayoutMirrored,
         'useCoverAsBackground': useCoverAsBackground,
         'characterRole': characterRole.name,
         'themePreset': themePreset.name,
+        'globalFixedThemeEnabled': globalFixedThemeEnabled,
+        'hasRunInitialSourceAutoSetup': hasRunInitialSourceAutoSetup,
         'enableBubbleAnimation': enableBubbleAnimation,
         'activeLibraryKey': activeLibraryKey,
         'activeLibraryKeys': activeLibraryKeys,
@@ -737,6 +824,22 @@ class PlayerSettings {
         .whereType<Map<String, dynamic>>()
         .map(ThirdPartyPlatform.fromJson)
         .toList();
+    // 汽水音乐当前仅支持歌单分享链接解析导入
+    for (int i = 0; i < rawPlatforms.length; i++) {
+      if (rawPlatforms[i].id == 'qishui') {
+        rawPlatforms[i] = ThirdPartyPlatform(
+          id: rawPlatforms[i].id,
+          name: rawPlatforms[i].name,
+          englishName: rawPlatforms[i].englishName,
+          brandColor: rawPlatforms[i].brandColor,
+          supportedMethods: const ['歌单分享链接解析'],
+          isConnected: rawPlatforms[i].isConnected,
+          accountHint: rawPlatforms[i].accountHint,
+          importedCount: rawPlatforms[i].importedCount,
+          lastSyncLabel: rawPlatforms[i].lastSyncLabel,
+        );
+      }
+    }
     final rawPlaylists = (json['customPlaylists'] as List<dynamic>? ?? const [])
         .whereType<Map<String, dynamic>>()
         .map(CustomPlaylist.fromJson)
@@ -745,10 +848,28 @@ class PlayerSettings {
         .whereType<Map<String, dynamic>>()
         .map(CustomAudioSource.fromJson)
         .toList();
+    final deletedRepoIds = (json['deletedBuiltInRepoIds'] as List<dynamic>? ?? const [])
+        .map((e) => e.toString())
+        .toList();
+    final invalidUrls = (json['invalidSourceUrls'] as List<dynamic>? ?? const [])
+        .map((e) => e.toString())
+        .toList();
     final rawRepos = (json['sourceRepos'] as List<dynamic>? ?? const [])
         .whereType<Map<String, dynamic>>()
         .map(AudioSourceRepoConfig.fromJson)
         .toList();
+    // 合并升级后新增的内置源库（跳过用户主动删除的内置源）
+    final List<AudioSourceRepoConfig>? mergedRepos;
+    if (rawRepos.isEmpty && deletedRepoIds.isEmpty) {
+      mergedRepos = null;
+    } else {
+      final existingIds = rawRepos.map((r) => r.id).toSet();
+      mergedRepos = [
+        ...rawRepos,
+        for (final def in _defaultSourceRepos())
+          if (!existingIds.contains(def.id) && !deletedRepoIds.contains(def.id)) def,
+      ];
+    }
 
     return PlayerSettings(
       librarySources: rawSources.isNotEmpty ? rawSources : null,
@@ -767,11 +888,15 @@ class PlayerSettings {
           : null,
       customPlaylists: rawPlaylists,
       customSources: rawCustomSources,
-      sourceRepos: rawRepos.isNotEmpty ? rawRepos : null,
+      sourceRepos: mergedRepos,
+      deletedBuiltInRepoIds: deletedRepoIds,
+      invalidSourceUrls: invalidUrls,
       isBottomLayoutMirrored: (json['isBottomLayoutMirrored'] as bool?) ?? false,
       useCoverAsBackground: (json['useCoverAsBackground'] as bool?) ?? true,
       characterRole: IpCharacterRole.fromName(json['characterRole'] as String?),
       themePreset: AppThemePreset.fromName(json['themePreset'] as String?),
+      globalFixedThemeEnabled: (json['globalFixedThemeEnabled'] as bool?) ?? false,
+      hasRunInitialSourceAutoSetup: (json['hasRunInitialSourceAutoSetup'] as bool?) ?? false,
       enableBubbleAnimation: (json['enableBubbleAnimation'] as bool?) ?? true,
       activeLibraryKey: (json['activeLibraryKey'] as String?)?.isNotEmpty == true
           ? (json['activeLibraryKey'] as String)
@@ -850,7 +975,7 @@ class PlayerSettings {
           name: '汽水音乐',
           englishName: 'Qishui Music',
           brandColor: const Color(0xFF15C5CE),
-          supportedMethods: ['歌单分享链接解析', 'Cookie 授权凭证', '歌单 M3U8'],
+          supportedMethods: ['歌单分享链接解析'],
         ),
         ThirdPartyPlatform(
           id: 'kuwo',

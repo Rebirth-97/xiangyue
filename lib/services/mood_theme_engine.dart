@@ -218,6 +218,36 @@ class MoodPalette {
     }
   }
 
+  /// 基于全局固定主题强调色生成全界面统一色板（开启「全局统一主题配色」聚合开关时生效）
+  static MoodPalette forFixedThemePreset(Color presetAccent) {
+    final base = fromCoverColor(presetAccent, SongMood.healing);
+    final hsl = HSLColor.fromColor(presetAccent);
+    final hue = hsl.hue;
+    final accentLight = HSLColor.fromAHSL(1.0, hue, 0.58, 0.72).toColor();
+    final featTop = HSLColor.fromAHSL(1.0, hue, 0.56, 0.56).toColor();
+    final featMid = presetAccent;
+    final featBot = HSLColor.fromAHSL(1.0, (hue + 5) % 360, 0.52, 0.40).toColor();
+    return MoodPalette(
+      mood: SongMood.healing,
+      bottomFogColor: base.bottomFogColor,
+      whiteIslandGradient: base.whiteIslandGradient,
+      whiteIslandBorder: base.whiteIslandBorder,
+      whiteIslandShadow: base.whiteIslandShadow,
+      featureZoneGradient: [featTop, featMid, featBot],
+      featureZoneRim: base.featureZoneRim,
+      accentColor: presetAccent,
+      accentLightColor: accentLight,
+      mainGrooveGradient: base.mainGrooveGradient,
+      ringGradient: [accentLight, presetAccent, featTop, accentLight],
+      characterZoneGradient: base.characterZoneGradient,
+      characterDecorPrimary: accentLight,
+      characterDecorSecondary: base.characterDecorSecondary,
+      bubbleTint: presetAccent,
+      lyricInactiveColor: base.lyricInactiveColor,
+      isVeryLightBackdrop: false,
+    );
+  }
+
   /// 基于歌曲封面提取出的主色调生成柔和、清爽、不刺眼的定制色板（并对 IP 角色底色做专门和谐度调优）
   static MoodPalette fromCoverColor(
     Color seed,

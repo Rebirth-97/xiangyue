@@ -15,6 +15,8 @@ class PersistedAppState {
     required this.songIndex,
     this.libraryCatalog = const {},
     this.favoriteSongs = const [],
+    this.tempQueueTitle = '临时播放歌单',
+    this.activeSideModeBadge,
   });
 
   final PlayerSettings settings;
@@ -29,6 +31,10 @@ class PersistedAppState {
 
   /// 收藏夹完整歌曲对象快照（确保未加入当前播放列表或切换曲库后，收藏夹曲目依然完整保留）
   final List<SongInfo> favoriteSongs;
+
+  /// 临时歌单标题与侧滑模式悬浮标签（重启后仍可识别上次来源）
+  final String tempQueueTitle;
+  final String? activeSideModeBadge;
 
   static const Map<String, String> _legacySourceToPlatform = {
     'kg': 'kugou',
@@ -121,6 +127,8 @@ class AppStorageService {
 
       final loopMode = PlayLoopMode.fromName(decoded['loopMode'] as String?);
       final songIndex = (decoded['songIndex'] as num?)?.toInt() ?? 0;
+      final rawTempTitle = (decoded['tempQueueTitle'] as String?)?.trim();
+      final rawSideBadge = (decoded['activeSideModeBadge'] as String?)?.trim();
 
       return PersistedAppState(
         settings: settings,
@@ -131,6 +139,10 @@ class AppStorageService {
         songIndex: songIndex,
         libraryCatalog: libraryCatalog,
         favoriteSongs: favoriteSongs,
+        tempQueueTitle:
+            (rawTempTitle != null && rawTempTitle.isNotEmpty) ? rawTempTitle : '临时播放歌单',
+        activeSideModeBadge:
+            (rawSideBadge != null && rawSideBadge.isNotEmpty) ? rawSideBadge : null,
       );
     } catch (_) {
       return null;
@@ -147,6 +159,8 @@ class AppStorageService {
     required int songIndex,
     Map<String, List<SongInfo>> libraryCatalog = const {},
     List<SongInfo> favoriteSongs = const [],
+    String tempQueueTitle = '临时播放歌单',
+    String? activeSideModeBadge,
   }) async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -167,6 +181,9 @@ class AppStorageService {
         'libraryCatalog': catalogJson,
         'loopMode': loopMode.name,
         'songIndex': songIndex,
+        'tempQueueTitle': tempQueueTitle,
+        if (activeSideModeBadge != null && activeSideModeBadge.isNotEmpty)
+          'activeSideModeBadge': activeSideModeBadge,
       };
       // 数千首曲目时在后台 Isolate 序列化，避免主线程长时间阻塞导致卡顿 / ANR 闪退
       final payload = totalTracks > 300 ? await compute(_encodeJson, map) : jsonEncode(map);

@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 import 'dart:ui' show PathMetric, lerpDouble;
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'irregular_islands_painter.dart';
 
@@ -18,11 +19,15 @@ class BubblePathAnimator extends StatefulWidget {
     required this.metrics,
     this.isPlaying = true,
     this.bubbleTint = const Color(0xFF4CA8DF),
+    this.paletteColors = const [],
+    this.fixedThemeMode = false,
   });
 
   final IslandLayoutMetrics metrics;
   final bool isPlaying;
   final Color bubbleTint;
+  final List<Color> paletteColors;
+  final bool fixedThemeMode;
 
   @override
   State<BubblePathAnimator> createState() => _BubblePathAnimatorState();
@@ -41,6 +46,78 @@ class _BubblePathAnimatorState extends State<BubblePathAnimator>
   PathMetric? _leftMetric;
   PathMetric? _rightMetric;
   int _lastElapsedMs = 0;
+  Offset? _tapDownPos;
+  DateTime? _tapDownAt;
+
+  void _handlePointerDown(PointerDownEvent e) {
+    _tapDownPos = e.localPosition;
+    _tapDownAt = DateTime.now();
+  }
+
+  void _handlePointerUp(PointerUpEvent e) {
+    final downPos = _tapDownPos;
+    final downAt = _tapDownAt;
+    _tapDownPos = null;
+    _tapDownAt = null;
+    if (downPos == null || downAt == null) return;
+    if (DateTime.now().difference(downAt).inMilliseconds > 300) return;
+    if ((e.localPosition - downPos).distance > 20.0) return;
+    _tryPopBubbleAt(e.localPosition);
+  }
+
+  void _tryPopBubbleAt(Offset tapPos) {
+    final lMetric = _leftMetric;
+    final rMetric = _rightMetric;
+    if (lMetric == null || rMetric == null) return;
+    final scale = widget.metrics.scale;
+
+    _BubbleParticle? best;
+    double bestDist = double.infinity;
+    Offset? bestCenter;
+    double bestRadius = 0.0;
+
+    for (final p in _particles) {
+      if (p.progress < 0.0) continue;
+      final metric = p.isLeftChannel ? lMetric : rMetric;
+      if (p.progress > 1.0) {
+        final t = p.freeTime / p.maxFreeDuration;
+        if (t >= 0.84) continue;
+        final geom = _computeFreeGeometry(p, metric, scale);
+        if (geom == null) continue;
+        final dist = (tapPos - geom.center).distance;
+        if (dist <= geom.radius + 14.0 && dist < bestDist) {
+          best = p;
+          bestDist = dist;
+          bestCenter = geom.center;
+          bestRadius = geom.radius;
+        }
+      } else {
+        final totalLen = metric.length;
+        if (totalLen <= 0) continue;
+        final tangent = metric.getTangentForOffset((totalLen * p.progress).clamp(0.0, totalLen));
+        if (tangent == null) continue;
+        final normal = Offset(-tangent.vector.dy, tangent.vector.dx);
+        final pos = tangent.position + normal * (p.normalOffset * scale);
+        final radius = p.channelRadius * scale;
+        final dist = (tapPos - pos).distance;
+        if (dist <= radius + 16.0 && dist < bestDist) {
+          best = p;
+          bestDist = dist;
+          bestCenter = pos;
+          bestRadius = math.max(radius * 2.2, 16.0);
+        }
+      }
+    }
+
+    if (best != null && bestCenter != null) {
+      HapticFeedback.lightImpact();
+      best.progress = math.max(best.progress, 1.02);
+      best.freeTime = best.maxFreeDuration * 0.84;
+      best.manualPopBoost = true;
+      best.manualPopCenter = bestCenter;
+      best.manualPopRadius = bestRadius;
+    }
+  }
 
   @override
   void initState() {
@@ -215,7 +292,10 @@ class _BubblePathAnimatorState extends State<BubblePathAnimator>
   Widget build(BuildContext context) {
     _ensureMetrics(widget.metrics);
     return RepaintBoundary(
-      child: IgnorePointer(
+      child: Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: _handlePointerDown,
+        onPointerUp: _handlePointerUp,
         child: CustomPaint(
           size: widget.metrics.size,
           painter: _BubblePathPainter(
@@ -225,6 +305,8 @@ class _BubblePathAnimatorState extends State<BubblePathAnimator>
             rightMetric: _rightMetric,
             scale: widget.metrics.scale,
             bubbleTint: widget.bubbleTint,
+            paletteColors: widget.paletteColors,
+            fixedThemeMode: widget.fixedThemeMode,
           ),
         ),
       ),
@@ -298,6 +380,12 @@ class _BubbleParticle {
   double swayFreq = 2.0;
   double swayPhase = 0.0;
   double baseOpacity = 0.85;
+  int colorIndex = 0;
+  double colorShiftPhase = 0.0;
+  bool hasMusicNote = false;
+  bool manualPopBoost = false;
+  Offset? manualPopCenter;
+  double? manualPopRadius;
 
   void reset(
     math.Random rng, {
@@ -344,6 +432,12 @@ class _BubbleParticle {
     swayFreq = 1.3 + rng.nextDouble() * 1.5;
     swayPhase = rng.nextDouble() * math.pi * 2;
     baseOpacity = 0.64 + rng.nextDouble() * 0.30;
+    colorIndex = rng.nextInt(5);
+    colorShiftPhase = rng.nextDouble() * math.pi * 2;
+    hasMusicNote = rng.nextDouble() < 0.45;
+    manualPopBoost = false;
+    manualPopCenter = null;
+    manualPopRadius = null;
 
     if (initialSpread) {
       // 冷启动时所有气泡均位于通道内或待发队列 (progress <= 0.85)，屏幕中央绝不出现预生成的悬浮大气泡
@@ -365,6 +459,8 @@ class _BubblePathPainter extends CustomPainter {
     required this.rightMetric,
     required this.scale,
     required this.bubbleTint,
+    required this.paletteColors,
+    required this.fixedThemeMode,
   });
 
   final List<_BubbleParticle> particles;
@@ -372,10 +468,30 @@ class _BubblePathPainter extends CustomPainter {
   final PathMetric? rightMetric;
   final double scale;
   final Color bubbleTint;
+  final List<Color> paletteColors;
+  final bool fixedThemeMode;
 
   final Paint _fillPaint = Paint()..style = PaintingStyle.fill;
   final Paint _strokePaint = Paint()..style = PaintingStyle.stroke;
   final Paint _highlightPaint = Paint()..style = PaintingStyle.fill;
+
+  Color _resolveBubbleColor(_BubbleParticle p) {
+    if (fixedThemeMode) return bubbleTint;
+    final hsl = HSLColor.fromColor(bubbleTint);
+    final colors = paletteColors.isNotEmpty
+        ? paletteColors
+        : <Color>[
+            bubbleTint,
+            hsl.withHue((hsl.hue + 28) % 360).toColor(),
+            hsl.withHue((hsl.hue + 64) % 360).toColor(),
+            hsl.withHue((hsl.hue + 324) % 360).toColor(),
+            hsl.withLightness((hsl.lightness + 0.12).clamp(0.35, 0.78)).toColor(),
+          ];
+    final cA = colors[p.colorIndex % colors.length];
+    final cB = colors[(p.colorIndex + 1) % colors.length];
+    final blend = 0.5 + 0.5 * math.sin(p.freeTime * 1.35 + p.colorShiftPhase);
+    return Color.lerp(cA, cB, blend) ?? bubbleTint;
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -403,11 +519,15 @@ class _BubblePathPainter extends CustomPainter {
         // 底部淡入，通道中段清晰可见
         final entryFade = (p.progress / 0.12).clamp(0.0, 1.0);
         final alpha = p.baseOpacity * entryFade * 0.92;
-        _drawGlassBubble(canvas, pos, radius, alpha, isInsideChannel: true);
+        final tint = _resolveBubbleColor(p);
+        _drawGlassBubble(canvas, pos, radius, alpha, tint, isInsideChannel: true);
       } else {
         // --- 阶段 2 & 3：出口后随机延迟变大飘至歌词区，末尾执行戳破消失动画 ---
         final geom = _computeFreeGeometry(p, metric, scale);
-        if (geom == null) continue;
+        if (geom == null && p.manualPopCenter == null) continue;
+        final center = p.manualPopCenter ?? geom!.center;
+        final radius = p.manualPopRadius ?? geom!.radius;
+        final tint = _resolveBubbleColor(p);
 
         final t = (p.freeTime / p.maxFreeDuration).clamp(0.0, 1.0);
         // 上升飘向歌词区过程中不透明度从不透明平滑过渡到接近透明
@@ -416,17 +536,27 @@ class _BubblePathPainter extends CustomPainter {
         if (t < 0.84) {
           // 正常飘升放大阶段
           final alpha = p.baseOpacity * 0.86 * riseFade;
-          _drawGlassBubble(canvas, geom.center, geom.radius, alpha, isInsideChannel: false);
+          _drawGlassBubble(
+            canvas,
+            center,
+            radius,
+            alpha,
+            tint,
+            isInsideChannel: false,
+            drawMusicNote: p.hasMusicNote && radius >= 18.0,
+          );
         } else {
           // 末尾 16%：气泡被戳破爆裂消失动画（弹胀波纹环 + 球体瞬碎 + 水珠飞溅消散）
           final popT = ((t - 0.84) / 0.16).clamp(0.0, 1.0);
           _drawPoppingBubble(
             canvas,
-            geom.center,
-            geom.radius,
+            center,
+            radius,
             popT,
-            p.baseOpacity * 0.22 * 1.6,
+            p.manualPopBoost ? 0.95 : p.baseOpacity * 0.22 * 1.6,
             p.swayPhase,
+            tint,
+            isManualPop: p.manualPopBoost,
           );
         }
       }
@@ -437,8 +567,10 @@ class _BubblePathPainter extends CustomPainter {
     Canvas canvas,
     Offset center,
     double radius,
-    double alpha, {
+    double alpha,
+    Color tint, {
     required bool isInsideChannel,
+    bool drawMusicNote = false,
   }) {
     if (radius <= 0.5 || alpha <= 0.01) return;
 
@@ -448,27 +580,27 @@ class _BubblePathPainter extends CustomPainter {
         ? 1.0
         : (1.0 - ((radius / (scale * 310.0)).clamp(0.0, 1.0) * 0.58));
 
-    // 1. 适配浅冰白与晴空背景的水润冰青蓝玻璃径向渐变球体
+    // 1. 适配浅冰白与晴空背景的水润玻璃径向渐变球体
     _fillPaint.shader = RadialGradient(
       center: const Alignment(-0.34, -0.36),
       radius: 0.95,
       colors: [
         Colors.white.withValues(alpha: (isInsideChannel ? 0.65 : 0.34 * giantDamp) * alpha),
-        Color.lerp(bubbleTint, Colors.white, 0.45)!
+        Color.lerp(tint, Colors.white, 0.45)!
             .withValues(alpha: (isInsideChannel ? 0.34 : 0.18 * giantDamp) * alpha),
-        bubbleTint.withValues(alpha: (isInsideChannel ? 0.42 : 0.24 * giantDamp) * alpha),
+        tint.withValues(alpha: (isInsideChannel ? 0.42 : 0.24 * giantDamp) * alpha),
       ],
       stops: const [0.0, 0.56, 1.0],
     ).createShader(rect);
     canvas.drawCircle(center, radius, _fillPaint);
 
-    // 2. 晶莹玻璃描边（随情绪/封面色系柔滑调色）
+    // 2. 晶莹玻璃描边（随情绪/封面/全局主题色系柔滑调色）
     _strokePaint
       ..shader = null
       ..strokeWidth = isInsideChannel
           ? math.max(0.95, radius * 0.17)
           : (radius * 0.055).clamp(1.0, 2.6)
-      ..color = bubbleTint
+      ..color = tint
           .withValues(alpha: (isInsideChannel ? 0.68 : 0.46 * (0.65 + 0.35 * giantDamp)) * alpha);
     canvas.drawCircle(center, radius, _strokePaint);
 
@@ -480,7 +612,24 @@ class _BubblePathPainter extends CustomPainter {
     _highlightPaint.color = Colors.white.withValues(alpha: (0.88 * (0.6 + 0.4 * giantDamp)) * alpha);
     canvas.drawCircle(hiCenter, hiRadius, _highlightPaint);
 
-    // 4. 大泡泡右下角柔和反光弧
+    // 4. 音乐气泡内置半透明音符微徽章
+    if (drawMusicNote && !isInsideChannel) {
+      final noteSize = (radius * 0.46).clamp(10.0, 26.0);
+      final tp = TextPainter(
+        text: TextSpan(
+          text: radius > 34.0 ? '♫' : '♪',
+          style: TextStyle(
+            color: Colors.white.withValues(alpha: (0.62 * giantDamp * alpha).clamp(0.0, 0.85)),
+            fontSize: noteSize,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      tp.paint(canvas, center - Offset(tp.width / 2, tp.height / 2));
+    }
+
+    // 5. 大泡泡右下角柔和反光弧
     if (!isInsideChannel && radius > 7.0) {
       _strokePaint
         ..strokeWidth = (radius * 0.045).clamp(0.9, 2.4)
@@ -503,7 +652,9 @@ class _BubblePathPainter extends CustomPainter {
     double popT,
     double baseOpacity,
     double seedAngle,
-  ) {
+    Color tint, {
+    bool isManualPop = false,
+  }) {
     if (radius <= 0.5) return;
     final fade = (1.0 - popT).clamp(0.0, 1.0);
     if (fade <= 0.01) return;
@@ -514,33 +665,35 @@ class _BubblePathPainter extends CustomPainter {
       _drawGlassBubble(
         canvas,
         center,
-        radius * (1.0 + 0.14 * (popT / 0.32)),
-        baseOpacity * bodyFade * 0.72,
+        radius * (1.0 + 0.16 * (popT / 0.32)),
+        baseOpacity * bodyFade * 0.78,
+        tint,
         isInsideChannel: false,
       );
     }
 
     // 2. 外扩破碎冲击波细环（4 段断弧模拟泡膜裂开）
-    final ringR = radius * (1.0 + 0.38 * Curves.easeOut.transform(popT));
+    final ringR = radius * (1.0 + (isManualPop ? 0.52 : 0.38) * Curves.easeOut.transform(popT));
     _strokePaint
       ..shader = null
-      ..strokeWidth = math.max(0.7, radius * 0.075 * fade)
+      ..strokeWidth = math.max(isManualPop ? 1.4 : 0.7, radius * 0.075 * fade)
       ..strokeCap = StrokeCap.round
-      ..color = const Color(0xFF56B4E8).withValues(alpha: 0.62 * fade * baseOpacity);
+      ..color = tint.withValues(alpha: (isManualPop ? 0.86 : 0.62) * fade * baseOpacity);
     final ringRect = Rect.fromCircle(center: center, radius: ringR);
     for (int i = 0; i < 4; i++) {
-      final a = seedAngle + i * (math.pi / 2) + popT * 0.22;
-      canvas.drawArc(ringRect, a, 0.72 * fade, false, _strokePaint);
+      final a = seedAngle + i * (math.pi / 2) + popT * 0.25;
+      canvas.drawArc(ringRect, a, 0.76 * fade, false, _strokePaint);
     }
 
-    // 3. 晶莹水珠沿径向飞溅并逐渐缩小消失（巨型泡泡飞溅更多水珠）
-    final int droplets = radius > 35.0 ? 10 : 7;
-    final splashDist = radius * (0.85 + 0.58 * Curves.easeOutCubic.transform(popT));
-    final dropR = (radius * 0.09 * fade).clamp(0.6, 5.2);
-    _highlightPaint.color = Colors.white.withValues(alpha: 0.90 * fade * baseOpacity);
+    // 3. 晶莹水珠沿径向飞溅并逐渐缩小消失（手动戳破时水珠更多更明显）
+    final int droplets = isManualPop ? 14 : (radius > 35.0 ? 10 : 7);
+    final splashDist = radius * (0.85 + (isManualPop ? 0.78 : 0.58) * Curves.easeOutCubic.transform(popT));
+    final dropR = (radius * (isManualPop ? 0.11 : 0.09) * fade).clamp(1.0, 5.8);
     for (int i = 0; i < droplets; i++) {
       final ang = seedAngle + (i * math.pi * 2 / droplets);
       final pt = center + Offset(math.cos(ang) * splashDist, math.sin(ang) * splashDist);
+      _highlightPaint.color = (i.isEven ? Colors.white : tint)
+          .withValues(alpha: (isManualPop ? 0.94 : 0.90) * fade * baseOpacity);
       canvas.drawCircle(pt, dropR, _highlightPaint);
     }
   }
@@ -550,6 +703,7 @@ class _BubblePathPainter extends CustomPainter {
     return oldDelegate.leftMetric != leftMetric ||
         oldDelegate.rightMetric != rightMetric ||
         oldDelegate.scale != scale ||
-        oldDelegate.bubbleTint != bubbleTint;
+        oldDelegate.bubbleTint != bubbleTint ||
+        oldDelegate.fixedThemeMode != fixedThemeMode;
   }
 }

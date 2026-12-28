@@ -33,13 +33,31 @@ class ResolveUrlResult {
 class CustomAudioSourceService {
   CustomAudioSourceService._();
 
-  static Future<CustomAudioSource> importFromUrl(String url, {String? hintName}) async {
+  static Future<CustomAudioSource> importFromUrl(
+    String url, {
+    String? hintName,
+    bool isBuiltInRepoOrigin = false,
+  }) async {
     throw UnsupportedError('Web 端受浏览器跨域限制，请在 Android 手机端导入自定义 JS 音源');
   }
 
   static Future<CustomAudioSource> importFromLocalFile(String filePath) async {
     throw UnsupportedError('Web 端不支持直接读取本地文件路径，请在 Android 手机端操作');
   }
+
+  static Map<String, dynamic> buildNormalizedLxMusicInfo({
+    required String platformCode,
+    required Map<String, dynamic> rawMusicInfo,
+  }) =>
+      Map<String, dynamic>.from(rawMusicInfo);
+
+  static int computeStrictTrackMatchScore({
+    required String expectedTitle,
+    required String expectedArtist,
+    required String candidateTitle,
+    required String candidateArtist,
+  }) =>
+      expectedTitle.trim().toLowerCase() == candidateTitle.trim().toLowerCase() ? 10 : 0;
 
   static Future<ResolveUrlResult> resolvePlayableUrl({
     required CustomAudioSource source,
@@ -52,6 +70,31 @@ class CustomAudioSourceService {
       message: 'Web 端不支持原生 JS 音源取链，请在 Android 手机端试听',
     );
   }
+
+  static Future<({ResolveUrlResult result, CustomAudioSource? winner})> raceFastestPlayableUrl({
+    required List<CustomAudioSource> sources,
+    required String platformCode,
+    required AudioQuality quality,
+    required Map<String, dynamic> musicInfo,
+  }) async {
+    return (
+      result: const ResolveUrlResult(success: false, message: 'Web 端不支持原生 JS 音源取链'),
+      winner: null,
+    );
+  }
+
+  static Future<({CustomAudioSource? imported, bool valid, int? latencyMs, String message})>
+      validateAndImportRepoItem(
+    RepoAudioSourceItem item, {
+    bool isBuiltInRepo = true,
+  }) async {
+    return (imported: null, valid: false, latencyMs: null, message: '请在 Android 手机端检测');
+  }
+
+  static Future<CustomAudioSource?> autoDetectAndDownloadBestMultiPlatformSource(
+    PlayerSettings settings,
+  ) async =>
+      null;
 
   static Future<ResolveUrlResult> testCustomSource(CustomAudioSource source) async {
     return const ResolveUrlResult(

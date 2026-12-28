@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+
 import '../models/mock_music_data.dart';
 import '../models/player_settings.dart';
 import 'custom_audio_source_service_io.dart';
@@ -22,7 +23,7 @@ class PlatformImportResult {
 /// - 酷狗音乐：酷狗码（3步官方协议 + 批量曲目元数据补全）、酷狗分享链接（specialid/chain/hash）、关键词搜歌
 /// - QQ音乐：分享短链跳转、歌单 disstid（fcg + musicu 双通道）、QQ号公开歌单、Cookie 私密歌单、关键词搜歌
 /// - 网易云音乐：163cn.tv 短链跳转、歌单 ID/链接（含 trackIds 全量补全）、账号 UID 歌单、Cookie 私密歌单、单曲链接
-/// - 汽水音乐：抖音/汽水分享短链跳转 + SSR 页面曲目解析 + 多音质自动匹配
+/// - 汽水音乐：抖音/汽水分享短链跳转 + 官方分享 loader JSON（entity.track 歌名/歌手/时长）免登录解析
 /// - 酷我音乐：歌单链接/ID (nplserver)、单曲链接、关键词搜歌
 /// - 通用：本地 .m3u8 / .m3u / .json 歌单文件直接导入
 class PlatformPlaylistImporter {
@@ -63,7 +64,8 @@ class PlatformPlaylistImporter {
     if (declaredTotal > 0 && declaredTotal != importedCount) {
       parts.add('歌单申报 $declaredTotal 首');
     }
-    if (apiReturned > 0 && (apiReturned != importedCount || declaredTotal > importedCount)) {
+    if (apiReturned > 0 &&
+        (apiReturned != importedCount || declaredTotal > importedCount)) {
       parts.add('接口返回 $apiReturned 首');
     }
     if (duplicateCount > 0) {
@@ -111,11 +113,19 @@ class PlatformPlaylistImporter {
     Map<String, dynamic> orig, [
     Map<String, dynamic>? meta,
   ]) {
-    final rawFilename = (meta?['name'] ?? orig['filename'] ?? orig['name'] ?? '').toString();
-    final cleanFile =
-        rawFilename.replaceAll(RegExp(r'\.(mp3|flac|m4a|wav)$', caseSensitive: false), '').trim();
-    String artist = (meta?['singername'] ?? orig['singername'] ?? orig['artist'] ?? '').toString().trim();
-    String title = (meta?['songname'] ?? orig['songname'] ?? orig['title'] ?? '').toString().trim();
+    final rawFilename =
+        (meta?['name'] ?? orig['filename'] ?? orig['name'] ?? '').toString();
+    final cleanFile = rawFilename
+        .replaceAll(RegExp(r'\.(mp3|flac|m4a|wav)$', caseSensitive: false), '')
+        .trim();
+    String artist =
+        (meta?['singername'] ?? orig['singername'] ?? orig['artist'] ?? '')
+            .toString()
+            .trim();
+    String title =
+        (meta?['songname'] ?? orig['songname'] ?? orig['title'] ?? '')
+            .toString()
+            .trim();
     if (title.isEmpty && cleanFile.contains(' - ')) {
       final idx = cleanFile.indexOf(' - ');
       artist = cleanFile.substring(0, idx).trim();
@@ -161,7 +171,11 @@ class PlatformPlaylistImporter {
           extraDup++;
           continue;
         }
-        tagged.add(s.copyWith(onlineMeta: {...?s.onlineMeta, 'importPlatform': platform.id}));
+        tagged.add(
+          s.copyWith(
+            onlineMeta: {...?s.onlineMeta, 'importPlatform': platform.id},
+          ),
+        );
       }
       final diffSummary = formatImportDiffSummary(
         importedCount: tagged.length,
@@ -171,10 +185,17 @@ class PlatformPlaylistImporter {
         noHashRetained: _lastNoHashRetained,
       );
       lastImportSummary = diffSummary.isNotEmpty ? diffSummary : null;
-      final finalMsg = (res.success && diffSummary.isNotEmpty && !res.message.contains('接口返回'))
+      final finalMsg =
+          (res.success &&
+              diffSummary.isNotEmpty &&
+              !res.message.contains('接口返回'))
           ? '${res.message}（$diffSummary）'
           : res.message;
-      return PlatformImportResult(success: res.success, songs: tagged, message: finalMsg);
+      return PlatformImportResult(
+        success: res.success,
+        songs: tagged,
+        message: finalMsg,
+      );
     } finally {
       _progress = null;
     }
@@ -223,7 +244,9 @@ class PlatformPlaylistImporter {
         return PlatformImportResult(
           success: searched.isNotEmpty,
           songs: searched,
-          message: searched.isNotEmpty ? '已导入 ${searched.length} 首曲目' : '未找到匹配曲目',
+          message: searched.isNotEmpty
+              ? '已导入 ${searched.length} 首曲目'
+              : '未找到匹配曲目',
         );
     }
   }
@@ -243,12 +266,9 @@ class PlatformPlaylistImporter {
       // 单曲 hash 链接
       final hashMatch = RegExp(r'hash=([a-fA-F0-9]{32})').firstMatch(finalUrl);
       if (hashMatch != null) {
-        final songs = await _enrichKugouHashes(
-          [
-            {'hash': hashMatch.group(1)!}
-          ],
-          defaultQuality,
-        );
+        final songs = await _enrichKugouHashes([
+          {'hash': hashMatch.group(1)!},
+        ], defaultQuality);
         if (songs.isNotEmpty) {
           return PlatformImportResult(
             success: true,
@@ -259,10 +279,13 @@ class PlatformPlaylistImporter {
       }
 
       // 歌单 specialid 链接
-      final specialMatch =
-          RegExp(r'(?:specialid=|special/single/)(\d+)').firstMatch(finalUrl);
+      final specialMatch = RegExp(r'(?:specialid=|special/single/)(\d+)')
+          .firstMatch(finalUrl);
       if (specialMatch != null) {
-        final songs = await _fetchKugouSpecial(specialMatch.group(1)!, defaultQuality);
+        final songs = await _fetchKugouSpecial(
+          specialMatch.group(1)!,
+          defaultQuality,
+        );
         if (songs.isNotEmpty) {
           return PlatformImportResult(
             success: true,
@@ -275,7 +298,10 @@ class PlatformPlaylistImporter {
       // 酷狗分享 chain 链接
       final chainMatch = RegExp(r'chain=([a-zA-Z0-9]+)').firstMatch(finalUrl);
       if (chainMatch != null) {
-        final songs = await _fetchKugouChain(chainMatch.group(1)!, defaultQuality);
+        final songs = await _fetchKugouChain(
+          chainMatch.group(1)!,
+          defaultQuality,
+        );
         if (songs.isNotEmpty) {
           return PlatformImportResult(
             success: true,
@@ -290,7 +316,10 @@ class PlatformPlaylistImporter {
         final html = await _httpGetUtf8(finalUrl);
         final htmlSp = RegExp(r'"specialid"\s*:\s*(\d+)').firstMatch(html);
         if (htmlSp != null) {
-          final songs = await _fetchKugouSpecial(htmlSp.group(1)!, defaultQuality);
+          final songs = await _fetchKugouSpecial(
+            htmlSp.group(1)!,
+            defaultQuality,
+          );
           if (songs.isNotEmpty) {
             return PlatformImportResult(
               success: true,
@@ -331,17 +360,14 @@ class PlatformPlaylistImporter {
     AudioQuality defaultQuality,
   ) async {
     try {
-      final cmdRespText = await _httpPostJson(
-        'http://t.kugou.com/command/',
-        {
-          'appid': 1001,
-          'clientver': 9020,
-          'mid': '21511157a05844bd085308bc76ef3343',
-          'clienttime': 640612895,
-          'key': '36164c4015e704673c588ee202b9ecb8',
-          'data': code,
-        },
-      );
+      final cmdRespText = await _httpPostJson('http://t.kugou.com/command/', {
+        'appid': 1001,
+        'clientver': 9020,
+        'mid': '21511157a05844bd085308bc76ef3343',
+        'clienttime': 640612895,
+        'key': '36164c4015e704673c588ee202b9ecb8',
+        'data': code,
+      });
       final cmdJson = jsonDecode(cmdRespText) as Map<String, dynamic>;
       final status = (cmdJson['status'] as num?)?.toInt() ?? 0;
       final errCode = (cmdJson['err_code'] as num?)?.toInt() ?? 0;
@@ -365,7 +391,10 @@ class PlatformPlaylistImporter {
       final List<Map<String, dynamic>> rawEntries = [];
       final seenKeys = <String>{};
 
-      void appendUniqueEntries(Iterable<dynamic> items, {bool countApi = false}) {
+      void appendUniqueEntries(
+        Iterable<dynamic> items, {
+        bool countApi = false,
+      }) {
         for (final it in items) {
           if (it is! Map) continue;
           final m = Map<String, dynamic>.from(it);
@@ -375,8 +404,8 @@ class PlatformPlaylistImporter {
           final dedupeKey = h.isNotEmpty
               ? 'h:$h'
               : (parsed.title.isNotEmpty
-                  ? 'n:${_fallbackTrackKey(parsed.title, parsed.artist)}'
-                  : '');
+                    ? 'n:${_fallbackTrackKey(parsed.title, parsed.artist)}'
+                    : '');
           if (dedupeKey.isEmpty) continue;
           if (!seenKeys.add(dedupeKey)) {
             if (countApi) _lastDuplicateCount++;
@@ -389,9 +418,10 @@ class PlatformPlaylistImporter {
       if (info is Map) {
         final total = (info['count'] as num?)?.toInt() ?? 0;
         _recordDeclaredTotal(total);
-        final gid = (info['global_collection_id'] ?? data['global_collection_id'] ?? '')
-            .toString()
-            .trim();
+        final gid =
+            (info['global_collection_id'] ?? data['global_collection_id'] ?? '')
+                .toString()
+                .trim();
         _report(0, total);
 
         // 优先走酷狗官方全量分页接口 pubsongs (v2/get_other_list_file)，彻底突破 kucodeAndShare 的 500 首上限
@@ -494,17 +524,22 @@ class PlatformPlaylistImporter {
       final meta = h.isNotEmpty ? enriched[h] : null;
       final infoMap = (meta?['info'] is Map) ? (meta!['info'] as Map) : null;
       final parsed = _extractKugouTitleArtist(orig, meta);
-      final title = parsed.title.isNotEmpty ? parsed.title : (h.isNotEmpty ? '酷狗曲目' : '');
+      final title = parsed.title.isNotEmpty
+          ? parsed.title
+          : (h.isNotEmpty ? '酷狗曲目' : '');
       if (title.isEmpty) continue;
       final artist = parsed.artist.isNotEmpty ? parsed.artist : '酷狗音乐';
 
-      final durMs = (infoMap?['duration'] as num?)?.toInt() ??
+      final durMs =
+          (infoMap?['duration'] as num?)?.toInt() ??
           (orig['timelen'] as num?)?.toInt() ??
           ((orig['duration'] as num?)?.toInt() ?? 0) * 1000;
       final albumId = (meta?['album_id'] ?? orig['album_id'] ?? '0').toString();
 
       final bool hasHash = h.isNotEmpty;
-      final songId = hasHash ? 'kg_$h' : 'kg_nohash_${_fallbackTrackKey(title, artist)}';
+      final songId = hasHash
+          ? 'kg_$h'
+          : 'kg_nohash_${_fallbackTrackKey(title, artist)}';
       if (!seenIds.add(songId)) continue;
       if (!hasHash) _lastNoHashRetained++;
 
@@ -518,7 +553,10 @@ class PlatformPlaylistImporter {
           initialPosition: Duration.zero,
           lyrics: [
             LyricLine(timestamp: Duration.zero, text: '$title - $artist'),
-            const LyricLine(timestamp: Duration(seconds: 5), text: '播放时将自动适配在线滚动歌词'),
+            const LyricLine(
+              timestamp: Duration(seconds: 5),
+              text: '播放时将自动适配在线滚动歌词',
+            ),
           ],
           formatCode: hasHash ? '酷狗歌单' : '酷狗歌单(换源)',
           onlineSource: 'kg',
@@ -557,7 +595,8 @@ class PlatformPlaylistImporter {
     for (final h in hashes) {
       final orig = byHash[h]!;
       final parsed = _extractKugouTitleArtist(orig);
-      final hasDur = ((orig['timelen'] as num?)?.toInt() ?? 0) > 0 ||
+      final hasDur =
+          ((orig['timelen'] as num?)?.toInt() ?? 0) > 0 ||
           ((orig['duration'] as num?)?.toInt() ?? 0) > 0;
       if (parsed.title.isEmpty || !hasDur) {
         needEnrich.add(h);
@@ -568,7 +607,9 @@ class PlatformPlaylistImporter {
     final enriched = <String, Map<String, dynamic>>{};
     final chunks = <List<String>>[];
     for (int i = 0; i < needEnrich.length; i += batchSize) {
-      chunks.add(needEnrich.sublist(i, (i + batchSize).clamp(0, needEnrich.length)));
+      chunks.add(
+        needEnrich.sublist(i, (i + batchSize).clamp(0, needEnrich.length)),
+      );
     }
     int done = rawEntries.length - needEnrich.length;
     if (done > 0) _report(done, rawEntries.length);
@@ -586,14 +627,17 @@ class PlatformPlaylistImporter {
             'area_code': '1',
             'clientver': '8990',
             'need_hash_offset': 1,
-            'resource': chunk.map((h) => {'id': 0, 'type': 'audio', 'hash': h}).toList(),
+            'resource': chunk
+                .map((h) => {'id': 0, 'type': 'audio', 'hash': h})
+                .toList(),
           },
           headers: const {
             'KG-THash': '13a3164',
             'KG-RC': '1',
             'KG-Fake': '0',
             'KG-RF': '00869891',
-            'User-Agent': 'Android712-AndroidPhone-11451-376-0-FeeCacheUpdate-wifi',
+            'User-Agent':
+                'Android712-AndroidPhone-11451-376-0-FeeCacheUpdate-wifi',
             'x-router': 'media.store.kugou.com',
           },
         );
@@ -616,7 +660,11 @@ class PlatformPlaylistImporter {
     }
 
     await Future<void>.delayed(Duration.zero);
-    return buildKugouSongsFromEntries(rawEntries, defaultQuality, enriched: enriched);
+    return buildKugouSongsFromEntries(
+      rawEntries,
+      defaultQuality,
+      enriched: enriched,
+    );
   }
 
   /// 酷狗官方全量分页接口（pubsongs v2/get_other_list_file，支持数千首大歌单完整分页，突破 500 首上限）
@@ -650,7 +698,9 @@ class PlatformPlaylistImporter {
         final qs = params.entries
             .map((e) => '${e.key}=${Uri.encodeQueryComponent(e.value)}')
             .join('&');
-        final txt = await _httpGetUtf8('http://$host/v2/get_other_list_file?$qs&signature=$sig');
+        final txt = await _httpGetUtf8(
+          'http://$host/v2/get_other_list_file?$qs&signature=$sig',
+        );
         final decoded = jsonDecode(txt);
         final dataMap = (decoded as Map?)?['data'] as Map?;
         final list = (dataMap?['info'] as List?) ?? const [];
@@ -669,8 +719,8 @@ class PlatformPlaylistImporter {
           final dedupeKey = h.isNotEmpty
               ? 'h:$h'
               : (parsed.title.isNotEmpty
-                  ? 'n:${_fallbackTrackKey(parsed.title, parsed.artist)}'
-                  : '');
+                    ? 'n:${_fallbackTrackKey(parsed.title, parsed.artist)}'
+                    : '');
           if (dedupeKey.isEmpty) continue;
           if (!seenHash.add(dedupeKey)) {
             _lastDuplicateCount++;
@@ -719,8 +769,8 @@ class PlatformPlaylistImporter {
           final dedupeKey = h.isNotEmpty
               ? 'h:$h'
               : (parsed.title.isNotEmpty
-                  ? 'n:${_fallbackTrackKey(parsed.title, parsed.artist)}'
-                  : '');
+                    ? 'n:${_fallbackTrackKey(parsed.title, parsed.artist)}'
+                    : '');
           if (dedupeKey.isEmpty) continue;
           if (!seenHash.add(dedupeKey)) {
             if (recordStats) _lastDuplicateCount++;
@@ -739,7 +789,10 @@ class PlatformPlaylistImporter {
     return entries;
   }
 
-  static Future<List<SongInfo>> _fetchKugouSpecial(String specialId, AudioQuality q) async {
+  static Future<List<SongInfo>> _fetchKugouSpecial(
+    String specialId,
+    AudioQuality q,
+  ) async {
     // 先查 special/info 获取 global_collection_id，优先走 pubsongs 无上限全量分页
     try {
       final infoTxt = await _httpGetUtf8(
@@ -765,7 +818,10 @@ class PlatformPlaylistImporter {
     return _enrichKugouHashes(entries, q);
   }
 
-  static Future<List<SongInfo>> _fetchKugouChain(String chain, AudioQuality q) async {
+  static Future<List<SongInfo>> _fetchKugouChain(
+    String chain,
+    AudioQuality q,
+  ) async {
     final entries = <Map<String, dynamic>>[];
     final seenHash = <String>{};
     int total = 0;
@@ -777,7 +833,9 @@ class PlatformPlaylistImporter {
         final decoded = jsonDecode(txt) as Map?;
         if (page == 1) {
           final infoMap = decoded?['info'] as Map?;
-          final gid = (infoMap?['global_collection_id'] ?? '').toString().trim();
+          final gid = (infoMap?['global_collection_id'] ?? '')
+              .toString()
+              .trim();
           total = (infoMap?['count'] as num?)?.toInt() ?? 0;
           if (gid.isNotEmpty) {
             final pubEntries = await _fetchKugouGlobalCollectionEntries(
@@ -826,7 +884,9 @@ class PlatformPlaylistImporter {
     }
 
     // 2A. 提取歌单 ID（支持 y.qq.com/n/ryqq/playlist/xxx、?id=xxx、?disstid=xxx、或纯 8~13 位数字）
-    final pidMatch = RegExp(r'(?:playlist/|disstid=|[?&]id=|^)(\d{7,14})(?:\D|$)').firstMatch(target);
+    final pidMatch = RegExp(
+      r'(?:playlist/|disstid=|[?&]id=|^)(\d{7,14})(?:\D|$)',
+    ).firstMatch(target);
     if (pidMatch != null) {
       final pid = pidMatch.group(1)!;
       final songs = await _fetchQqPlaylist(pid, defaultQuality, cookie: cookie);
@@ -839,7 +899,11 @@ class PlatformPlaylistImporter {
       }
       // 若为 5~11 位纯数字且不是歌单 ID，尝试按 QQ 号查询公开歌单
       if (urlInText == null && pid.length <= 11) {
-        final qqSongs = await _fetchQqUserFirstPlaylist(pid, defaultQuality, cookie: cookie);
+        final qqSongs = await _fetchQqUserFirstPlaylist(
+          pid,
+          defaultQuality,
+          cookie: cookie,
+        );
         if (qqSongs.isNotEmpty) {
           return PlatformImportResult(
             success: true,
@@ -887,7 +951,8 @@ class PlatformPlaylistImporter {
         final cdlist = decoded['cdlist'] as List? ?? const [];
         if (cdlist.isEmpty || cdlist.first is! Map) break;
         final cd = cdlist.first as Map;
-        final remoteTotal = (cd['total_song_num'] as num?)?.toInt() ??
+        final remoteTotal =
+            (cd['total_song_num'] as num?)?.toInt() ??
             (cd['songnum'] as num?)?.toInt() ??
             0;
         if (remoteTotal > totalNum) totalNum = remoteTotal;
@@ -899,7 +964,10 @@ class PlatformPlaylistImporter {
           if (item is! Map) continue;
           _lastApiReturned++;
           final mid = (item['mid'] ?? item['songmid'] ?? '').toString().trim();
-          final title = (item['title'] ?? item['name'] ?? item['songname'] ?? '').toString().trim();
+          final title =
+              (item['title'] ?? item['name'] ?? item['songname'] ?? '')
+                  .toString()
+                  .trim();
           if (title.isEmpty) continue;
           final singers = (item['singer'] as List? ?? const [])
               .whereType<Map>()
@@ -907,7 +975,9 @@ class PlatformPlaylistImporter {
               .where((s) => s.isNotEmpty)
               .join(' / ');
           final hasMid = mid.isNotEmpty;
-          final dedupeKey = hasMid ? 'm:$mid' : 'n:${_fallbackTrackKey(title, singers)}';
+          final dedupeKey = hasMid
+              ? 'm:$mid'
+              : 'n:${_fallbackTrackKey(title, singers)}';
           if (!seenMid.add(dedupeKey)) {
             _lastDuplicateCount++;
             continue;
@@ -916,15 +986,23 @@ class PlatformPlaylistImporter {
           final intervalSec = (item['interval'] as num?)?.toInt() ?? 0;
           out.add(
             SongInfo(
-              id: hasMid ? 'tx_$mid' : 'tx_nohash_${_fallbackTrackKey(title, singers)}',
+              id: hasMid
+                  ? 'tx_$mid'
+                  : 'tx_nohash_${_fallbackTrackKey(title, singers)}',
               title: title,
               artist: singers.isEmpty ? 'QQ音乐' : singers,
               quality: defaultQuality,
               duration: Duration(seconds: intervalSec.clamp(0, 36000)),
               initialPosition: Duration.zero,
               lyrics: [
-                LyricLine(timestamp: Duration.zero, text: '$title - ${singers.isEmpty ? 'QQ音乐' : singers}'),
-                const LyricLine(timestamp: Duration(seconds: 5), text: '播放时将自动适配在线滚动歌词'),
+                LyricLine(
+                  timestamp: Duration.zero,
+                  text: '$title - ${singers.isEmpty ? 'QQ音乐' : singers}',
+                ),
+                const LyricLine(
+                  timestamp: Duration(seconds: 5),
+                  text: '播放时将自动适配在线滚动歌词',
+                ),
               ],
               formatCode: hasMid ? 'QQ歌单' : 'QQ歌单(换源)',
               onlineSource: 'tx',
@@ -970,15 +1048,22 @@ class PlatformPlaylistImporter {
       final mymusic = data?['mymusic'] as List? ?? const [];
       for (final m in mymusic) {
         if (m is Map && m['id'] != null) {
-          final songs = await _fetchQqPlaylist(m['id'].toString(), defaultQuality, cookie: cookie);
+          final songs = await _fetchQqPlaylist(
+            m['id'].toString(),
+            defaultQuality,
+            cookie: cookie,
+          );
           if (songs.isNotEmpty) return songs;
         }
       }
       final mydiss = ((data?['mydiss'] as Map?)?['list'] as List?) ?? const [];
       for (final d in mydiss) {
         if (d is Map && d['dissid'] != null) {
-          final songs =
-              await _fetchQqPlaylist(d['dissid'].toString(), defaultQuality, cookie: cookie);
+          final songs = await _fetchQqPlaylist(
+            d['dissid'].toString(),
+            defaultQuality,
+            cookie: cookie,
+          );
           if (songs.isNotEmpty) return songs;
         }
       }
@@ -1003,7 +1088,11 @@ class PlatformPlaylistImporter {
     // 单曲链接
     final songMatch = RegExp(r'song\?id=(\d+)').firstMatch(target);
     if (songMatch != null) {
-      final songs = await _fetchNetEaseSongsByIds([songMatch.group(1)!], defaultQuality, cookie: cookie);
+      final songs = await _fetchNetEaseSongsByIds(
+        [songMatch.group(1)!],
+        defaultQuality,
+        cookie: cookie,
+      );
       if (songs.isNotEmpty) {
         return PlatformImportResult(
           success: true,
@@ -1017,7 +1106,11 @@ class PlatformPlaylistImporter {
     final uidLinkMatch = RegExp(r'user/home\?id=(\d+)').firstMatch(target);
     if (uidLinkMatch != null) {
       final uid = uidLinkMatch.group(1)!;
-      final songs = await _fetchNetEaseUserPlaylist(uid, defaultQuality, cookie: cookie);
+      final songs = await _fetchNetEaseUserPlaylist(
+        uid,
+        defaultQuality,
+        cookie: cookie,
+      );
       if (songs.isNotEmpty) {
         return PlatformImportResult(
           success: true,
@@ -1028,10 +1121,16 @@ class PlatformPlaylistImporter {
     }
 
     // 歌单链接或纯数字 ID（先按歌单查，查不到再按用户 UID 查）
-    final idMatch = RegExp(r'(?:playlist\?id=|playlist/|[?&]id=|^)(\d{5,14})(?:\D|$)').firstMatch(target);
+    final idMatch = RegExp(
+      r'(?:playlist\?id=|playlist/|[?&]id=|^)(\d{5,14})(?:\D|$)',
+    ).firstMatch(target);
     if (idMatch != null) {
       final id = idMatch.group(1)!;
-      final songs = await _fetchNetEasePlaylist(id, defaultQuality, cookie: cookie);
+      final songs = await _fetchNetEasePlaylist(
+        id,
+        defaultQuality,
+        cookie: cookie,
+      );
       if (songs.isNotEmpty) {
         return PlatformImportResult(
           success: true,
@@ -1039,7 +1138,11 @@ class PlatformPlaylistImporter {
           message: '已从网易云歌单 ($id) 导入 ${songs.length} 首真实曲目',
         );
       }
-      final uidSongs = await _fetchNetEaseUserPlaylist(id, defaultQuality, cookie: cookie);
+      final uidSongs = await _fetchNetEaseUserPlaylist(
+        id,
+        defaultQuality,
+        cookie: cookie,
+      );
       if (uidSongs.isNotEmpty) {
         return PlatformImportResult(
           success: true,
@@ -1080,8 +1183,11 @@ class PlatformPlaylistImporter {
       final playlists = decoded['playlist'] as List? ?? const [];
       for (final pl in playlists) {
         if (pl is Map && pl['id'] != null) {
-          final songs =
-              await _fetchNetEasePlaylist(pl['id'].toString(), defaultQuality, cookie: cookie);
+          final songs = await _fetchNetEasePlaylist(
+            pl['id'].toString(),
+            defaultQuality,
+            cookie: cookie,
+          );
           if (songs.isNotEmpty) return songs;
         }
       }
@@ -1111,7 +1217,9 @@ class PlatformPlaylistImporter {
       // 按 trackIds 全量补全所有缺失曲目（彻底移除旧版 120 首上限，支持数千首大歌单）
       final trackIds = pl['trackIds'] as List? ?? const [];
       final trackCount = (pl['trackCount'] as num?)?.toInt() ?? 0;
-      final total = trackIds.isNotEmpty ? trackIds.length : (trackCount > 0 ? trackCount : out.length);
+      final total = trackIds.isNotEmpty
+          ? trackIds.length
+          : (trackCount > 0 ? trackCount : out.length);
       _recordDeclaredTotal(total);
       _lastApiReturned += tracks.length;
       _report(out.length, total);
@@ -1161,7 +1269,9 @@ class PlatformPlaylistImporter {
 
     Future<void> runBatch(int idx) async {
       final batch = batches[idx];
-      final cParam = jsonEncode(batch.map((id) => {'id': int.tryParse(id) ?? id}).toList());
+      final cParam = jsonEncode(
+        batch.map((id) => {'id': int.tryParse(id) ?? id}).toList(),
+      );
       try {
         final txt = await _httpPostForm(
           'https://music.163.com/api/v3/song/detail',
@@ -1187,7 +1297,10 @@ class PlatformPlaylistImporter {
     return [for (final part in batchResults) ...part];
   }
 
-  static List<SongInfo> _mapNetEaseTracks(List<dynamic> tracks, AudioQuality defaultQuality) {
+  static List<SongInfo> _mapNetEaseTracks(
+    List<dynamic> tracks,
+    AudioQuality defaultQuality,
+  ) {
     final out = <SongInfo>[];
     for (final t in tracks) {
       if (t is! Map) continue;
@@ -1209,8 +1322,14 @@ class PlatformPlaylistImporter {
           duration: Duration(milliseconds: dtMs.clamp(0, 36000000)),
           initialPosition: Duration.zero,
           lyrics: [
-            LyricLine(timestamp: Duration.zero, text: '$title - ${artists.isEmpty ? '网易云音乐' : artists}'),
-            const LyricLine(timestamp: Duration(seconds: 5), text: '播放时将自动适配网易云/开源在线歌词'),
+            LyricLine(
+              timestamp: Duration.zero,
+              text: '$title - ${artists.isEmpty ? '网易云音乐' : artists}',
+            ),
+            const LyricLine(
+              timestamp: Duration(seconds: 5),
+              text: '播放时将自动适配网易云/开源在线歌词',
+            ),
           ],
           formatCode: '网易歌单',
           onlineSource: 'wy',
@@ -1230,73 +1349,235 @@ class PlatformPlaylistImporter {
   }
 
   // ===========================================================================
-  // 4. 汽水音乐（分享短链解析 SSR 曲目列表 + 多音质自动匹配）
+  // 4. 汽水音乐（分享短链 → playlist_id → 官方分享页 __loader 精确 JSON 免登录解析）
   // ===========================================================================
+  static const String _kQishuiShareWebUa =
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
+
+  /// 纯解析汽水官方分享页 loader JSON（`playlistInfo` + `medias`），便于单元测试。
+  /// 仅导入 `entity.track` 标准歌曲；`type=video` 二创视频单独计数返回，不拿视频描述去搜错歌。
+  static ({
+    String title,
+    int declaredMediaCount,
+    int skippedVideoCount,
+    List<SongInfo> songs,
+  })
+  parseQishuiShareMedias(
+    Object? decoded, {
+    required AudioQuality defaultQuality,
+  }) {
+    final map = decoded is Map ? decoded : const <String, dynamic>{};
+    final data = map['data'] is Map ? map['data'] as Map : map;
+    final pi = data['playlistInfo'] is Map
+        ? data['playlistInfo'] as Map
+        : const <String, dynamic>{};
+    final title = (pi['public_title'] ?? pi['title'] ?? '汽水歌单')
+        .toString()
+        .trim();
+    final declared = (pi['count_tracks'] as num?)?.toInt() ?? 0;
+    final raw = data['medias'] is List ? data['medias'] as List : const [];
+
+    final out = <SongInfo>[];
+    final seen = <String>{};
+    int skippedVideo = 0;
+    for (final item in raw) {
+      if (item is! Map) continue;
+      final entity = item['entity'] is Map
+          ? item['entity'] as Map
+          : const <String, dynamic>{};
+      final track = entity['track'] is Map ? entity['track'] as Map : null;
+      if (track == null) {
+        if (item['type'] == 'video' || entity['video'] is Map) skippedVideo++;
+        continue;
+      }
+      final name = (track['name'] ?? track['title'] ?? '').toString().trim();
+      if (name.isEmpty) continue;
+      final tid = (track['id'] ?? item['id'] ?? '').toString().trim();
+      final artistsRaw = track['artists'];
+      String artist = '';
+      if (artistsRaw is List) {
+        artist = artistsRaw
+            .whereType<Map>()
+            .map((a) => (a['name'] ?? '').toString().trim())
+            .where((s) => s.isNotEmpty)
+            .join(' / ');
+      }
+      if (artist.isEmpty) artist = '汽水音乐';
+      final dedupe = tid.isNotEmpty ? tid : _fallbackTrackKey(name, artist);
+      if (!seen.add(dedupe)) continue;
+      final durMs = (track['duration'] as num?)?.toInt() ?? 0;
+
+      String cover = '';
+      final coverMap = track['url_cover'];
+      if (coverMap is Map) {
+        final urls = coverMap['urls'];
+        final uri = (coverMap['uri'] ?? '').toString();
+        if (urls is List && urls.isNotEmpty && uri.isNotEmpty) {
+          cover = '${urls.first}$uri';
+        } else if ((coverMap['url'] ?? '').toString().startsWith('http')) {
+          cover = coverMap['url'].toString();
+        }
+      }
+
+      out.add(
+        SongInfo(
+          id: tid.isNotEmpty
+              ? 'qs_$tid'
+              : 'qs_${_fallbackTrackKey(name, artist)}',
+          title: name,
+          artist: artist,
+          quality: defaultQuality,
+          duration: Duration(milliseconds: durMs.clamp(0, 36000000)),
+          initialPosition: Duration.zero,
+          lyrics: [
+            LyricLine(timestamp: Duration.zero, text: '$name - $artist'),
+          ],
+          formatCode: '汽水歌单(换源)',
+          onlineSource: 'tx',
+          coverUri: cover.isEmpty ? null : cover,
+          onlineMeta: {
+            'noHash': true,
+            'importPlatform': 'qishui',
+            'name': name,
+            'title': name,
+            'singer': artist,
+            'artist': artist,
+          },
+        ),
+      );
+    }
+    return (
+      title: title.isEmpty ? '汽水歌单' : title,
+      declaredMediaCount: declared,
+      skippedVideoCount: skippedVideo,
+      songs: out,
+    );
+  }
+
+  /// 从 URL 字符串提取 playlist_id（兼容 playlist_id / playlistId 查询参数）
+  static String? _extractQishuiPlaylistIdFromUrl(String url) {
+    try {
+      final u = Uri.parse(url);
+      final pid =
+          (u.queryParameters['playlist_id'] ??
+                  u.queryParameters['playlistId'] ??
+                  '')
+              .trim();
+      if (pid.isNotEmpty && RegExp(r'^\d{6,25}$').hasMatch(pid)) return pid;
+    } catch (_) {}
+    final m = RegExp(r'''(?:playlist_id|playlistId)[="'\s:/]+(\d{6,25})''')
+        .firstMatch(url);
+    return m?.group(1);
+  }
+
   static Future<PlatformImportResult> _importQishui(
     String input,
     AudioQuality defaultQuality,
   ) async {
     final urlInText = _extractFirstUrl(input);
+    String? pid;
     if (urlInText != null) {
-      try {
-        final finalUrl = await _resolveRedirectUrl(urlInText);
-        final html = await _httpGetUtf8(finalUrl);
-        final queries = <String>[];
-
-        // 从汽水音乐 SSR JSON 中提取曲目名
-        final trackMatches = RegExp(r'"(?:track_name|song_name|name)"\s*:\s*"([^"\\]{1,60})"')
-            .allMatches(html);
-        final seen = <String>{};
-        for (final m in trackMatches) {
-          final n = m.group(1)?.trim() ?? '';
-          if (n.isEmpty || n.contains('汽水音乐') || n.startsWith('http') || !seen.add(n)) continue;
-          queries.add(n);
-          if (queries.length >= 300) break;
-        }
-
-        // 若未提取到 JSON 列表，尝试从 <title> 提取单曲/歌名
-        if (queries.isEmpty) {
-          final titleMatch = RegExp(r'<title[^>]*>([^<]+)</title>', caseSensitive: false)
-              .firstMatch(html);
-          final pageTitle = (titleMatch?.group(1) ?? '')
-              .replaceAll(RegExp(r'[-–—]\s*汽水音乐.*'), '')
-              .replaceAll(RegExp(r'[《》]'), '')
-              .trim();
-          if (pageTitle.isNotEmpty) queries.add(pageTitle);
-        }
-
-        final matchedSongs = <SongInfo>[];
-        _report(0, queries.length);
-        int done = 0;
-        for (int i = 0; i < queries.length; i += 4) {
-          final batch = queries.sublist(i, (i + 4).clamp(0, queries.length));
-          final results = await Future.wait(
-            batch.map(
-              (q) => CustomAudioSourceService.searchOnlineSongs(
-                keyword: q,
-                platformCode: 'tx',
-                defaultQuality: defaultQuality,
-              ),
-            ),
-          );
-          for (final found in results) {
-            if (found.isNotEmpty) {
-              matchedSongs.add(found.first.copyWith(formatCode: '汽水同步'));
-            }
+      final cleanUrl = urlInText.replaceAll(RegExp(r'[.,;，。！!]+$'), '');
+      pid = _extractQishuiPlaylistIdFromUrl(cleanUrl);
+      if (pid == null) {
+        try {
+          final finalUrl = await _resolveRedirectUrl(cleanUrl);
+          pid = _extractQishuiPlaylistIdFromUrl(finalUrl);
+          if (pid == null) {
+            final html = await _httpGetUtf8(
+              finalUrl,
+              headers: const {HttpHeaders.userAgentHeader: _kQishuiShareWebUa},
+            );
+            pid = _extractQishuiPlaylistIdFromUrl(html);
           }
-          done += batch.length;
-          _report(done, queries.length);
-        }
-        if (matchedSongs.isNotEmpty) {
-          return PlatformImportResult(
-            success: true,
-            songs: matchedSongs,
-            message: '已从汽水音乐分享链接匹配导入 ${matchedSongs.length} 首曲目',
-          );
-        }
-      } catch (_) {}
+        } catch (_) {}
+      }
+    } else {
+      final bare = RegExp(r'^\d{10,25}$').firstMatch(input)?.group(0);
+      if (bare != null) pid = bare;
     }
 
+    if (pid != null) {
+      try {
+        Map<String, dynamic>? loaderMap;
+        final loaderUrl =
+            'https://music.douyin.com/qishui/share/playlist?playlist_id=$pid&__loader=playlist_page';
+        final loaderTxt = await _httpGetUtf8(
+          loaderUrl,
+          headers: const {
+            HttpHeaders.userAgentHeader: _kQishuiShareWebUa,
+            'Accept': 'application/json, text/plain, */*',
+          },
+        );
+        try {
+          final dec = jsonDecode(loaderTxt);
+          if (dec is Map) loaderMap = dec.cast<String, dynamic>();
+        } catch (_) {}
+
+        // 若 loader 接口返回非预期内容，回退解析分享页 HTML 内的 _ROUTER_DATA
+        if (loaderMap == null || loaderMap['medias'] is! List) {
+          final html = await _httpGetUtf8(
+            'https://music.douyin.com/qishui/share/playlist?playlist_id=$pid',
+            headers: const {HttpHeaders.userAgentHeader: _kQishuiShareWebUa},
+          );
+          final sMatches = RegExp(
+            r'<script[^>]*>([\s\S]*?_ROUTER_DATA\s*=[\s\S]*?)</script>',
+          ).allMatches(html).toList();
+          final sm = sMatches.isEmpty ? null : sMatches.first;
+          if (sm != null) {
+            final body = sm.group(1) ?? '';
+            final s = body.indexOf('{');
+            final e = body.lastIndexOf('}');
+            if (s >= 0 && e > s) {
+              final dec = jsonDecode(body.substring(s, e + 1));
+              if (dec is Map && dec['loaderData'] is Map) {
+                final ld = (dec['loaderData'] as Map)['playlist_page'];
+                if (ld is Map) loaderMap = ld.cast<String, dynamic>();
+              }
+            }
+          }
+        }
+
+        if (loaderMap != null && loaderMap['medias'] is List) {
+          final parsed = parseQishuiShareMedias(
+            loaderMap,
+            defaultQuality: defaultQuality,
+          );
+          final songs = parsed.songs;
+          if (songs.isNotEmpty) {
+            _report(songs.length, songs.length);
+            final skipped = parsed.skippedVideoCount;
+            final mediaNote = skipped > 0
+                ? '（另有 $skipped 条二创视频非标准单曲，未混入错歌已跳过）'
+                : '';
+            return PlatformImportResult(
+              success: true,
+              songs: songs,
+              message:
+                  '已免登录解析汽水歌单「${parsed.title}」共 ${songs.length} 首标准歌曲$mediaNote，播放时自动同名换源',
+            );
+          }
+          return const PlatformImportResult(
+            success: false,
+            songs: [],
+            message: '汽水分享页未下发标准歌曲（可能歌单仅包含二创视频、设为私密不可见或链接已失效）',
+          );
+        }
+        return const PlatformImportResult(
+          success: false,
+          songs: [],
+          message: '未能解析汽水分享页数据：请确认歌单链接有效且未设为私密（无需登录 Cookie）',
+        );
+      } catch (e) {
+        return PlatformImportResult(
+          success: false,
+          songs: const [],
+          message: '汽水分享链接网络解析失败：${e.toString().split('\n').first}',
+        );
+      }
+    }
+
+    // 输入非链接/歌单 ID 时，才按关键词搜歌（绝不把链接字符串当歌名去搜）
     final searched = await CustomAudioSourceService.searchOnlineSongs(
       keyword: input,
       platformCode: 'tx',
@@ -1305,9 +1586,7 @@ class PlatformPlaylistImporter {
     return PlatformImportResult(
       success: searched.isNotEmpty,
       songs: searched,
-      message: searched.isNotEmpty
-          ? '已从汽水音乐匹配导入 ${searched.length} 首曲目'
-          : '未能解析汽水音乐分享链接，请粘贴完整分享链接或直接输入歌名/歌手',
+      message: searched.isNotEmpty ? '已按歌名关键词从汽水渠道匹配导入 ${searched.length} 首曲目' : '未能识别汽水歌单链接：请粘贴完整分享文本（含 https://qishui.douyin.com/s/... 或 playlist_id=...）',
     );
   }
 
@@ -1324,8 +1603,9 @@ class PlatformPlaylistImporter {
       target = await _resolveRedirectUrl(urlInText);
     }
 
-    final pidMatch =
-        RegExp(r'(?:playlist_detail/|pid=|[?&]id=|^)(\d{6,13})(?:\D|$)').firstMatch(target);
+    final pidMatch = RegExp(
+      r'(?:playlist_detail/|pid=|[?&]id=|^)(\d{6,13})(?:\D|$)',
+    ).firstMatch(target);
     if (pidMatch != null) {
       final pid = pidMatch.group(1)!;
       try {
@@ -1338,7 +1618,8 @@ class PlatformPlaylistImporter {
             'http://nplserver.kuwo.cn/pl.svc?op=getlistinfo&pid=$pid&pn=$pn&rn=$pageSize&encode=utf8&keyset=pl2012&vipver=1',
           );
           final decoded = jsonDecode(txt) as Map<String, dynamic>;
-          final remoteTotal = int.tryParse((decoded['total'] ?? '0').toString()) ?? 0;
+          final remoteTotal =
+              int.tryParse((decoded['total'] ?? '0').toString()) ?? 0;
           if (remoteTotal > total) total = remoteTotal;
           _recordDeclaredTotal(total);
           final list = decoded['musiclist'] as List? ?? const [];
@@ -1347,13 +1628,23 @@ class PlatformPlaylistImporter {
           for (final item in list) {
             if (item is! Map) continue;
             _lastApiReturned++;
-            final rid = (item['id'] ?? item['MUSICRID'] ?? '').toString().replaceFirst('MUSIC_', '').trim();
-            final title = (item['name'] ?? item['FSONGNAME'] ?? '').toString().trim();
-            final artist = (item['artist'] ?? item['FARTIST'] ?? '酷我音乐').toString().trim();
-            final durSec = int.tryParse((item['duration'] ?? '0').toString()) ?? 0;
+            final rid = (item['id'] ?? item['MUSICRID'] ?? '')
+                .toString()
+                .replaceFirst('MUSIC_', '')
+                .trim();
+            final title = (item['name'] ?? item['FSONGNAME'] ?? '')
+                .toString()
+                .trim();
+            final artist = (item['artist'] ?? item['FARTIST'] ?? '酷我音乐')
+                .toString()
+                .trim();
+            final durSec =
+                int.tryParse((item['duration'] ?? '0').toString()) ?? 0;
             if (title.isEmpty) continue;
             final hasRid = rid.isNotEmpty;
-            final dedupeKey = hasRid ? 'r:$rid' : 'n:${_fallbackTrackKey(title, artist)}';
+            final dedupeKey = hasRid
+                ? 'r:$rid'
+                : 'n:${_fallbackTrackKey(title, artist)}';
             if (!seenRid.add(dedupeKey)) {
               _lastDuplicateCount++;
               continue;
@@ -1361,15 +1652,23 @@ class PlatformPlaylistImporter {
             if (!hasRid) _lastNoHashRetained++;
             songs.add(
               SongInfo(
-                id: hasRid ? 'kw_$rid' : 'kw_nohash_${_fallbackTrackKey(title, artist)}',
+                id: hasRid
+                    ? 'kw_$rid'
+                    : 'kw_nohash_${_fallbackTrackKey(title, artist)}',
                 title: title,
                 artist: artist.isEmpty ? '酷我音乐' : artist,
                 quality: defaultQuality,
                 duration: Duration(seconds: durSec.clamp(0, 36000)),
                 initialPosition: Duration.zero,
                 lyrics: [
-                  LyricLine(timestamp: Duration.zero, text: '$title - ${artist.isEmpty ? '酷我音乐' : artist}'),
-                  const LyricLine(timestamp: Duration(seconds: 5), text: '播放时将自动适配在线滚动歌词'),
+                  LyricLine(
+                    timestamp: Duration.zero,
+                    text: '$title - ${artist.isEmpty ? '酷我音乐' : artist}',
+                  ),
+                  const LyricLine(
+                    timestamp: Duration(seconds: 5),
+                    text: '播放时将自动适配在线滚动歌词',
+                  ),
                 ],
                 formatCode: hasRid ? '酷我歌单' : '酷我歌单(换源)',
                 onlineSource: 'kw',
@@ -1425,7 +1724,11 @@ class PlatformPlaylistImporter {
     try {
       final f = File(path);
       if (!await f.exists()) {
-        return PlatformImportResult(success: false, songs: const [], message: '文件不存在：$path');
+        return PlatformImportResult(
+          success: false,
+          songs: const [],
+          message: '文件不存在：$path',
+        );
       }
       final content = await f.readAsString();
       final songs = <SongInfo>[];
@@ -1447,7 +1750,9 @@ class PlatformPlaylistImporter {
             final comma = l.indexOf(',');
             if (comma >= 0) pendingTitle = l.substring(comma + 1).trim();
           } else if (!l.startsWith('#')) {
-            final title = pendingTitle.isNotEmpty ? pendingTitle : l.split('/').last;
+            final title = pendingTitle.isNotEmpty
+                ? pendingTitle
+                : l.split('/').last;
             songs.add(
               SongInfo(
                 id: 'm3u_${l.hashCode.toUnsigned(32)}',
@@ -1467,10 +1772,16 @@ class PlatformPlaylistImporter {
       return PlatformImportResult(
         success: songs.isNotEmpty,
         songs: songs,
-        message: songs.isNotEmpty ? '已从本地歌单文件导入 ${songs.length} 首曲目' : '歌单文件中未解析到有效曲目',
+        message: songs.isNotEmpty
+            ? '已从本地歌单文件导入 ${songs.length} 首曲目'
+            : '歌单文件中未解析到有效曲目',
       );
     } catch (e) {
-      return PlatformImportResult(success: false, songs: const [], message: '读取歌单文件失败：$e');
+      return PlatformImportResult(
+        success: false,
+        songs: const [],
+        message: '读取歌单文件失败：$e',
+      );
     }
   }
 
@@ -1496,19 +1807,26 @@ class PlatformPlaylistImporter {
         final resp = await req.close().timeout(const Duration(seconds: 6));
         final loc = resp.headers.value(HttpHeaders.locationHeader);
         await resp.drain<void>();
-        if (resp.statusCode >= 300 && resp.statusCode < 400 && loc != null && loc.isNotEmpty) {
+        if (resp.statusCode >= 300 &&
+            resp.statusCode < 400 &&
+            loc != null &&
+            loc.isNotEmpty) {
           current = uri.resolve(loc).toString();
         } else {
           break;
         }
       }
-    } catch (_) {} finally {
+    } catch (_) {
+    } finally {
       client.close(force: true);
     }
     return current;
   }
 
-  static Future<String> _httpGetUtf8(String url, {Map<String, String>? headers}) async {
+  static Future<String> _httpGetUtf8(
+    String url, {
+    Map<String, String>? headers,
+  }) async {
     final client = HttpClient()
       ..autoUncompress = true
       ..connectionTimeout = const Duration(seconds: 8)
@@ -1565,14 +1883,20 @@ class PlatformPlaylistImporter {
       ..badCertificateCallback = (_, _, _) => true;
     try {
       final req = await client.postUrl(Uri.parse(url));
-      req.headers.set(HttpHeaders.contentTypeHeader, 'application/x-www-form-urlencoded');
+      req.headers.set(
+        HttpHeaders.contentTypeHeader,
+        'application/x-www-form-urlencoded',
+      );
       req.headers.set(
         HttpHeaders.userAgentHeader,
         'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/116.0.0.0 Mobile Safari/537.36',
       );
       headers?.forEach((k, v) => req.headers.set(k, v));
       final body = fields.entries
-          .map((e) => '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}')
+          .map(
+            (e) =>
+                '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}',
+          )
           .join('&');
       req.add(utf8.encode(body));
       final resp = await req.close().timeout(const Duration(seconds: 12));
@@ -1583,12 +1907,21 @@ class PlatformPlaylistImporter {
     }
   }
 
-  /// 酷狗 Android 接口参数签名（用于 pubsongs v2/get_other_list_file 全量分页）
-  static String signKugouParams(Map<String, String> params) {
-    const salt = 'OIlwieks28dk2k092lksi2UIkp';
+  /// 酷狗接口参数签名（支持标准版 1005 盐、概念版 3116 盐与 Web 1014 盐，以及 POST body 联合签名）
+  static String signKugouParams(
+    Map<String, String> params, {
+    String body = '',
+    bool isWeb = false,
+    bool isLite = false,
+  }) {
+    final salt = isWeb
+        ? 'NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt'
+        : (isLite
+              ? 'LnT6xpN3khm36zse0QzvmgTZ3waWdRSA'
+              : 'OIlwieks28dk2k092lksi2UIkp');
     final keys = params.keys.toList()..sort();
     final joined = keys.map((k) => '$k=${params[k]}').join();
-    return computeMd5Hex('$salt$joined$salt');
+    return computeMd5Hex('$salt$joined$body$salt');
   }
 
   /// 纯 Dart RFC-1321 MD5（零额外依赖）
@@ -1604,28 +1937,136 @@ class PlatformPlaylistImporter {
     bd.setUint32(buf.length - 4, (bitLen >> 32) & 0xFFFFFFFF, Endian.little);
 
     const s = <int>[
-      7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-      5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-      4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-      6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+      7,
+      12,
+      17,
+      22,
+      7,
+      12,
+      17,
+      22,
+      7,
+      12,
+      17,
+      22,
+      7,
+      12,
+      17,
+      22,
+      5,
+      9,
+      14,
+      20,
+      5,
+      9,
+      14,
+      20,
+      5,
+      9,
+      14,
+      20,
+      5,
+      9,
+      14,
+      20,
+      4,
+      11,
+      16,
+      23,
+      4,
+      11,
+      16,
+      23,
+      4,
+      11,
+      16,
+      23,
+      4,
+      11,
+      16,
+      23,
+      6,
+      10,
+      15,
+      21,
+      6,
+      10,
+      15,
+      21,
+      6,
+      10,
+      15,
+      21,
+      6,
+      10,
+      15,
+      21,
     ];
     const k = <int>[
-      0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee,
-      0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
-      0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be,
-      0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
-      0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
-      0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
-      0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
-      0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
-      0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c,
-      0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
-      0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05,
-      0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
-      0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039,
-      0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-      0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
-      0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+      0xd76aa478,
+      0xe8c7b756,
+      0x242070db,
+      0xc1bdceee,
+      0xf57c0faf,
+      0x4787c62a,
+      0xa8304613,
+      0xfd469501,
+      0x698098d8,
+      0x8b44f7af,
+      0xffff5bb1,
+      0x895cd7be,
+      0x6b901122,
+      0xfd987193,
+      0xa679438e,
+      0x49b40821,
+      0xf61e2562,
+      0xc040b340,
+      0x265e5a51,
+      0xe9b6c7aa,
+      0xd62f105d,
+      0x02441453,
+      0xd8a1e681,
+      0xe7d3fbc8,
+      0x21e1cde6,
+      0xc33707d6,
+      0xf4d50d87,
+      0x455a14ed,
+      0xa9e3e905,
+      0xfcefa3f8,
+      0x676f02d9,
+      0x8d2a4c8a,
+      0xfffa3942,
+      0x8771f681,
+      0x6d9d6122,
+      0xfde5380c,
+      0xa4beea44,
+      0x4bdecfa9,
+      0xf6bb4b60,
+      0xbebfbc70,
+      0x289b7ec6,
+      0xeaa127fa,
+      0xd4ef3085,
+      0x04881d05,
+      0xd9d4d039,
+      0xe6db99e5,
+      0x1fa27cf8,
+      0xc4ac5665,
+      0xf4292244,
+      0x432aff97,
+      0xab9423a7,
+      0xfc93a039,
+      0x655b59c3,
+      0x8f0ccc92,
+      0xffeff47d,
+      0x85845dd1,
+      0x6fa87e4f,
+      0xfe2ce6e0,
+      0xa3014314,
+      0x4e0811a1,
+      0xf7537e82,
+      0xbd3af235,
+      0x2ad7d2bb,
+      0xeb86d391,
     ];
 
     int a0 = 0x67452301;

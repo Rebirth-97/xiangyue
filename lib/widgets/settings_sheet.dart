@@ -1,9 +1,13 @@
 import 'dart:async';
+
 import 'app_themes.dart';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+
 import '../models/audio_format_spec.dart';
 import '../models/mock_music_data.dart';
+import '../models/platform_account_models.dart';
 import '../models/player_settings.dart';
 import '../services/app_storage_service.dart';
 import '../services/config_backup_service_web.dart'
@@ -14,13 +18,15 @@ import '../services/download_service_web.dart'
     if (dart.library.io) '../services/download_service_io.dart';
 import '../services/library_scanner_web.dart'
     if (dart.library.io) '../services/library_scanner_io.dart';
+import '../services/platform_account_service_web.dart'
+    if (dart.library.io) '../services/platform_account_service_io.dart';
 import '../services/platform_playlist_importer_web.dart'
     if (dart.library.io) '../services/platform_playlist_importer_io.dart';
 import 'download_confirm_dialog.dart';
 import 'gitee_feedback_update_panel.dart';
-import 'lan_scanner_web.dart'
-    if (dart.library.io) 'lan_scanner_io.dart';
+import 'lan_scanner_web.dart' if (dart.library.io) 'lan_scanner_io.dart';
 import 'local_directory_picker.dart';
+import 'platform_account_import_sheet.dart';
 import 'song_list_page.dart';
 
 /// 《享乐》专业级全功能设置中心 BottomSheet。
@@ -37,6 +43,7 @@ class SettingsSheet extends StatefulWidget {
     this.currentSong,
     required this.onSettingsChanged,
     required this.onPlatformSongsImported,
+    this.onAccountBatchImported,
     this.onSourceSongsScanned,
     this.onPlayOnlineSong,
     this.onCaptureAppState,
@@ -51,9 +58,20 @@ class SettingsSheet extends StatefulWidget {
   final PlayerSettings settings;
   final SongInfo? currentSong;
   final VoidCallback onSettingsChanged;
-  final int Function(List<SongInfo> songs, ThirdPartyPlatform platform) onPlatformSongsImported;
-  final void Function(LibrarySource source, List<SongInfo> songs, String message)?
-      onSourceSongsScanned;
+  final int Function(List<SongInfo> songs, ThirdPartyPlatform platform)
+  onPlatformSongsImported;
+  final void Function(
+    ThirdPartyPlatform platform,
+    AccountBatchImportResult result,
+    AccountImportSelection selection,
+  )?
+  onAccountBatchImported;
+  final void Function(
+    LibrarySource source,
+    List<SongInfo> songs,
+    String message,
+  )?
+  onSourceSongsScanned;
   final ValueChanged<SongInfo>? onPlayOnlineSong;
   final PersistedAppState Function()? onCaptureAppState;
   final Future<void> Function(PersistedAppState restored)? onRestoreAppState;
@@ -61,7 +79,8 @@ class SettingsSheet extends StatefulWidget {
   final List<SongInfo> Function(String platformId)? getPlatformSongs;
   final Set<String>? favoriteSongIds;
   final ValueChanged<String>? onToggleFavoriteById;
-  final Future<void> Function(SongInfo song, BuildContext dialogContext)? onDownloadSong;
+  final Future<void> Function(SongInfo song, BuildContext dialogContext)?
+  onDownloadSong;
 
   @override
   State<SettingsSheet> createState() => _SettingsSheetState();
@@ -126,159 +145,167 @@ class _SettingsSheetState extends State<SettingsSheet> {
       minScaleFactor: 0.85,
       maxScaleFactor: 1.10,
       child: Theme(
-      data: ThemeData.light(useMaterial3: true).copyWith(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: accent,
-          brightness: Brightness.light,
+        data: ThemeData.light(useMaterial3: true).copyWith(
+          colorScheme: ColorScheme.fromSeed(
+            seedColor: accent,
+            brightness: Brightness.light,
+          ),
         ),
-      ),
-      child: Container(
-        height: sheetHeight,
-        decoration: const BoxDecoration(
-          color: _bgSurface,
-          borderRadius: BorderRadius.vertical(top: Radius.circular(30)),
-        ),
-      child: SafeArea(
-        top: false,
-        child: Column(
-          children: [
-            const SizedBox(height: 10),
-            Container(
-              width: 42,
-              height: 4.5,
-              decoration: BoxDecoration(
-                color: const Color(0xFFCBD9E6),
-                borderRadius: BorderRadius.circular(999),
-              ),
-            ),
-            // 顶栏标题与关闭按钮（固定骨架，防换行自适应）
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 12, 12, 8),
-              child: Row(
-                children: [
-                  Container(
-                    width: 34,
-                    height: 34,
-                    decoration: BoxDecoration(
-                      color: accent.withValues(alpha: 0.14),
-                      borderRadius: BorderRadius.circular(11),
-                    ),
-                    child: Icon(Icons.tune_rounded, color: accent, size: 20),
+        child: Container(
+          height: sheetHeight,
+          decoration: const BoxDecoration(
+            color: _bgSurface,
+            borderRadius: BorderRadius.vertical(top: Radius.circular(30)),
+          ),
+          child: SafeArea(
+            top: false,
+            child: Column(
+              children: [
+                const SizedBox(height: 10),
+                Container(
+                  width: 42,
+                  height: 4.5,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFCBD9E6),
+                    borderRadius: BorderRadius.circular(999),
                   ),
-                  const SizedBox(width: 10),
-                  const Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '享乐 · 专业设置中心',
-                          maxLines: 1,
-                          softWrap: false,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: _inkPrimary,
-                            fontSize: 16.5,
-                            fontWeight: FontWeight.w700,
-                          ),
+                ),
+                // 顶栏标题与关闭按钮（固定骨架，防换行自适应）
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 12, 12, 8),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 34,
+                        height: 34,
+                        decoration: BoxDecoration(
+                          color: accent.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(11),
                         ),
-                        Text(
-                          '曲库音源 · 主题外观 · 音质歌词 · 备份更新',
-                          maxLines: 1,
-                          softWrap: false,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: _inkSecondary,
-                            fontSize: 11.5,
-                          ),
+                        child: Icon(
+                          Icons.tune_rounded,
+                          color: accent,
+                          size: 20,
                         ),
+                      ),
+                      const SizedBox(width: 10),
+                      const Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '享乐 · 专业设置中心',
+                              maxLines: 1,
+                              softWrap: false,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: _inkPrimary,
+                                fontSize: 16.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            Text(
+                              '曲库音源 · 主题外观 · 音质歌词 · 备份更新',
+                              maxLines: 1,
+                              softWrap: false,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: _inkSecondary,
+                                fontSize: 11.5,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: '关闭设置',
+                        onPressed: () => Navigator.of(context).pop(),
+                        icon: const Icon(
+                          Icons.close_rounded,
+                          color: _inkSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+
+                // 6 大核心模块 2 行 × 3 列等宽网格（高内聚、宽边距、零挤压换行）
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: Column(
+                    children: [
+                      _buildSettingsTabRow(0, 3, gap: 8.0),
+                      const SizedBox(height: 8.0),
+                      _buildSettingsTabRow(3, 6, gap: 8.0),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 10),
+
+                // 二级子标签固定区（移出 SingleChildScrollView，避免与滚动手势竞争）
+                if (_selectedTab == 0)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                    child: _buildSubSegmentBar(
+                      items: const [
+                        (label: '曲库源', icon: Icons.cloud_queue_rounded),
+                        (label: '自定义音源', icon: Icons.code_rounded),
+                        (label: '平台导入', icon: Icons.playlist_add_rounded),
                       ],
+                      selectedIndex: _sourceSubTab,
+                      onChanged: (idx) => setState(() => _sourceSubTab = idx),
+                    ),
+                  )
+                else if (_selectedTab == 2)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                    child: _buildSubSegmentBar(
+                      items: const [
+                        (label: '音质引擎', icon: Icons.graphic_eq_rounded),
+                        (label: '歌词适配', icon: Icons.subtitles_rounded),
+                      ],
+                      selectedIndex: _audioLyricsSubTab,
+                      onChanged: (idx) =>
+                          setState(() => _audioLyricsSubTab = idx),
+                    ),
+                  )
+                else if (_selectedTab == 5)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                    child: _buildSubSegmentBar(
+                      items: const [
+                        (label: '反馈需求', icon: Icons.feedback_outlined),
+                        (label: '版本更新', icon: Icons.system_update_rounded),
+                      ],
+                      selectedIndex: _serviceSubTab,
+                      onChanged: (idx) => setState(() => _serviceSubTab = idx),
                     ),
                   ),
-                  IconButton(
-                    tooltip: '关闭设置',
-                    onPressed: () => Navigator.of(context).pop(),
-                    icon: const Icon(Icons.close_rounded, color: _inkSecondary),
+
+                // 当前模块正文（独立滚动隔离，底部安全内边距）
+                Expanded(
+                  child: SingleChildScrollView(
+                    padding: EdgeInsets.fromLTRB(
+                      16,
+                      4,
+                      16,
+                      24 + MediaQuery.viewInsetsOf(context).bottom,
+                    ),
+                    physics: const BouncingScrollPhysics(),
+                    child: switch (_selectedTab) {
+                      0 => _buildMusicSourcesHubTab(),
+                      1 => _buildThemeAppearanceTab(),
+                      2 => _buildAudioLyricsHubTab(),
+                      3 => _buildDownloadManagerTab(),
+                      4 => _buildBackupRestoreTab(),
+                      _ => _buildFeedbackAndUpdateHubTab(),
+                    },
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
-
-            // 6 大核心模块 2 行 × 3 列等宽网格（高内聚、宽边距、零挤压换行）
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Column(
-                children: [
-                  _buildSettingsTabRow(0, 3, gap: 8.0),
-                  const SizedBox(height: 8.0),
-                  _buildSettingsTabRow(3, 6, gap: 8.0),
-                ],
-              ),
-            ),
-            const SizedBox(height: 10),
-
-            // 二级子标签固定区（移出 SingleChildScrollView，避免与滚动手势竞争）
-            if (_selectedTab == 0)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-                child: _buildSubSegmentBar(
-                  items: const [
-                    (label: '曲库源', icon: Icons.cloud_queue_rounded),
-                    (label: '自定义音源', icon: Icons.code_rounded),
-                    (label: '平台导入', icon: Icons.playlist_add_rounded),
-                  ],
-                  selectedIndex: _sourceSubTab,
-                  onChanged: (idx) => setState(() => _sourceSubTab = idx),
-                ),
-              )
-            else if (_selectedTab == 2)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-                child: _buildSubSegmentBar(
-                  items: const [
-                    (label: '音质引擎', icon: Icons.graphic_eq_rounded),
-                    (label: '歌词适配', icon: Icons.subtitles_rounded),
-                  ],
-                  selectedIndex: _audioLyricsSubTab,
-                  onChanged: (idx) => setState(() => _audioLyricsSubTab = idx),
-                ),
-              )
-            else if (_selectedTab == 5)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-                child: _buildSubSegmentBar(
-                  items: const [
-                    (label: '反馈需求', icon: Icons.feedback_outlined),
-                    (label: '版本更新', icon: Icons.system_update_rounded),
-                  ],
-                  selectedIndex: _serviceSubTab,
-                  onChanged: (idx) => setState(() => _serviceSubTab = idx),
-                ),
-              ),
-
-            // 当前模块正文（独立滚动隔离，底部安全内边距）
-            Expanded(
-              child: SingleChildScrollView(
-                padding: EdgeInsets.fromLTRB(
-                  16,
-                  4,
-                  16,
-                  24 + MediaQuery.viewInsetsOf(context).bottom,
-                ),
-                physics: const BouncingScrollPhysics(),
-                child: switch (_selectedTab) {
-                  0 => _buildMusicSourcesHubTab(),
-                  1 => _buildThemeAppearanceTab(),
-                  2 => _buildAudioLyricsHubTab(),
-                  3 => _buildDownloadManagerTab(),
-                  4 => _buildBackupRestoreTab(),
-                  _ => _buildFeedbackAndUpdateHubTab(),
-                },
-              ),
-            ),
-          ],
+          ),
         ),
-      ),
-      ),
       ),
     );
   }
@@ -322,8 +349,14 @@ class _SettingsSheetState extends State<SettingsSheet> {
           '${restored.settings.customPlaylists.length} 个自建歌单 · ${restored.playlist.length} 首曲目 · ${restored.favoriteSongIds.length} 首收藏',
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.of(dctx).pop(false), child: const Text('取消')),
-          FilledButton(onPressed: () => Navigator.of(dctx).pop(true), child: const Text('恢复')),
+          TextButton(
+            onPressed: () => Navigator.of(dctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dctx).pop(true),
+            child: const Text('恢复'),
+          ),
         ],
       ),
     );
@@ -349,7 +382,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
     if (capture == null) return;
     final text = await ConfigBackupService.exportToJsonText(capture());
     await Clipboard.setData(ClipboardData(text: text));
-    _setBackupBanner('配置码已复制到剪贴板（${(text.length / 1024).toStringAsFixed(1)} KB）', true);
+    _setBackupBanner(
+      '配置码已复制到剪贴板（${(text.length / 1024).toStringAsFixed(1)} KB）',
+      true,
+    );
   }
 
   Future<void> _restoreFromClipboard() async {
@@ -369,7 +405,12 @@ class _SettingsSheetState extends State<SettingsSheet> {
 
   Widget _buildConfigBackupRestoreCard() {
     final accent = _themeAccent;
-    Widget action(IconData icon, String label, VoidCallback onTap, {bool primary = false}) {
+    Widget action(
+      IconData icon,
+      String label,
+      VoidCallback onTap, {
+      bool primary = false,
+    }) {
       return Expanded(
         child: primary
             ? FilledButton.icon(
@@ -377,7 +418,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   backgroundColor: accent,
                   foregroundColor: Colors.white,
                   padding: const EdgeInsets.symmetric(vertical: 11),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(13)),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(13),
+                  ),
                 ),
                 onPressed: _isBackupBusy ? null : onTap,
                 icon: Icon(icon, size: 16),
@@ -386,7 +429,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   maxLines: 1,
                   softWrap: false,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               )
             : OutlinedButton.icon(
@@ -394,7 +440,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   foregroundColor: _inkPrimary,
                   side: const BorderSide(color: _borderSoft),
                   padding: const EdgeInsets.symmetric(vertical: 11),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(13)),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(13),
+                  ),
                 ),
                 onPressed: _isBackupBusy ? null : onTap,
                 icon: Icon(icon, size: 16, color: accent),
@@ -403,7 +451,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   maxLines: 1,
                   softWrap: false,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
       );
@@ -421,18 +472,29 @@ class _SettingsSheetState extends State<SettingsSheet> {
         children: [
           Row(
             children: [
-              Icon(Icons.settings_backup_restore_rounded, color: accent, size: 20),
+              Icon(
+                Icons.settings_backup_restore_rounded,
+                color: accent,
+                size: 20,
+              ),
               const SizedBox(width: 8),
               const Text(
                 '应用配置备份与恢复',
-                style: TextStyle(color: _inkPrimary, fontSize: 15, fontWeight: FontWeight.w700),
+                style: TextStyle(
+                  color: _inkPrimary,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w700,
+                ),
               ),
               const Spacer(),
               if (_isBackupBusy)
                 SizedBox(
                   width: 14,
                   height: 14,
-                  child: CircularProgressIndicator(strokeWidth: 2, color: accent),
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: accent,
+                  ),
                 ),
             ],
           ),
@@ -440,14 +502,28 @@ class _SettingsSheetState extends State<SettingsSheet> {
           Text(
             '当前：${_settings.librarySources.length} 个曲库源 · ${_settings.customSources.length} 个音源 · ${_settings.customPlaylists.length} 个自建歌单\n'
             '包含曲库源与 NAS 账号、JS 音源脚本、音源仓库、导入歌单与曲目、收藏、主题/歌词/音质/下载/布局偏好。重装 App 后可导入备份一键恢复。',
-            style: const TextStyle(color: _inkSecondary, fontSize: 11.5, height: 1.45),
+            style: const TextStyle(
+              color: _inkSecondary,
+              fontSize: 11.5,
+              height: 1.45,
+            ),
           ),
           const SizedBox(height: 12),
           Row(
             children: [
-              action(Icons.save_alt_rounded, '备份配置文件', _runBackupExport, primary: true),
+              action(
+                Icons.save_alt_rounded,
+                '备份配置文件',
+                _runBackupExport,
+                primary: true,
+              ),
               const SizedBox(width: 8),
-              action(Icons.restore_page_outlined, '恢复配置', _runBackupImportFile, primary: true),
+              action(
+                Icons.restore_page_outlined,
+                '恢复配置',
+                _runBackupImportFile,
+                primary: true,
+              ),
             ],
           ),
           const SizedBox(height: 8),
@@ -455,7 +531,11 @@ class _SettingsSheetState extends State<SettingsSheet> {
             children: [
               action(Icons.copy_rounded, '复制配置码', _copyBackupToClipboard),
               const SizedBox(width: 8),
-              action(Icons.content_paste_rounded, '粘贴配置码恢复', _restoreFromClipboard),
+              action(
+                Icons.content_paste_rounded,
+                '粘贴配置码恢复',
+                _restoreFromClipboard,
+              ),
             ],
           ),
           if (_backupBannerText != null) ...[
@@ -472,7 +552,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
               child: Text(
                 _backupBannerText!,
                 style: TextStyle(
-                  color: _backupBannerSuccess ? accent : const Color(0xFFB91C1C),
+                  color: _backupBannerSuccess
+                      ? accent
+                      : const Color(0xFFB91C1C),
                   fontSize: 12,
                   fontWeight: FontWeight.w600,
                 ),
@@ -486,7 +568,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
 
   /// 模块 3：音质与歌词中心（合并原「音质引擎」与「歌词适配」，通过固定二级胶囊切换）
   Widget _buildAudioLyricsHubTab() {
-    return _audioLyricsSubTab == 0 ? _buildAudioEngineTab() : _buildLyricsAdaptTab();
+    return _audioLyricsSubTab == 0
+        ? _buildAudioEngineTab()
+        : _buildLyricsAdaptTab();
   }
 
   /// 模块 5：配置备份与恢复中心（由顶栏独立归位至核心六大模块）
@@ -532,9 +616,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
               decoration: BoxDecoration(
                 color: active ? accent : _cardBg,
                 borderRadius: BorderRadius.circular(14),
-                border: Border.all(
-                  color: active ? accent : _borderSoft,
-                ),
+                border: Border.all(color: active ? accent : _borderSoft),
                 boxShadow: active
                     ? [
                         BoxShadow(
@@ -644,7 +726,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
                             style: TextStyle(
                               color: active ? _inkPrimary : _inkSecondary,
                               fontSize: 12.5,
-                              fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                              fontWeight: active
+                                  ? FontWeight.w700
+                                  : FontWeight.w500,
                             ),
                           ),
                         ],
@@ -702,10 +786,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
             gradient: LinearGradient(
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
-              colors: [
-                accent.withValues(alpha: 0.14),
-                Colors.white,
-              ],
+              colors: [accent.withValues(alpha: 0.14), Colors.white],
             ),
             borderRadius: BorderRadius.circular(18),
             border: Border.all(color: accent.withValues(alpha: 0.30)),
@@ -718,13 +799,17 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 decoration: BoxDecoration(
                   color: Colors.white,
                   shape: BoxShape.circle,
-                  border: Border.all(color: accent.withValues(alpha: 0.40), width: 1.5),
+                  border: Border.all(
+                    color: accent.withValues(alpha: 0.40),
+                    width: 1.5,
+                  ),
                 ),
                 clipBehavior: Clip.antiAlias,
                 child: Image.asset(
                   roleAsset,
                   fit: BoxFit.contain,
-                  errorBuilder: (_, _, _) => Icon(Icons.face_rounded, color: accent, size: 28),
+                  errorBuilder: (_, _, _) =>
+                      Icon(Icons.face_rounded, color: accent, size: 28),
                 ),
               ),
               const SizedBox(width: 12),
@@ -737,7 +822,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                         Container(
                           width: 10,
                           height: 10,
-                          decoration: BoxDecoration(color: accent, shape: BoxShape.circle),
+                          decoration: BoxDecoration(
+                            color: accent,
+                            shape: BoxShape.circle,
+                          ),
                         ),
                         const SizedBox(width: 6),
                         Flexible(
@@ -761,7 +849,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                       maxLines: 1,
                       softWrap: false,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: _inkSecondary, fontSize: 11.5),
+                      style: const TextStyle(
+                        color: _inkSecondary,
+                        fontSize: 11.5,
+                      ),
                     ),
                   ],
                 ),
@@ -785,14 +876,22 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     '界面主题强调色',
                     maxLines: 1,
                     softWrap: false,
-                    style: TextStyle(color: _inkPrimary, fontSize: 14.5, fontWeight: FontWeight.w700),
+                    style: TextStyle(
+                      color: _inkPrimary,
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                 ],
               ),
               const SizedBox(height: 4),
               const Text(
                 '切换设置中心与交互高亮色调，偏好会自动持久化并支持配置备份',
-                style: TextStyle(color: _inkSecondary, fontSize: 11.5, height: 1.35),
+                style: TextStyle(
+                  color: _inkSecondary,
+                  fontSize: 11.5,
+                  height: 1.35,
+                ),
               ),
               const SizedBox(height: 10),
               Wrap(
@@ -809,7 +908,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     },
                     child: AnimatedContainer(
                       duration: const Duration(milliseconds: 180),
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
                       decoration: BoxDecoration(
                         color: selected
                             ? item.accentColor.withValues(alpha: 0.12)
@@ -831,7 +933,11 @@ class _SettingsSheetState extends State<SettingsSheet> {
                               shape: BoxShape.circle,
                             ),
                             child: selected
-                                ? const Icon(Icons.check_rounded, size: 10, color: Colors.white)
+                                ? const Icon(
+                                    Icons.check_rounded,
+                                    size: 10,
+                                    color: Colors.white,
+                                  )
                                 : null,
                           ),
                           const SizedBox(width: 6),
@@ -842,7 +948,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
                             style: TextStyle(
                               color: selected ? item.accentColor : _inkPrimary,
                               fontSize: 12,
-                              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                              fontWeight: selected
+                                  ? FontWeight.w700
+                                  : FontWeight.w500,
                             ),
                           ),
                         ],
@@ -850,6 +958,17 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     ),
                   );
                 }).toList(),
+              ),
+              const SizedBox(height: 10),
+              const Divider(height: 1, color: _borderSoft),
+              _switchRow(
+                title: '全局统一主题配色（聚合开关）',
+                subtitle: '默认关闭（播放页、侧滑栏与音乐气泡随歌曲情绪自动换色）；开启后全局所有界面统一采用上方固定主题配色',
+                value: _settings.globalFixedThemeEnabled,
+                onChanged: (v) {
+                  _settings.globalFixedThemeEnabled = v;
+                  _notifyChanged();
+                },
               ),
             ],
           ),
@@ -937,11 +1056,16 @@ class _SettingsSheetState extends State<SettingsSheet> {
               backgroundColor: _accentGreen,
               foregroundColor: Colors.white,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
             ),
             onPressed: () => _openSourceEditorDialog(),
             icon: const Icon(Icons.add_rounded, size: 18),
-            label: const Text('添加源', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+            label: const Text(
+              '添加源',
+              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+            ),
           ),
         ),
         const SizedBox(height: 10),
@@ -965,16 +1089,22 @@ class _SettingsSheetState extends State<SettingsSheet> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Icon(
-                  _scanBannerSuccess ? Icons.check_circle_outline_rounded : Icons.error_outline_rounded,
+                  _scanBannerSuccess
+                      ? Icons.check_circle_outline_rounded
+                      : Icons.error_outline_rounded,
                   size: 18,
-                  color: _scanBannerSuccess ? _accentGreen : const Color(0xFFEF4444),
+                  color: _scanBannerSuccess
+                      ? _accentGreen
+                      : const Color(0xFFEF4444),
                 ),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
                     _scanBannerText!,
                     style: TextStyle(
-                      color: _scanBannerSuccess ? _inkPrimary : const Color(0xFFB91C1C),
+                      color: _scanBannerSuccess
+                          ? _inkPrimary
+                          : const Color(0xFFB91C1C),
                       fontSize: 12,
                       height: 1.35,
                       fontWeight: FontWeight.w500,
@@ -1008,18 +1138,30 @@ class _SettingsSheetState extends State<SettingsSheet> {
         children: [
           const Row(
             children: [
-              Icon(Icons.face_retouching_natural_rounded, color: _accentGreen, size: 20),
+              Icon(
+                Icons.face_retouching_natural_rounded,
+                color: _accentGreen,
+                size: 20,
+              ),
               SizedBox(width: 8),
               Text(
                 '听歌陪伴 IP 角色切换',
-                style: TextStyle(color: _inkPrimary, fontSize: 15, fontWeight: FontWeight.w700),
+                style: TextStyle(
+                  color: _inkPrimary,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w700,
+                ),
               ),
             ],
           ),
           const SizedBox(height: 4),
           const Text(
             '男孩与女孩角色均支持颈部轻微摇摆、呼吸微动及随歌曲情绪「悲·欢·离·合」连续五官变化',
-            style: TextStyle(color: _inkSecondary, fontSize: 11.5, height: 1.35),
+            style: TextStyle(
+              color: _inkSecondary,
+              fontSize: 11.5,
+              height: 1.35,
+            ),
           ),
           const SizedBox(height: 10),
           Row(
@@ -1043,7 +1185,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     },
                     child: AnimatedContainer(
                       duration: const Duration(milliseconds: 200),
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 10,
+                      ),
                       decoration: BoxDecoration(
                         color: selected
                             ? _accentGreen.withValues(alpha: 0.10)
@@ -1074,7 +1219,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: TextStyle(
-                                          color: selected ? _accentGreen : _inkPrimary,
+                                          color: selected
+                                              ? _accentGreen
+                                              : _inkPrimary,
                                           fontSize: 13.5,
                                           fontWeight: FontWeight.w700,
                                         ),
@@ -1095,7 +1242,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                   role.subtitle,
                                   maxLines: 2,
                                   overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(color: _inkSecondary, fontSize: 10.5),
+                                  style: const TextStyle(
+                                    color: _inkSecondary,
+                                    fontSize: 10.5,
+                                  ),
                                 ),
                               ],
                             ),
@@ -1134,7 +1284,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
         color: _cardBg,
         borderRadius: BorderRadius.circular(18),
         border: Border.all(
-          color: src.enabled ? _accentGreen.withValues(alpha: 0.45) : _borderSoft,
+          color: src.enabled
+              ? _accentGreen.withValues(alpha: 0.45)
+              : _borderSoft,
         ),
       ),
       child: Column(
@@ -1145,7 +1297,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
             children: [
               Flexible(
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
                   decoration: BoxDecoration(
                     color: typeColor.withValues(alpha: 0.12),
                     borderRadius: BorderRadius.circular(8),
@@ -1166,7 +1321,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
               if (_settings.isLibraryKeySelected('src:${src.id}'))
                 Container(
                   margin: const EdgeInsets.only(right: 6),
-                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
                   decoration: BoxDecoration(
                     color: _accentGreen.withValues(alpha: 0.14),
                     borderRadius: BorderRadius.circular(999),
@@ -1218,27 +1376,41 @@ class _SettingsSheetState extends State<SettingsSheet> {
               Icon(Icons.circle, size: 8, color: statusColor),
               const SizedBox(width: 5),
               Text(
-                src.status == SourceConnectionStatus.connected && src.latencyMs != null
+                src.status == SourceConnectionStatus.connected &&
+                        src.latencyMs != null
                     ? '${src.status.label} · ${src.latencyMs}ms · ${src.trackCount} 首'
                     : '${src.status.label}${src.trackCount > 0 ? ' · ${src.trackCount} 首' : ''}',
-                style: TextStyle(color: statusColor, fontSize: 11.5, fontWeight: FontWeight.w500),
+                style: TextStyle(
+                  color: statusColor,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w500,
+                ),
               ),
               const Spacer(),
               TextButton.icon(
                 style: TextButton.styleFrom(
                   foregroundColor: _accentGreen,
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
                   minimumSize: Size.zero,
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 ),
                 onPressed: () => _openSourceEditorDialog(existing: src),
                 icon: const Icon(Icons.edit_outlined, size: 15),
-                label: const Text('编辑', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                label: const Text(
+                  '编辑',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                ),
               ),
               TextButton.icon(
                 style: TextButton.styleFrom(
                   foregroundColor: _inkPrimary,
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
                   minimumSize: Size.zero,
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 ),
@@ -1258,20 +1430,32 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 label: Text(
                   src.status == SourceConnectionStatus.checking
                       ? '扫描中...'
-                      : (src.type == LibrarySourceType.localPath ? '扫描曲目' : '扫描曲库'),
-                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                      : (src.type == LibrarySourceType.localPath
+                            ? '扫描曲目'
+                            : '扫描曲库'),
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
               if (_settings.librarySources.length > 1)
                 IconButton(
                   tooltip: '删除此库源',
                   padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                  constraints: const BoxConstraints(
+                    minWidth: 32,
+                    minHeight: 32,
+                  ),
                   onPressed: () {
                     _settings.librarySources.removeWhere((e) => e.id == src.id);
                     _notifyChanged();
                   },
-                  icon: const Icon(Icons.delete_outline_rounded, size: 18, color: _inkSecondary),
+                  icon: const Icon(
+                    Icons.delete_outline_rounded,
+                    size: 18,
+                    color: _inkSecondary,
+                  ),
                 ),
             ],
           ),
@@ -1289,7 +1473,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
     final result = await LibraryScannerService.scanSource(src);
     if (!mounted) return;
 
-    src.status = result.success ? SourceConnectionStatus.connected : SourceConnectionStatus.error;
+    src.status = result.success
+        ? SourceConnectionStatus.connected
+        : SourceConnectionStatus.error;
     src.latencyMs = result.latencyMs;
     if (result.success) {
       src.enabled = true;
@@ -1306,19 +1492,25 @@ class _SettingsSheetState extends State<SettingsSheet> {
 
   Future<void> _openSourceEditorDialog({LibrarySource? existing}) async {
     final isEdit = existing != null;
-    LibrarySourceType selectedType = existing?.type ?? LibrarySourceType.publicServer;
+    LibrarySourceType selectedType =
+        existing?.type ?? LibrarySourceType.publicServer;
     String protocol = existing?.protocol ?? 'WebDAV';
     bool useTls = existing?.useTls ?? true;
     bool scanSubfolders = existing?.scanSubfolders ?? true;
     final nameCtrl = TextEditingController(text: existing?.name ?? '');
     final hostCtrl = TextEditingController(text: existing?.hostOrPath ?? '');
     final portCtrl = TextEditingController(
-      text: existing?.port?.toString() ??
+      text:
+          existing?.port?.toString() ??
           (selectedType == LibrarySourceType.lanNas ? '445' : '443'),
     );
-    final pathCtrl = TextEditingController(text: existing?.remotePath ?? '/music');
+    final pathCtrl = TextEditingController(
+      text: existing?.remotePath ?? '/music',
+    );
     final userCtrl = TextEditingController(text: existing?.username ?? '');
-    final passCtrl = TextEditingController(text: existing?.passwordOrToken ?? '');
+    final passCtrl = TextEditingController(
+      text: existing?.passwordOrToken ?? '',
+    );
 
     bool isScanningLan = false;
     LanScanResult? lanScanResult;
@@ -1326,16 +1518,16 @@ class _SettingsSheetState extends State<SettingsSheet> {
     ConnectionTestResult? connTestResult;
 
     List<String> protocolsFor(LibrarySourceType t) => switch (t) {
-          LibrarySourceType.publicServer => [
-              'WebDAV',
-              'Navidrome / Subsonic',
-              'Jellyfin',
-              'Emby',
-              'OpenAPI HTTP',
-            ],
-          LibrarySourceType.lanNas => ['SMB3', 'SMB2', 'WebDAV', 'NFS', 'DLNA'],
-          LibrarySourceType.localPath => ['Local FS'],
-        };
+      LibrarySourceType.publicServer => [
+        'WebDAV',
+        'Navidrome / Subsonic',
+        'Jellyfin',
+        'Emby',
+        'OpenAPI HTTP',
+      ],
+      LibrarySourceType.lanNas => ['SMB3', 'SMB2', 'WebDAV', 'NFS', 'DLNA'],
+      LibrarySourceType.localPath => ['Local FS'],
+    };
 
     await showDialog<void>(
       context: context,
@@ -1385,7 +1577,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
               child: AlertDialog(
                 backgroundColor: Colors.white,
                 surfaceTintColor: Colors.transparent,
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(24),
+                ),
                 title: Text(
                   isEdit ? '编辑曲库源配置' : '添加自定义曲库源',
                   style: const TextStyle(
@@ -1410,10 +1604,14 @@ class _SettingsSheetState extends State<SettingsSheet> {
                               label: Text(t.label),
                               selected: active,
                               backgroundColor: const Color(0xFFF0F5FA),
-                              selectedColor: _accentGreen.withValues(alpha: 0.15),
+                              selectedColor: _accentGreen.withValues(
+                                alpha: 0.15,
+                              ),
                               checkmarkColor: _accentGreen,
                               side: BorderSide(
-                                color: active ? _accentGreen : const Color(0xFFD5E3F0),
+                                color: active
+                                    ? _accentGreen
+                                    : const Color(0xFFD5E3F0),
                               ),
                               labelStyle: TextStyle(
                                 color: active ? _accentGreen : _inkPrimary,
@@ -1427,14 +1625,16 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                   connTestResult = null;
                                   lanScanResult = null;
                                   if (t == LibrarySourceType.publicServer) {
-                                    if (portCtrl.text.trim().isEmpty || portCtrl.text == '445') {
+                                    if (portCtrl.text.trim().isEmpty ||
+                                        portCtrl.text == '445') {
                                       portCtrl.text = '443';
                                     }
                                     if (pathCtrl.text.trim().isEmpty) {
                                       pathCtrl.text = '/webdav/music';
                                     }
                                   } else if (t == LibrarySourceType.lanNas) {
-                                    if (portCtrl.text.trim().isEmpty || portCtrl.text == '443') {
+                                    if (portCtrl.text.trim().isEmpty ||
+                                        portCtrl.text == '443') {
                                       portCtrl.text = '445';
                                     }
                                     if (pathCtrl.text.trim().isEmpty) {
@@ -1442,7 +1642,8 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                     }
                                   } else {
                                     if (hostCtrl.text.trim().isEmpty) {
-                                      hostCtrl.text = '/storage/emulated/0/Music';
+                                      hostCtrl.text =
+                                          '/storage/emulated/0/Music';
                                     }
                                     pathCtrl.text = '/storage/emulated/0/Music';
                                   }
@@ -1458,8 +1659,8 @@ class _SettingsSheetState extends State<SettingsSheet> {
                           hint: selectedType == LibrarySourceType.publicServer
                               ? '例如：我的阿里云音乐服'
                               : selectedType == LibrarySourceType.lanNas
-                                  ? '例如：客厅极空间 / 群晖 NAS'
-                                  : '例如：TF 卡无损曲库',
+                              ? '例如：客厅极空间 / 群晖 NAS'
+                              : '例如：TF 卡无损曲库',
                         ),
                         if (selectedType != LibrarySourceType.localPath) ...[
                           const SizedBox(height: 10),
@@ -1467,9 +1668,17 @@ class _SettingsSheetState extends State<SettingsSheet> {
                             initialValue: protocol,
                             decoration: _fieldDecoration('连接协议规范'),
                             dropdownColor: Colors.white,
-                            style: const TextStyle(color: _inkPrimary, fontSize: 13),
+                            style: const TextStyle(
+                              color: _inkPrimary,
+                              fontSize: 13,
+                            ),
                             items: protocols
-                                .map((p) => DropdownMenuItem(value: p, child: Text(p)))
+                                .map(
+                                  (p) => DropdownMenuItem(
+                                    value: p,
+                                    child: Text(p),
+                                  ),
+                                )
                                 .toList(),
                             onChanged: (v) {
                               if (v != null) setDialogState(() => protocol = v);
@@ -1493,31 +1702,43 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                 style: FilledButton.styleFrom(
                                   backgroundColor: _accentGreen,
                                   foregroundColor: Colors.white,
-                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 12,
+                                  ),
                                   shape: RoundedRectangleBorder(
                                     borderRadius: BorderRadius.circular(12),
                                   ),
                                 ),
                                 onPressed: () async {
-                                  final picked = await LocalDirectoryPickerDialog.show(
-                                    ctx,
-                                    initialPath: hostCtrl.text.trim().isEmpty
-                                        ? '/storage/emulated/0/Music'
-                                        : hostCtrl.text.trim(),
-                                    title: '选择本地歌曲目录',
-                                  );
+                                  final picked =
+                                      await LocalDirectoryPickerDialog.show(
+                                        ctx,
+                                        initialPath:
+                                            hostCtrl.text.trim().isEmpty
+                                            ? '/storage/emulated/0/Music'
+                                            : hostCtrl.text.trim(),
+                                        title: '选择本地歌曲目录',
+                                      );
                                   if (picked != null) {
                                     setDialogState(() {
                                       hostCtrl.text = picked;
                                     });
                                   }
                                 },
-                                icon: const Icon(Icons.folder_open_rounded, size: 16),
-                                label: const Text('浏览', style: TextStyle(fontSize: 12.5)),
+                                icon: const Icon(
+                                  Icons.folder_open_rounded,
+                                  size: 16,
+                                ),
+                                label: const Text(
+                                  '浏览',
+                                  style: TextStyle(fontSize: 12.5),
+                                ),
                               ),
                             ],
                           ),
-                        ] else if (selectedType == LibrarySourceType.lanNas) ...[
+                        ] else if (selectedType ==
+                            LibrarySourceType.lanNas) ...[
                           Row(
                             crossAxisAlignment: CrossAxisAlignment.center,
                             children: [
@@ -1533,7 +1754,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                 style: FilledButton.styleFrom(
                                   backgroundColor: _accentGreen,
                                   foregroundColor: Colors.white,
-                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 12,
+                                  ),
                                   shape: RoundedRectangleBorder(
                                     borderRadius: BorderRadius.circular(12),
                                   ),
@@ -1581,13 +1805,17 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                     const SizedBox(height: 2),
                                     Text(
                                       lanScanResult!.notice!,
-                                      style: const TextStyle(color: _inkSecondary, fontSize: 11),
+                                      style: const TextStyle(
+                                        color: _inkSecondary,
+                                        fontSize: 11,
+                                      ),
                                     ),
                                   ],
                                   if (lanScanResult!.devices.isNotEmpty) ...[
                                     const SizedBox(height: 6),
                                     ...lanScanResult!.devices.map((dev) {
-                                      final isPicked = hostCtrl.text.trim() == dev.ip;
+                                      final isPicked =
+                                          hostCtrl.text.trim() == dev.ip;
                                       return InkWell(
                                         borderRadius: BorderRadius.circular(8),
                                         onTap: () {
@@ -1595,7 +1823,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                           setDialogState(() {
                                             hostCtrl.text = dev.ip;
                                             portCtrl.text = dev.port.toString();
-                                            if (protocols.contains(dev.protocol)) {
+                                            if (protocols.contains(
+                                              dev.protocol,
+                                            )) {
                                               protocol = dev.protocol;
                                             }
                                             connTestResult = null;
@@ -1609,11 +1839,17 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                           ),
                                           decoration: BoxDecoration(
                                             color: isPicked
-                                                ? _accentGreen.withValues(alpha: 0.14)
+                                                ? _accentGreen.withValues(
+                                                    alpha: 0.14,
+                                                  )
                                                 : Colors.white,
-                                            borderRadius: BorderRadius.circular(8),
+                                            borderRadius: BorderRadius.circular(
+                                              8,
+                                            ),
                                             border: Border.all(
-                                              color: isPicked ? _accentGreen : _borderSoft,
+                                              color: isPicked
+                                                  ? _accentGreen
+                                                  : _borderSoft,
                                             ),
                                           ),
                                           child: Row(
@@ -1623,14 +1859,18 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                                     ? Icons.check_circle_rounded
                                                     : Icons.dns_outlined,
                                                 size: 15,
-                                                color: isPicked ? _accentGreen : _inkSecondary,
+                                                color: isPicked
+                                                    ? _accentGreen
+                                                    : _inkSecondary,
                                               ),
                                               const SizedBox(width: 6),
                                               Expanded(
                                                 child: Text(
                                                   '${dev.ip} · ${dev.protocol}:${dev.port}',
                                                   style: TextStyle(
-                                                    color: isPicked ? _accentGreen : _inkPrimary,
+                                                    color: isPicked
+                                                        ? _accentGreen
+                                                        : _inkPrimary,
                                                     fontSize: 12,
                                                     fontWeight: FontWeight.w600,
                                                   ),
@@ -1679,7 +1919,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                 flex: 3,
                                 child: _dialogTextField(
                                   controller: pathCtrl,
-                                  label: selectedType == LibrarySourceType.lanNas ? '共享目录' : '远程路径',
+                                  label:
+                                      selectedType == LibrarySourceType.lanNas
+                                      ? '共享目录'
+                                      : '远程路径',
                                   hint: '/music',
                                 ),
                               ),
@@ -1705,10 +1948,14 @@ class _SettingsSheetState extends State<SettingsSheet> {
                               activeThumbColor: _accentGreen,
                               title: const Text(
                                 '启用 HTTPS / TLS 安全传输',
-                                style: TextStyle(color: _inkPrimary, fontSize: 13),
+                                style: TextStyle(
+                                  color: _inkPrimary,
+                                  fontSize: 13,
+                                ),
                               ),
                               value: useTls,
-                              onChanged: (v) => setDialogState(() => useTls = v),
+                              onChanged: (v) =>
+                                  setDialogState(() => useTls = v),
                             ),
                           const SizedBox(height: 8),
                           // 局域网与远程服务配置编辑页内嵌「测试连接」按钮与实时结果
@@ -1718,12 +1965,17 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                 style: OutlinedButton.styleFrom(
                                   foregroundColor: _accentGreen,
                                   side: const BorderSide(color: _accentGreen),
-                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 8,
+                                  ),
                                   shape: RoundedRectangleBorder(
                                     borderRadius: BorderRadius.circular(10),
                                   ),
                                 ),
-                                onPressed: isTestingConn ? null : runConnectionTest,
+                                onPressed: isTestingConn
+                                    ? null
+                                    : runConnectionTest,
                                 icon: isTestingConn
                                     ? const SizedBox(
                                         width: 14,
@@ -1733,10 +1985,16 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                           color: _accentGreen,
                                         ),
                                       )
-                                    : const Icon(Icons.network_check_rounded, size: 16),
+                                    : const Icon(
+                                        Icons.network_check_rounded,
+                                        size: 16,
+                                      ),
                                 label: Text(
                                   isTestingConn ? '测试中...' : '测试连接',
-                                  style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                                  style: const TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
                                 ),
                               ),
                               const SizedBox(width: 8),
@@ -1762,10 +2020,14 @@ class _SettingsSheetState extends State<SettingsSheet> {
                             activeThumbColor: _accentGreen,
                             title: const Text(
                               '递归扫描子文件夹内无损曲目',
-                              style: TextStyle(color: _inkPrimary, fontSize: 13),
+                              style: TextStyle(
+                                color: _inkPrimary,
+                                fontSize: 13,
+                              ),
                             ),
                             value: scanSubfolders,
-                            onChanged: (v) => setDialogState(() => scanSubfolders = v),
+                            onChanged: (v) =>
+                                setDialogState(() => scanSubfolders = v),
                           ),
                         ],
                       ],
@@ -1775,10 +2037,15 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 actions: [
                   TextButton(
                     onPressed: () => Navigator.of(ctx).pop(),
-                    child: const Text('取消', style: TextStyle(color: _inkSecondary)),
+                    child: const Text(
+                      '取消',
+                      style: TextStyle(color: _inkSecondary),
+                    ),
                   ),
                   FilledButton(
-                    style: FilledButton.styleFrom(backgroundColor: _accentGreen),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: _accentGreen,
+                    ),
                     onPressed: () {
                       final host = hostCtrl.text.trim();
                       if (host.isEmpty) return;
@@ -1786,7 +2053,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
                           ? '${selectedType.label} ($host)'
                           : nameCtrl.text.trim();
                       final updated = LibrarySource(
-                        id: existing?.id ?? 'src_${DateTime.now().millisecondsSinceEpoch}',
+                        id:
+                            existing?.id ??
+                            'src_${DateTime.now().millisecondsSinceEpoch}',
                         name: title,
                         type: selectedType,
                         protocol: protocol,
@@ -1794,7 +2063,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
                         port: selectedType == LibrarySourceType.localPath
                             ? null
                             : int.tryParse(portCtrl.text.trim()),
-                        remotePath: pathCtrl.text.trim().isEmpty ? '/' : pathCtrl.text.trim(),
+                        remotePath: pathCtrl.text.trim().isEmpty
+                            ? '/'
+                            : pathCtrl.text.trim(),
                         username: userCtrl.text.trim(),
                         passwordOrToken: passCtrl.text.trim(),
                         useTls: useTls,
@@ -1802,15 +2073,17 @@ class _SettingsSheetState extends State<SettingsSheet> {
                         enabled: true,
                         status: connTestResult != null
                             ? (connTestResult!.success
-                                ? SourceConnectionStatus.connected
-                                : SourceConnectionStatus.error)
+                                  ? SourceConnectionStatus.connected
+                                  : SourceConnectionStatus.error)
                             : (existing?.status ?? SourceConnectionStatus.idle),
-                        latencyMs: connTestResult?.latencyMs ?? existing?.latencyMs,
+                        latencyMs:
+                            connTestResult?.latencyMs ?? existing?.latencyMs,
                         trackCount: existing?.trackCount ?? 0,
                       );
                       if (isEdit) {
-                        final idx =
-                            _settings.librarySources.indexWhere((e) => e.id == existing.id);
+                        final idx = _settings.librarySources.indexWhere(
+                          (e) => e.id == existing.id,
+                        );
                         if (idx != -1) {
                           _settings.librarySources[idx] = updated;
                         }
@@ -1857,36 +2130,68 @@ class _SettingsSheetState extends State<SettingsSheet> {
               style: FilledButton.styleFrom(
                 backgroundColor: _accentGreen,
                 foregroundColor: Colors.white,
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 9,
+                ),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
               ),
               onPressed: _openRepoBrowserDialog,
               icon: const Icon(Icons.cloud_download_rounded, size: 17),
-              label: const Text('浏览在线音源库', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+              label: const Text(
+                '浏览在线音源库',
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+              ),
             ),
             OutlinedButton.icon(
               style: OutlinedButton.styleFrom(
                 foregroundColor: _inkPrimary,
                 side: const BorderSide(color: _borderSoft),
                 backgroundColor: Colors.white,
-                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 11,
+                  vertical: 9,
+                ),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
               ),
               onPressed: _openImportJsUrlDialog,
-              icon: const Icon(Icons.link_rounded, size: 17, color: _accentGreen),
-              label: const Text('链接导入', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+              icon: const Icon(
+                Icons.link_rounded,
+                size: 17,
+                color: _accentGreen,
+              ),
+              label: const Text(
+                '链接导入',
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+              ),
             ),
             OutlinedButton.icon(
               style: OutlinedButton.styleFrom(
                 foregroundColor: _inkPrimary,
                 side: const BorderSide(color: _borderSoft),
                 backgroundColor: Colors.white,
-                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 11,
+                  vertical: 9,
+                ),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
               ),
               onPressed: _openImportLocalJsDialog,
-              icon: const Icon(Icons.folder_open_rounded, size: 17, color: _accentGreen),
-              label: const Text('本地 .js', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+              icon: const Icon(
+                Icons.folder_open_rounded,
+                size: 17,
+                color: _accentGreen,
+              ),
+              label: const Text(
+                '本地 .js',
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+              ),
             ),
           ],
         ),
@@ -1927,19 +2232,84 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 SizedBox(height: 6),
                 Text(
                   '暂未导入自定义 JS 音源',
-                  style: TextStyle(color: _inkPrimary, fontSize: 13.5, fontWeight: FontWeight.w600),
+                  style: TextStyle(
+                    color: _inkPrimary,
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
                 SizedBox(height: 4),
                 Text(
-                  '点击上方「浏览在线音源库」即可一键导入洛雪优质音源 (77f77) 或 MusicFree 插件 (nairocy)',
+                  '点击上方「浏览在线音源库」即可一键检测并启用多平台有效 JS 音源（支持同时启用多个音源自动择优竞速）',
                   textAlign: TextAlign.center,
                   style: TextStyle(color: _inkSecondary, fontSize: 11.5),
                 ),
               ],
             ),
           )
-        else
-          ..._settings.customSources.map(_buildCustomJsSourceCard),
+        else ...[
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Row(
+              children: [
+                Text(
+                  '已安装有效音源（${_settings.customSources.where((s) => !s.isInvalid).length} 个，支持多开极速竞速）',
+                  style: const TextStyle(color: _inkSecondary, fontSize: 11.5, fontWeight: FontWeight.w600),
+                ),
+                const Spacer(),
+                TextButton.icon(
+                  style: TextButton.styleFrom(
+                    foregroundColor: _themeAccent,
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: _isTestingJsSource
+                      ? null
+                      : () async {
+                          final active = _settings.customSources.where((s) => !s.isInvalid).toList();
+                          if (active.isEmpty) return;
+                          setState(() {
+                            _isTestingJsSource = true;
+                            _jsBannerText = '正在一键检测全部 ${active.length} 个音源有效性...';
+                            _jsBannerSuccess = true;
+                          });
+                          int validCnt = 0;
+                          int invalidCnt = 0;
+                          for (final s in active) {
+                            final r = await CustomAudioSourceService.testCustomSource(s);
+                            s.lastTestStatus = r.message;
+                            s.avgLatencyMs = r.latencyMs;
+                            if (r.success) {
+                              validCnt++;
+                            } else {
+                              invalidCnt++;
+                              s.isInvalid = true;
+                              s.enabled = false;
+                              if (s.sourceUrl.isNotEmpty &&
+                                  !_settings.invalidSourceUrls.contains(s.sourceUrl)) {
+                                _settings.invalidSourceUrls.add(s.sourceUrl);
+                              }
+                            }
+                          }
+                          if (!mounted) return;
+                          setState(() {
+                            _isTestingJsSource = false;
+                            _jsBannerText = '一键检测完成：有效 $validCnt 个，已自动标记并隐藏失效 $invalidCnt 个';
+                            _jsBannerSuccess = validCnt > 0;
+                          });
+                          _notifyChanged();
+                        },
+                  icon: const Icon(Icons.verified_rounded, size: 15),
+                  label: const Text('一键检测有效性', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+                ),
+              ],
+            ),
+          ),
+          ..._settings.customSources
+              .where((s) => !s.isInvalid)
+              .map(_buildCustomJsSourceCard),
+        ],
         const SizedBox(height: 12),
         // 全网搜歌试听卡片（使用已导入的自定义 JS 音源实时解析并支持多音质切换）
         _cardWrapper(
@@ -1949,7 +2319,11 @@ class _SettingsSheetState extends State<SettingsSheet> {
             children: [
               const Text(
                 '全网搜歌试听（在线多音质）',
-                style: TextStyle(color: _inkPrimary, fontSize: 14, fontWeight: FontWeight.w700),
+                style: TextStyle(
+                  color: _inkPrimary,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                ),
               ),
               const SizedBox(height: 4),
               const Text(
@@ -1959,28 +2333,34 @@ class _SettingsSheetState extends State<SettingsSheet> {
               const SizedBox(height: 8),
               Wrap(
                 spacing: 6,
-                children: const [
-                  ('tx', 'QQ音乐'),
-                  ('wy', '网易云'),
-                  ('kg', '酷狗'),
-                  ('kw', '酷我'),
-                ].map((pair) {
-                  final active = _searchPlatform == pair.$1;
-                  return ChoiceChip(
-                    label: Text(pair.$2),
-                    selected: active,
-                    backgroundColor: const Color(0xFFF0F5FA),
-                    selectedColor: _accentGreen.withValues(alpha: 0.15),
-                    checkmarkColor: _accentGreen,
-                    side: BorderSide(color: active ? _accentGreen : const Color(0xFFD5E3F0)),
-                    labelStyle: TextStyle(
-                      color: active ? _accentGreen : _inkPrimary,
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
-                    ),
-                    onSelected: (_) => setState(() => _searchPlatform = pair.$1),
-                  );
-                }).toList(),
+                children:
+                    const [
+                      ('tx', 'QQ音乐'),
+                      ('wy', '网易云'),
+                      ('kg', '酷狗'),
+                      ('kw', '酷我'),
+                    ].map((pair) {
+                      final active = _searchPlatform == pair.$1;
+                      return ChoiceChip(
+                        label: Text(pair.$2),
+                        selected: active,
+                        backgroundColor: const Color(0xFFF0F5FA),
+                        selectedColor: _accentGreen.withValues(alpha: 0.15),
+                        checkmarkColor: _accentGreen,
+                        side: BorderSide(
+                          color: active
+                              ? _accentGreen
+                              : const Color(0xFFD5E3F0),
+                        ),
+                        labelStyle: TextStyle(
+                          color: active ? _accentGreen : _inkPrimary,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                        onSelected: (_) =>
+                            setState(() => _searchPlatform = pair.$1),
+                      );
+                    }).toList(),
               ),
               const SizedBox(height: 8),
               Row(
@@ -1989,7 +2369,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     child: TextField(
                       controller: _onlineSearchCtrl,
                       style: const TextStyle(color: _inkPrimary, fontSize: 13),
-                      decoration: _fieldDecoration('输入歌名或歌手', hint: '例如：周杰伦 晴天'),
+                      decoration: _fieldDecoration(
+                        '输入歌名或歌手',
+                        hint: '例如：周杰伦 晴天',
+                      ),
                       onSubmitted: (_) => _runOnlineSearch(),
                     ),
                   ),
@@ -1998,17 +2381,31 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     style: FilledButton.styleFrom(
                       backgroundColor: _accentGreen,
                       foregroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 13,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
                     ),
                     onPressed: _isSearchingOnline ? null : _runOnlineSearch,
                     child: _isSearchingOnline
                         ? const SizedBox(
                             width: 15,
                             height: 15,
-                            child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
                           )
-                        : const Text('搜索', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                        : const Text(
+                            '搜索',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
                   ),
                 ],
               ),
@@ -2018,7 +2415,11 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   return ListTile(
                     dense: true,
                     contentPadding: EdgeInsets.zero,
-                    leading: const Icon(Icons.music_note_rounded, color: _accentGreen, size: 20),
+                    leading: const Icon(
+                      Icons.music_note_rounded,
+                      color: _accentGreen,
+                      size: 20,
+                    ),
                     title: Text(
                       song.title,
                       maxLines: 1,
@@ -2033,19 +2434,31 @@ class _SettingsSheetState extends State<SettingsSheet> {
                       '${song.artist} · ${MockMusicData.formatTrackDuration(song)}',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: _inkSecondary, fontSize: 11),
+                      style: const TextStyle(
+                        color: _inkSecondary,
+                        fontSize: 11,
+                      ),
                     ),
                     trailing: FilledButton(
                       style: FilledButton.styleFrom(
                         backgroundColor: _accentGreen.withValues(alpha: 0.14),
                         foregroundColor: _accentGreen,
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4,
+                        ),
                         minimumSize: Size.zero,
                       ),
                       onPressed: () {
                         widget.onPlayOnlineSong?.call(song);
                       },
-                      child: const Text('试听', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+                      child: const Text(
+                        '试听',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
                     ),
                   );
                 }),
@@ -2065,7 +2478,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
         color: _cardBg,
         borderRadius: BorderRadius.circular(18),
         border: Border.all(
-          color: src.enabled ? _accentGreen.withValues(alpha: 0.5) : _borderSoft,
+          color: src.enabled
+              ? _accentGreen.withValues(alpha: 0.5)
+              : _borderSoft,
         ),
       ),
       child: Column(
@@ -2076,14 +2491,19 @@ class _SettingsSheetState extends State<SettingsSheet> {
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                 decoration: BoxDecoration(
-                  color: (src.scriptType == 'lx' ? const Color(0xFF00B834) : const Color(0xFF2563EB))
-                      .withValues(alpha: 0.12),
+                  color:
+                      (src.scriptType == 'lx'
+                              ? const Color(0xFF00B834)
+                              : const Color(0xFF2563EB))
+                          .withValues(alpha: 0.12),
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Text(
                   src.scriptType == 'lx' ? '洛雪 LX 音源' : 'MusicFree 插件',
                   style: TextStyle(
-                    color: src.scriptType == 'lx' ? _accentGreen : const Color(0xFF2563EB),
+                    color: src.scriptType == 'lx'
+                        ? _accentGreen
+                        : const Color(0xFF2563EB),
                     fontSize: 11,
                     fontWeight: FontWeight.w700,
                   ),
@@ -2097,11 +2517,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
               const Spacer(),
               Switch(
                 value: src.enabled,
-                activeThumbColor: _accentGreen,
+                activeThumbColor: _themeAccent,
                 onChanged: (v) {
-                  for (final s in _settings.customSources) {
-                    s.enabled = s.id == src.id ? v : (v ? false : s.enabled);
-                  }
+                  src.enabled = v;
                   _notifyChanged();
                 },
               ),
@@ -2109,7 +2527,11 @@ class _SettingsSheetState extends State<SettingsSheet> {
           ),
           Text(
             src.name,
-            style: const TextStyle(color: _inkPrimary, fontSize: 14.5, fontWeight: FontWeight.w700),
+            style: const TextStyle(
+              color: _inkPrimary,
+              fontSize: 14.5,
+              fontWeight: FontWeight.w700,
+            ),
           ),
           const SizedBox(height: 3),
           Text(
@@ -2125,7 +2547,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 style: OutlinedButton.styleFrom(
                   foregroundColor: _accentGreen,
                   side: const BorderSide(color: _accentGreen),
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 5,
+                  ),
                   minimumSize: Size.zero,
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 ),
@@ -2137,18 +2562,35 @@ class _SettingsSheetState extends State<SettingsSheet> {
                           _jsBannerText = '正在测试「${src.name}」实时取链...';
                           _jsBannerSuccess = true;
                         });
-                        final res = await CustomAudioSourceService.testCustomSource(src);
+                        final res =
+                            await CustomAudioSourceService.testCustomSource(
+                              src,
+                            );
                         if (!mounted) return;
                         src.lastTestStatus = res.message;
+                        src.avgLatencyMs = res.latencyMs;
+                        if (!res.success) {
+                          src.isInvalid = true;
+                          src.enabled = false;
+                          if (src.sourceUrl.isNotEmpty &&
+                              !_settings.invalidSourceUrls.contains(src.sourceUrl)) {
+                            _settings.invalidSourceUrls.add(src.sourceUrl);
+                          }
+                        }
                         setState(() {
                           _isTestingJsSource = false;
-                          _jsBannerText = '${src.name}：${res.message}';
+                          _jsBannerText = res.success
+                              ? '${src.name}：${res.message}'
+                              : '${src.name} 已失效，已自动标记并隐藏';
                           _jsBannerSuccess = res.success;
                         });
                         _notifyChanged();
                       },
                 icon: const Icon(Icons.bolt_rounded, size: 15),
-                label: const Text('测试取链', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                label: const Text(
+                  '测试取链',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                ),
               ),
               const Spacer(),
               IconButton(
@@ -2159,7 +2601,11 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   _settings.customSources.removeWhere((e) => e.id == src.id);
                   _notifyChanged();
                 },
-                icon: const Icon(Icons.delete_outline_rounded, size: 18, color: _inkSecondary),
+                icon: const Icon(
+                  Icons.delete_outline_rounded,
+                  size: 18,
+                  color: _inkSecondary,
+                ),
               ),
             ],
           ),
@@ -2254,10 +2700,16 @@ class _SettingsSheetState extends State<SettingsSheet> {
           child: AlertDialog(
             backgroundColor: Colors.white,
             surfaceTintColor: Colors.transparent,
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(22),
+            ),
             title: Text(
               isEdit ? '修改当前音源库连接' : '新增自定义音源库连接',
-              style: const TextStyle(color: _inkPrimary, fontSize: 16, fontWeight: FontWeight.w700),
+              style: const TextStyle(
+                color: _inkPrimary,
+                fontSize: 16,
+                fontWeight: FontWeight.w700,
+              ),
             ),
             content: SizedBox(
               width: 340,
@@ -2288,7 +2740,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 onPressed: () {
                   final u = urlCtrl.text.trim();
                   if (u.isEmpty) return;
-                  final n = nameCtrl.text.trim().isEmpty ? '自定义音源库' : nameCtrl.text.trim();
+                  final n = nameCtrl.text.trim().isEmpty
+                      ? '自定义音源库'
+                      : nameCtrl.text.trim();
                   if (isEdit) {
                     existing.name = n;
                     existing.url = u;
@@ -2304,9 +2758,14 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   }
                   Navigator.of(c).pop();
                   _notifyChanged();
-                  unawaited(loadRepo(repoIdx, setParentState, forceRefresh: true));
+                  unawaited(
+                    loadRepo(repoIdx, setParentState, forceRefresh: true),
+                  );
                 },
-                child: Text(isEdit ? '保存并刷新' : '添加并加载', style: const TextStyle(color: Colors.white)),
+                child: Text(
+                  isEdit ? '保存并刷新' : '添加并加载',
+                  style: const TextStyle(color: Colors.white),
+                ),
               ),
             ],
           ),
@@ -2325,31 +2784,49 @@ class _SettingsSheetState extends State<SettingsSheet> {
               unawaited(loadRepo(0, setDialogState));
             }
             final activeRepo = _settings.sourceRepos.isNotEmpty
-                ? _settings.sourceRepos[repoIdx.clamp(0, _settings.sourceRepos.length - 1)]
+                ? _settings.sourceRepos[repoIdx.clamp(
+                    0,
+                    _settings.sourceRepos.length - 1,
+                  )]
                 : null;
             return Theme(
               data: kLightDialogTheme,
               child: AlertDialog(
                 backgroundColor: Colors.white,
                 surfaceTintColor: Colors.transparent,
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(24),
+                ),
                 title: Row(
                   children: [
                     const Expanded(
                       child: Text(
                         '在线优质 JS 音源库',
-                        style: TextStyle(color: _inkPrimary, fontSize: 16.5, fontWeight: FontWeight.w700),
+                        style: TextStyle(
+                          color: _inkPrimary,
+                          fontSize: 16.5,
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
                     ),
                     TextButton.icon(
                       style: TextButton.styleFrom(
                         foregroundColor: _accentGreen,
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
                         minimumSize: Size.zero,
                       ),
                       onPressed: () => openRepoUrlEditor(ctx, setDialogState),
                       icon: const Icon(Icons.add_rounded, size: 16),
-                      label: const Text('新增源库', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                      label: const Text(
+                        '新增源库',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
                     ),
                   ],
                 ),
@@ -2362,7 +2839,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
                       Wrap(
                         spacing: 6,
                         runSpacing: 6,
-                        children: List.generate(_settings.sourceRepos.length, (i) {
+                        children: List.generate(_settings.sourceRepos.length, (
+                          i,
+                        ) {
                           final r = _settings.sourceRepos[i];
                           final active = repoIdx == i;
                           return ChoiceChip(
@@ -2371,7 +2850,11 @@ class _SettingsSheetState extends State<SettingsSheet> {
                             backgroundColor: const Color(0xFFF0F5FA),
                             selectedColor: _accentGreen.withValues(alpha: 0.15),
                             checkmarkColor: _accentGreen,
-                            side: BorderSide(color: active ? _accentGreen : const Color(0xFFD5E3F0)),
+                            side: BorderSide(
+                              color: active
+                                  ? _accentGreen
+                                  : const Color(0xFFD5E3F0),
+                            ),
                             labelStyle: TextStyle(
                               color: active ? _accentGreen : _inkPrimary,
                               fontSize: 11.5,
@@ -2384,7 +2867,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                       if (activeRepo != null) ...[
                         const SizedBox(height: 8),
                         Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 6,
+                          ),
                           decoration: BoxDecoration(
                             color: const Color(0xFFF4F9FD),
                             borderRadius: BorderRadius.circular(10),
@@ -2394,45 +2880,137 @@ class _SettingsSheetState extends State<SettingsSheet> {
                             children: [
                               Expanded(
                                 child: Text(
-                                  activeRepo.url,
+                                  activeRepo.isDefault
+                                      ? '${activeRepo.name}（内置源库）'
+                                      : activeRepo.url,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(color: _inkSecondary, fontSize: 11),
+                                  style: const TextStyle(
+                                    color: _inkSecondary,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                  ),
                                 ),
                               ),
-                              IconButton(
-                                tooltip: '修改当前音源库连接',
-                                padding: EdgeInsets.zero,
-                                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-                                onPressed: () => openRepoUrlEditor(
-                                  ctx,
-                                  setDialogState,
-                                  existing: activeRepo,
+                              TextButton.icon(
+                                style: TextButton.styleFrom(
+                                  foregroundColor: _themeAccent,
+                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                  minimumSize: Size.zero,
                                 ),
-                                icon: const Icon(Icons.edit_outlined, size: 16, color: _accentGreen),
+                                onPressed: (loading || importingUrl != null || items.isEmpty)
+                                    ? null
+                                    : () async {
+                                        setDialogState(() {
+                                          importingUrl = '__batch__';
+                                          errorMsg = null;
+                                        });
+                                        int validCount = 0;
+                                        int hiddenCount = 0;
+                                        for (final cand in List<RepoAudioSourceItem>.from(items)) {
+                                          if (_settings.invalidSourceUrls.contains(cand.downloadUrl)) {
+                                            continue;
+                                          }
+                                          final r = await CustomAudioSourceService.validateAndImportRepoItem(
+                                            cand,
+                                            isBuiltInRepo: activeRepo.isDefault,
+                                          );
+                                          if (r.valid && r.imported != null) {
+                                            validCount++;
+                                            _settings.customSources
+                                                .removeWhere((s) => s.sourceUrl == cand.downloadUrl);
+                                            r.imported!.enabled = false;
+                                            _settings.customSources.insert(0, r.imported!);
+                                          } else {
+                                            hiddenCount++;
+                                            if (!_settings.invalidSourceUrls.contains(cand.downloadUrl)) {
+                                              _settings.invalidSourceUrls.add(cand.downloadUrl);
+                                            }
+                                          }
+                                        }
+                                        if (!ctx.mounted) return;
+                                        setDialogState(() {
+                                          importingUrl = null;
+                                          items = items
+                                              .where((e) => !_settings.invalidSourceUrls.contains(e.downloadUrl))
+                                              .toList();
+                                        });
+                                        _jsBannerText = '一键检测完成：有效 $validCount 个，已自动隐藏失效 $hiddenCount 个';
+                                        _jsBannerSuccess = validCount > 0;
+                                        _notifyChanged();
+                                      },
+                                icon: const Icon(Icons.verified_rounded, size: 14),
+                                label: const Text('一键检测', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700)),
                               ),
+                              if (!activeRepo.isDefault)
+                                IconButton(
+                                  tooltip: '修改当前音源库连接',
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(
+                                    minWidth: 28,
+                                    minHeight: 28,
+                                  ),
+                                  onPressed: () => openRepoUrlEditor(
+                                    ctx,
+                                    setDialogState,
+                                    existing: activeRepo,
+                                  ),
+                                  icon: Icon(
+                                    Icons.edit_outlined,
+                                    size: 16,
+                                    color: _themeAccent,
+                                  ),
+                                ),
                               IconButton(
                                 tooltip: '重新拉取',
                                 padding: EdgeInsets.zero,
-                                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                                constraints: const BoxConstraints(
+                                  minWidth: 28,
+                                  minHeight: 28,
+                                ),
                                 onPressed: loading
                                     ? null
-                                    : () => loadRepo(repoIdx, setDialogState, forceRefresh: true),
-                                icon: const Icon(Icons.refresh_rounded, size: 16, color: _inkPrimary),
-                              ),
-                              if (_settings.sourceRepos.length > 1)
-                                IconButton(
-                                  tooltip: '删除此源库连接',
-                                  padding: EdgeInsets.zero,
-                                  constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-                                  onPressed: () {
-                                    _settings.sourceRepos.removeAt(repoIdx);
-                                    repoIdx = 0;
-                                    _notifyChanged();
-                                    unawaited(loadRepo(0, setDialogState));
-                                  },
-                                  icon: const Icon(Icons.delete_outline_rounded, size: 16, color: _inkSecondary),
+                                    : () => loadRepo(
+                                        repoIdx,
+                                        setDialogState,
+                                        forceRefresh: true,
+                                      ),
+                                icon: const Icon(
+                                  Icons.refresh_rounded,
+                                  size: 16,
+                                  color: _inkPrimary,
                                 ),
+                              ),
+                              IconButton(
+                                tooltip: '删除此源库连接',
+                                padding: EdgeInsets.zero,
+                                constraints: const BoxConstraints(
+                                  minWidth: 28,
+                                  minHeight: 28,
+                                ),
+                                onPressed: () {
+                                  final removed = _settings.sourceRepos.removeAt(repoIdx);
+                                  if (removed.isDefault &&
+                                      !_settings.deletedBuiltInRepoIds.contains(removed.id)) {
+                                    _settings.deletedBuiltInRepoIds.add(removed.id);
+                                  }
+                                  repoIdx = 0;
+                                  _notifyChanged();
+                                  if (_settings.sourceRepos.isNotEmpty) {
+                                    unawaited(loadRepo(0, setDialogState));
+                                  } else {
+                                    setDialogState(() {
+                                      items = const [];
+                                      loading = false;
+                                    });
+                                  }
+                                },
+                                icon: const Icon(
+                                  Icons.delete_outline_rounded,
+                                  size: 16,
+                                  color: _inkSecondary,
+                                ),
+                              ),
                             ],
                           ),
                         ),
@@ -2440,21 +3018,52 @@ class _SettingsSheetState extends State<SettingsSheet> {
                       const SizedBox(height: 8),
                       Expanded(
                         child: loading
-                            ? const Center(child: CircularProgressIndicator(color: _accentGreen))
+                            ? Center(
+                                child: CircularProgressIndicator(
+                                  color: _themeAccent,
+                                ),
+                              )
                             : errorMsg != null
-                                ? Center(
-                                    child: Text(
-                                      errorMsg!,
-                                      textAlign: TextAlign.center,
-                                      style: const TextStyle(color: Color(0xFFB91C1C), fontSize: 12),
+                            ? Center(
+                                child: Text(
+                                  errorMsg!,
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                    color: Color(0xFFB91C1C),
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              )
+                            : Builder(
+                                builder: (_) {
+                                  final visibleItems = items
+                                      .where((e) => !_settings.invalidSourceUrls.contains(e.downloadUrl))
+                                      .toList();
+                                  if (visibleItems.isEmpty) {
+                                    return const Center(
+                                      child: Text(
+                                        '当前无可用音源条目，可点击右上角「新增源库」或刷新重试',
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(color: _inkSecondary, fontSize: 12),
+                                      ),
+                                    );
+                                  }
+                                  return ListView.separated(
+                                    itemCount: visibleItems.length,
+                                    separatorBuilder: (_, _) => const Divider(
+                                      height: 1,
+                                      color: _borderSoft,
                                     ),
-                                  )
-                                : ListView.separated(
-                                    itemCount: items.length,
-                                    separatorBuilder: (_, _) => const Divider(height: 1, color: _borderSoft),
                                     itemBuilder: (_, i) {
-                                      final item = items[i];
+                                      final item = visibleItems[i];
                                       final busy = importingUrl == item.downloadUrl;
+                                      final installed = _settings.customSources
+                                          .where((s) => s.sourceUrl == item.downloadUrl && !s.isInvalid)
+                                          .firstOrNull;
+                                      final isOn = installed?.enabled ?? false;
+                                      final latLabel = installed?.avgLatencyMs != null
+                                          ? ' · 有效 ${installed!.avgLatencyMs}ms'
+                                          : '';
                                       return ListTile(
                                         dense: true,
                                         contentPadding: EdgeInsets.zero,
@@ -2469,60 +3078,73 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                           ),
                                         ),
                                         subtitle: Text(
-                                          '${item.repoTag} · ${item.subtitle}',
+                                          '${item.repoTag}$latLabel',
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(color: _inkSecondary, fontSize: 11),
-                                        ),
-                                        trailing: FilledButton(
-                                          style: FilledButton.styleFrom(
-                                            backgroundColor: _accentGreen,
-                                            foregroundColor: Colors.white,
-                                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                                            minimumSize: Size.zero,
+                                          style: const TextStyle(
+                                            color: _inkSecondary,
+                                            fontSize: 11,
                                           ),
-                                          onPressed: importingUrl != null
-                                              ? null
-                                              : () async {
-                                                  setDialogState(() => importingUrl = item.downloadUrl);
-                                                  try {
-                                                    final imported =
-                                                        await CustomAudioSourceService.importFromUrl(
-                                                      item.downloadUrl,
-                                                      hintName: item.name,
-                                                    );
-                                                    for (final s in _settings.customSources) {
-                                                      s.enabled = false;
-                                                    }
-                                                    _settings.customSources.insert(0, imported);
-                                                    if (!ctx.mounted) return;
-                                                    Navigator.of(ctx).pop();
-                                                    _jsBannerText =
-                                                        '已成功导入并启用「${imported.name}」(${imported.lastTestStatus})';
-                                                    _jsBannerSuccess = true;
-                                                    _notifyChanged();
-                                                  } catch (e) {
-                                                    if (!ctx.mounted) return;
-                                                    setDialogState(() {
-                                                      importingUrl = null;
-                                                      errorMsg = '导入失败：$e';
-                                                    });
-                                                  }
-                                                },
-                                          child: busy
-                                              ? const SizedBox(
-                                                  width: 13,
-                                                  height: 13,
-                                                  child: CircularProgressIndicator(
-                                                    strokeWidth: 2,
-                                                    color: Colors.white,
-                                                  ),
-                                                )
-                                              : const Text('导入', style: TextStyle(fontSize: 11.5)),
                                         ),
+                                        trailing: busy
+                                            ? SizedBox(
+                                                width: 22,
+                                                height: 22,
+                                                child: CircularProgressIndicator(
+                                                  strokeWidth: 2,
+                                                  color: _themeAccent,
+                                                ),
+                                              )
+                                            : Switch(
+                                                value: isOn,
+                                                activeThumbColor: _themeAccent,
+                                                onChanged: importingUrl != null
+                                                    ? null
+                                                    : (v) async {
+                                                        if (installed != null) {
+                                                          setDialogState(() {
+                                                            installed.enabled = v;
+                                                          });
+                                                          _notifyChanged();
+                                                          return;
+                                                        }
+                                                        if (!v) return;
+                                                        setDialogState(
+                                                          () => importingUrl = item.downloadUrl,
+                                                        );
+                                                        final r = await CustomAudioSourceService
+                                                            .validateAndImportRepoItem(
+                                                          item,
+                                                          isBuiltInRepo: activeRepo?.isDefault ?? true,
+                                                        );
+                                                        if (!ctx.mounted) return;
+                                                        if (r.valid && r.imported != null) {
+                                                          _settings.customSources.insert(0, r.imported!);
+                                                          setDialogState(() => importingUrl = null);
+                                                          _jsBannerText = '已启用「${r.imported!.name}」(${r.message})';
+                                                          _jsBannerSuccess = true;
+                                                          _notifyChanged();
+                                                        } else {
+                                                          if (!_settings.invalidSourceUrls.contains(item.downloadUrl)) {
+                                                            _settings.invalidSourceUrls.add(item.downloadUrl);
+                                                          }
+                                                          setDialogState(() {
+                                                            importingUrl = null;
+                                                            items = items
+                                                                .where((e) => e.downloadUrl != item.downloadUrl)
+                                                                .toList();
+                                                          });
+                                                          _jsBannerText = '「${item.name}」已失效，已自动隐藏';
+                                                          _jsBannerSuccess = false;
+                                                          _notifyChanged();
+                                                        }
+                                                      },
+                                              ),
                                       );
                                     },
-                                  ),
+                                  );
+                                },
+                              ),
                       ),
                     ],
                   ),
@@ -2530,7 +3152,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 actions: [
                   TextButton(
                     onPressed: () => Navigator.of(ctx).pop(),
-                    child: const Text('关闭', style: TextStyle(color: _inkSecondary)),
+                    child: const Text(
+                      '关闭',
+                      style: TextStyle(color: _inkSecondary),
+                    ),
                   ),
                 ],
               ),
@@ -2553,10 +3178,16 @@ class _SettingsSheetState extends State<SettingsSheet> {
           child: AlertDialog(
             backgroundColor: Colors.white,
             surfaceTintColor: Colors.transparent,
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(24),
+            ),
             title: const Text(
               '通过直链导入 .js 音源',
-              style: TextStyle(color: _inkPrimary, fontSize: 16.5, fontWeight: FontWeight.w700),
+              style: TextStyle(
+                color: _inkPrimary,
+                fontSize: 16.5,
+                fontWeight: FontWeight.w700,
+              ),
             ),
             content: SizedBox(
               width: 340,
@@ -2570,7 +3201,13 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   ),
                   if (err != null) ...[
                     const SizedBox(height: 8),
-                    Text(err!, style: const TextStyle(color: Color(0xFFB91C1C), fontSize: 11.5)),
+                    Text(
+                      err!,
+                      style: const TextStyle(
+                        color: Color(0xFFB91C1C),
+                        fontSize: 11.5,
+                      ),
+                    ),
                   ],
                 ],
               ),
@@ -2592,7 +3229,8 @@ class _SettingsSheetState extends State<SettingsSheet> {
                           err = null;
                         });
                         try {
-                          final src = await CustomAudioSourceService.importFromUrl(u);
+                          final src =
+                              await CustomAudioSourceService.importFromUrl(u);
                           for (final s in _settings.customSources) {
                             s.enabled = false;
                           }
@@ -2610,7 +3248,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                           });
                         }
                       },
-                child: Text(importing ? '导入中...' : '立即导入', style: const TextStyle(color: Colors.white)),
+                child: Text(
+                  importing ? '导入中...' : '立即导入',
+                  style: const TextStyle(color: Colors.white),
+                ),
               ),
             ],
           ),
@@ -2620,7 +3261,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
   }
 
   Future<void> _openImportLocalJsDialog() async {
-    final pathCtrl = TextEditingController(text: '/storage/emulated/0/Download/');
+    final pathCtrl = TextEditingController(
+      text: '/storage/emulated/0/Download/',
+    );
     String? err;
     await showDialog<void>(
       context: context,
@@ -2630,10 +3273,16 @@ class _SettingsSheetState extends State<SettingsSheet> {
           child: AlertDialog(
             backgroundColor: Colors.white,
             surfaceTintColor: Colors.transparent,
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(24),
+            ),
             title: const Text(
               '导入本地 .js 音源文件',
-              style: TextStyle(color: _inkPrimary, fontSize: 16.5, fontWeight: FontWeight.w700),
+              style: TextStyle(
+                color: _inkPrimary,
+                fontSize: 16.5,
+                fontWeight: FontWeight.w700,
+              ),
             ),
             content: SizedBox(
               width: 340,
@@ -2647,7 +3296,13 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   ),
                   if (err != null) ...[
                     const SizedBox(height: 8),
-                    Text(err!, style: const TextStyle(color: Color(0xFFB91C1C), fontSize: 11.5)),
+                    Text(
+                      err!,
+                      style: const TextStyle(
+                        color: Color(0xFFB91C1C),
+                        fontSize: 11.5,
+                      ),
+                    ),
                   ],
                 ],
               ),
@@ -2661,7 +3316,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 style: FilledButton.styleFrom(backgroundColor: _accentGreen),
                 onPressed: () async {
                   try {
-                    final src = await CustomAudioSourceService.importFromLocalFile(pathCtrl.text.trim());
+                    final src =
+                        await CustomAudioSourceService.importFromLocalFile(
+                          pathCtrl.text.trim(),
+                        );
                     for (final s in _settings.customSources) {
                       s.enabled = false;
                     }
@@ -2707,7 +3365,8 @@ class _SettingsSheetState extends State<SettingsSheet> {
   }
 
   Widget _buildPlatformCard(ThirdPartyPlatform platform) {
-    final pSongs = widget.getPlatformSongs?.call(platform.id) ?? const <SongInfo>[];
+    final pSongs =
+        widget.getPlatformSongs?.call(platform.id) ?? const <SongInfo>[];
     final isCurrentLib = _settings.isLibraryKeySelected('plat:${platform.id}');
     final count = pSongs.isNotEmpty ? pSongs.length : platform.importedCount;
 
@@ -2764,7 +3423,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                         const SizedBox(width: 6),
                         if (platform.isConnected)
                           Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2,
+                            ),
                             decoration: BoxDecoration(
                               color: _accentGreen.withValues(alpha: 0.14),
                               borderRadius: BorderRadius.circular(999),
@@ -2782,10 +3444,15 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     ),
                     const SizedBox(height: 3),
                     Text(
-                      platform.isConnected
-                          ? '账号/凭证：${platform.accountHint} · ${platform.lastSyncLabel}'
-                          : platform.supportedMethods.join(' / '),
-                      style: const TextStyle(color: _inkSecondary, fontSize: 11.5),
+                      platform.hasLoginSession
+                          ? '已登录：${platform.authNickname.isNotEmpty ? platform.authNickname : (platform.authUserId.isNotEmpty ? 'UID ${platform.authUserId}' : '账号在线')} · ${platform.lastSyncLabel}'
+                          : (platform.isConnected
+                                ? '账号/凭证：${platform.accountHint} · ${platform.lastSyncLabel}'
+                                : platform.supportedMethods.join(' / ')),
+                      style: const TextStyle(
+                        color: _inkSecondary,
+                        fontSize: 11.5,
+                      ),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
@@ -2795,20 +3462,94 @@ class _SettingsSheetState extends State<SettingsSheet> {
               const SizedBox(width: 8),
               FilledButton(
                 style: FilledButton.styleFrom(
-                  backgroundColor: platform.isConnected ? const Color(0xFFEDF5FC) : _accentGreen,
-                  foregroundColor: platform.isConnected ? _inkPrimary : Colors.white,
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  backgroundColor: platform.isConnected
+                      ? const Color(0xFFEDF5FC)
+                      : _accentGreen,
+                  foregroundColor: platform.isConnected
+                      ? _inkPrimary
+                      : Colors.white,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
+                  ),
                   minimumSize: Size.zero,
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
                 ),
                 onPressed: () => _openPlatformImportDialog(platform),
                 child: Text(
-                  platform.isConnected ? '重新同步' : '导入曲库',
-                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                  platform.isConnected ? '链接同步' : '导入曲库',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
             ],
           ),
+          if (PlatformAccountService.supportsAccountLogin(platform.id)) ...[
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: platform.hasLoginSession
+                          ? _themeAccent
+                          : _inkPrimary,
+                      side: BorderSide(
+                        color: platform.hasLoginSession
+                            ? _themeAccent.withValues(alpha: 0.55)
+                            : _borderSoft,
+                      ),
+                      backgroundColor: platform.hasLoginSession
+                          ? _themeAccent.withValues(alpha: 0.08)
+                          : const Color(0xFFF6F9FC),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 7,
+                      ),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(11),
+                      ),
+                    ),
+                    onPressed: () => PlatformAccountImportSheet.show(
+                      context,
+                      platform: platform,
+                      defaultQuality: _settings.audio.defaultQuality,
+                      accentColor: _themeAccent,
+                      onAccountSessionChanged: _notifyChanged,
+                      onBatchImported: (p, res, sel) {
+                        widget.onAccountBatchImported?.call(p, res, sel);
+                        _notifyChanged();
+                      },
+                    ),
+                    icon: Icon(
+                      platform.hasLoginSession
+                          ? Icons.checklist_rtl_rounded
+                          : Icons.vpn_key_rounded,
+                      size: 15,
+                      color: platform.hasLoginSession
+                          ? _themeAccent
+                          : platform.brandColor,
+                    ),
+                    label: Text(
+                      platform.hasLoginSession
+                          ? 'Root 已认证 · 多选同步（我喜欢 / 最近播放 / 歌单）'
+                          : 'Root 一键获取认证信息',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
           if (platform.isConnected && pSongs.isNotEmpty) ...[
             const SizedBox(height: 10),
             Row(
@@ -2818,7 +3559,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   TextButton.icon(
                     style: TextButton.styleFrom(
                       foregroundColor: platform.brandColor,
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
                       minimumSize: Size.zero,
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     ),
@@ -2829,15 +3573,23 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     icon: const Icon(Icons.library_music_outlined, size: 15),
                     label: const Text(
                       '切换为当前曲库',
-                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
                   ),
                 const SizedBox(width: 6),
                 OutlinedButton.icon(
                   style: OutlinedButton.styleFrom(
                     foregroundColor: _accentGreen,
-                    side: BorderSide(color: _accentGreen.withValues(alpha: 0.45)),
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    side: BorderSide(
+                      color: _accentGreen.withValues(alpha: 0.45),
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 4,
+                    ),
                     minimumSize: Size.zero,
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
@@ -2871,7 +3623,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   icon: const Icon(Icons.queue_music_rounded, size: 15),
                   label: Text(
                     '查看歌曲列表 (${pSongs.length})',
-                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                 ),
               ],
@@ -2898,7 +3653,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
         'kugou' => '输入酷狗码（如 549621）、酷狗歌单分享链接或歌名',
         'qqmusic' => '粘贴 QQ音乐歌单分享链接、歌单 ID、QQ号或歌名',
         'netease' => '粘贴网易云歌单/短链(163cn.tv)、歌单ID 或账号 UID',
-        'qishui' => '粘贴汽水音乐分享链接（qishui.douyin.com）或歌名',
+        'qishui' => '粘贴汽水音乐歌单分享链接（免登录解析，自动跳过二创视频）',
         'kuwo' => '粘贴酷我歌单分享链接、歌单 ID 或歌名',
         _ => '粘贴歌单分享链接、ID 或歌名',
       };
@@ -2914,13 +3669,18 @@ class _SettingsSheetState extends State<SettingsSheet> {
               child: AlertDialog(
                 backgroundColor: Colors.white,
                 surfaceTintColor: Colors.transparent,
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(24),
+                ),
                 title: Row(
                   children: [
                     Container(
                       width: 10,
                       height: 10,
-                      decoration: BoxDecoration(color: platform.brandColor, shape: BoxShape.circle),
+                      decoration: BoxDecoration(
+                        color: platform.brandColor,
+                        shape: BoxShape.circle,
+                      ),
                     ),
                     const SizedBox(width: 8),
                     Text(
@@ -2942,25 +3702,35 @@ class _SettingsSheetState extends State<SettingsSheet> {
                       Wrap(
                         spacing: 6,
                         runSpacing: 6,
-                        children: List.generate(platform.supportedMethods.length, (i) {
-                          final selected = i == methodIdx;
-                          return ChoiceChip(
-                            label: Text(platform.supportedMethods[i]),
-                            selected: selected,
-                            backgroundColor: const Color(0xFFF0F5FA),
-                            selectedColor: platform.brandColor.withValues(alpha: 0.14),
-                            checkmarkColor: platform.brandColor,
-                            side: BorderSide(
-                              color: selected ? platform.brandColor : const Color(0xFFD5E3F0),
-                            ),
-                            labelStyle: TextStyle(
-                              color: selected ? platform.brandColor : _inkPrimary,
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                            onSelected: (_) => setDialogState(() => methodIdx = i),
-                          );
-                        }),
+                        children: List.generate(
+                          platform.supportedMethods.length,
+                          (i) {
+                            final selected = i == methodIdx;
+                            return ChoiceChip(
+                              label: Text(platform.supportedMethods[i]),
+                              selected: selected,
+                              backgroundColor: const Color(0xFFF0F5FA),
+                              selectedColor: platform.brandColor.withValues(
+                                alpha: 0.14,
+                              ),
+                              checkmarkColor: platform.brandColor,
+                              side: BorderSide(
+                                color: selected
+                                    ? platform.brandColor
+                                    : const Color(0xFFD5E3F0),
+                              ),
+                              labelStyle: TextStyle(
+                                color: selected
+                                    ? platform.brandColor
+                                    : _inkPrimary,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                              onSelected: (_) =>
+                                  setDialogState(() => methodIdx = i),
+                            );
+                          },
+                        ),
                       ),
                       const SizedBox(height: 12),
                       _dialogTextField(
@@ -2981,7 +3751,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
                       if (importing) ...[
                         const SizedBox(height: 10),
                         LinearProgressIndicator(
-                          value: progTotal > 0 ? (progLoaded / progTotal).clamp(0.0, 1.0) : null,
+                          value: progTotal > 0
+                              ? (progLoaded / progTotal).clamp(0.0, 1.0)
+                              : null,
                           color: platform.brandColor,
                           backgroundColor: const Color(0xFFE6EEF5),
                           minHeight: 4,
@@ -2991,13 +3763,24 @@ class _SettingsSheetState extends State<SettingsSheet> {
                         Text(
                           progTotal > 0
                               ? '正在导入：$progLoaded / $progTotal 首'
-                              : (progLoaded > 0 ? '正在导入：已获取 $progLoaded 首' : '正在连接平台解析歌单...'),
-                          style: const TextStyle(color: _inkSecondary, fontSize: 11.5),
+                              : (progLoaded > 0
+                                    ? '正在导入：已获取 $progLoaded 首'
+                                    : '正在连接平台解析歌单...'),
+                          style: const TextStyle(
+                            color: _inkSecondary,
+                            fontSize: 11.5,
+                          ),
                         ),
                       ],
                       if (errorMsg != null) ...[
                         const SizedBox(height: 8),
-                        Text(errorMsg!, style: const TextStyle(color: Color(0xFFB91C1C), fontSize: 11.5)),
+                        Text(
+                          errorMsg!,
+                          style: const TextStyle(
+                            color: Color(0xFFB91C1C),
+                            fontSize: 11.5,
+                          ),
+                        ),
                       ],
                     ],
                   ),
@@ -3005,10 +3788,15 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 actions: [
                   TextButton(
                     onPressed: () => Navigator.of(ctx).pop(),
-                    child: const Text('取消', style: TextStyle(color: _inkSecondary)),
+                    child: const Text(
+                      '取消',
+                      style: TextStyle(color: _inkSecondary),
+                    ),
                   ),
                   FilledButton(
-                    style: FilledButton.styleFrom(backgroundColor: _accentGreen),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: _accentGreen,
+                    ),
                     onPressed: importing
                         ? null
                         : () async {
@@ -3019,23 +3807,30 @@ class _SettingsSheetState extends State<SettingsSheet> {
                               progLoaded = 0;
                               progTotal = 0;
                             });
-                            final res = await PlatformPlaylistImporter.importFromPlatform(
-                              platform: platform,
-                              rawInput: raw,
-                              defaultQuality: _settings.audio.defaultQuality,
-                              cookieOrToken: methodIdx == 1 ? cookieCtrl.text.trim() : null,
-                              onProgress: (loaded, total) {
-                                progLoaded = loaded;
-                                progTotal = total;
-                                // 节流刷新进度，避免大歌单导入时频繁重建弹窗
-                                final now = DateTime.now();
-                                if (ctx.mounted &&
-                                    now.difference(lastProgUi).inMilliseconds > 120) {
-                                  lastProgUi = now;
-                                  setDialogState(() {});
-                                }
-                              },
-                            );
+                            final res =
+                                await PlatformPlaylistImporter.importFromPlatform(
+                                  platform: platform,
+                                  rawInput: raw,
+                                  defaultQuality:
+                                      _settings.audio.defaultQuality,
+                                  cookieOrToken: methodIdx == 1
+                                      ? cookieCtrl.text.trim()
+                                      : null,
+                                  onProgress: (loaded, total) {
+                                    progLoaded = loaded;
+                                    progTotal = total;
+                                    // 节流刷新进度，避免大歌单导入时频繁重建弹窗
+                                    final now = DateTime.now();
+                                    if (ctx.mounted &&
+                                        now
+                                                .difference(lastProgUi)
+                                                .inMilliseconds >
+                                            120) {
+                                      lastProgUi = now;
+                                      setDialogState(() {});
+                                    }
+                                  },
+                                );
                             if (!ctx.mounted) return;
                             if (!res.success || res.songs.isEmpty) {
                               setDialogState(() {
@@ -3044,12 +3839,15 @@ class _SettingsSheetState extends State<SettingsSheet> {
                               });
                               return;
                             }
-                            final label = raw.length > 18 ? '${raw.substring(0, 18)}...' : raw;
+                            final label = raw.length > 18
+                                ? '${raw.substring(0, 18)}...'
+                                : raw;
                             platform.isConnected = true;
                             platform.accountHint = label;
                             platform.lastSyncLabel = '刚刚同步';
                             // 以播放列表中该平台的真实去重曲目数作为导入总数（不再重复累加）
-                            platform.importedCount = widget.onPlatformSongsImported(res.songs, platform);
+                            platform.importedCount = widget
+                                .onPlatformSongsImported(res.songs, platform);
                             Navigator.of(ctx).pop();
                             _notifyChanged();
                           },
@@ -3143,7 +3941,11 @@ class _SettingsSheetState extends State<SettingsSheet> {
             children: [
               const Text(
                 '在线歌词匹配源（可多选）',
-                style: TextStyle(color: _inkPrimary, fontSize: 14, fontWeight: FontWeight.w700),
+                style: TextStyle(
+                  color: _inkPrimary,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                ),
               ),
               const SizedBox(height: 8),
               Wrap(
@@ -3167,7 +3969,8 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     ),
                     onSelected: (selected) {
                       if (selected) {
-                        if (!cfg.enabledSources.contains(source)) cfg.enabledSources.add(source);
+                        if (!cfg.enabledSources.contains(source))
+                          cfg.enabledSources.add(source);
                       } else if (cfg.enabledSources.length > 1) {
                         cfg.enabledSources.remove(source);
                       }
@@ -3175,6 +3978,17 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     },
                   );
                 }).toList(),
+              ),
+              const SizedBox(height: 10),
+              const Divider(height: 1, color: _borderSoft),
+              _switchRow(
+                title: '全局统一主题配色（聚合开关）',
+                subtitle: '默认关闭（播放页、侧滑栏与音乐气泡随歌曲情绪自动换色）；开启后全局所有界面统一采用上方固定主题配色',
+                value: _settings.globalFixedThemeEnabled,
+                onChanged: (v) {
+                  _settings.globalFixedThemeEnabled = v;
+                  _notifyChanged();
+                },
               ),
             ],
           ),
@@ -3189,7 +4003,11 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 children: [
                   const Text(
                     '全局歌词时间轴偏移校准',
-                    style: TextStyle(color: _inkPrimary, fontSize: 14, fontWeight: FontWeight.w700),
+                    style: TextStyle(
+                      color: _inkPrimary,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                   const Spacer(),
                   Text(
@@ -3203,7 +4021,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   const SizedBox(width: 8),
                   TextButton(
                     style: TextButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 2,
+                      ),
                       minimumSize: Size.zero,
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     ),
@@ -3211,7 +4032,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                       cfg.offsetSeconds = 0.0;
                       _notifyChanged();
                     },
-                    child: const Text('重置', style: TextStyle(fontSize: 12, color: _inkSecondary)),
+                    child: const Text(
+                      '重置',
+                      style: TextStyle(fontSize: 12, color: _inkSecondary),
+                    ),
                   ),
                 ],
               ),
@@ -3268,10 +4092,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _sectionHeader(
-          title: '默认播放音质',
-          subtitle: '切换后实时同步主界面音质档位与解码输出管线',
-        ),
+        _sectionHeader(title: '默认播放音质', subtitle: '切换后实时同步主界面音质档位与解码输出管线'),
         const SizedBox(height: 10),
         _cardWrapper(
           child: Column(
@@ -3288,7 +4109,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                       _notifyChanged();
                     },
                     child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 12,
+                      ),
                       child: Row(
                         children: [
                           Icon(
@@ -3306,7 +4130,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                 Text(
                                   item.title,
                                   style: TextStyle(
-                                    color: selected ? _accentGreen : _inkPrimary,
+                                    color: selected
+                                        ? _accentGreen
+                                        : _inkPrimary,
                                     fontSize: 14,
                                     fontWeight: FontWeight.w700,
                                   ),
@@ -3314,13 +4140,19 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                 const SizedBox(height: 2),
                                 Text(
                                   item.spec,
-                                  style: const TextStyle(color: _inkSecondary, fontSize: 11.5),
+                                  style: const TextStyle(
+                                    color: _inkSecondary,
+                                    fontSize: 11.5,
+                                  ),
                                 ),
                               ],
                             ),
                           ),
                           Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 3,
+                            ),
                             decoration: BoxDecoration(
                               color: selected
                                   ? _accentGreen.withValues(alpha: 0.14)
@@ -3340,7 +4172,8 @@ class _SettingsSheetState extends State<SettingsSheet> {
                       ),
                     ),
                   ),
-                  if (i < qualityMeta.length - 1) const Divider(height: 1, color: _borderSoft),
+                  if (i < qualityMeta.length - 1)
+                    const Divider(height: 1, color: _borderSoft),
                 ],
               );
             }),
@@ -3397,7 +4230,11 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   children: [
                     const Text(
                       '输出采样率策略',
-                      style: TextStyle(color: _inkPrimary, fontSize: 13.5, fontWeight: FontWeight.w600),
+                      style: TextStyle(
+                        color: _inkPrimary,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                     const SizedBox(height: 8),
                     Wrap(
@@ -3412,12 +4249,16 @@ class _SettingsSheetState extends State<SettingsSheet> {
                           selectedColor: _accentGreen.withValues(alpha: 0.15),
                           checkmarkColor: _accentGreen,
                           side: BorderSide(
-                            color: active ? _accentGreen : const Color(0xFFD5E3F0),
+                            color: active
+                                ? _accentGreen
+                                : const Color(0xFFD5E3F0),
                           ),
                           labelStyle: TextStyle(
                             color: active ? _accentGreen : _inkPrimary,
                             fontSize: 11.5,
-                            fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                            fontWeight: active
+                                ? FontWeight.w600
+                                : FontWeight.w500,
                           ),
                           onSelected: (_) {
                             audio.sampleRateMode = m;
@@ -3441,11 +4282,19 @@ class _SettingsSheetState extends State<SettingsSheet> {
             children: [
               const Row(
                 children: [
-                  Icon(Icons.high_quality_rounded, color: _accentGreen, size: 18),
+                  Icon(
+                    Icons.high_quality_rounded,
+                    color: _accentGreen,
+                    size: 18,
+                  ),
                   SizedBox(width: 6),
                   Text(
                     '已支持的主流非加密专业音频格式',
-                    style: TextStyle(color: _inkPrimary, fontSize: 14, fontWeight: FontWeight.w700),
+                    style: TextStyle(
+                      color: _inkPrimary,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                 ],
               ),
@@ -3460,7 +4309,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 runSpacing: 8,
                 children: AudioFormatRegistry.allFormats.map((fmt) {
                   return Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
                     decoration: BoxDecoration(
                       color: fmt.isLossless
                           ? _accentGreen.withValues(alpha: 0.10)
@@ -3486,12 +4338,26 @@ class _SettingsSheetState extends State<SettingsSheet> {
                         ),
                         Text(
                           fmt.maxSpec,
-                          style: const TextStyle(color: _inkSecondary, fontSize: 10),
+                          style: const TextStyle(
+                            color: _inkSecondary,
+                            fontSize: 10,
+                          ),
                         ),
                       ],
                     ),
                   );
                 }).toList(),
+              ),
+              const SizedBox(height: 10),
+              const Divider(height: 1, color: _borderSoft),
+              _switchRow(
+                title: '全局统一主题配色（聚合开关）',
+                subtitle: '默认关闭（播放页、侧滑栏与音乐气泡随歌曲情绪自动换色）；开启后全局所有界面统一采用上方固定主题配色',
+                value: _settings.globalFixedThemeEnabled,
+                onChanged: (v) {
+                  _settings.globalFixedThemeEnabled = v;
+                  _notifyChanged();
+                },
               ),
             ],
           ),
@@ -3525,7 +4391,11 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   children: [
                     const Text(
                       '默认下载音质',
-                      style: TextStyle(color: _inkPrimary, fontSize: 13.5, fontWeight: FontWeight.w600),
+                      style: TextStyle(
+                        color: _inkPrimary,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                     const SizedBox(height: 8),
                     Wrap(
@@ -3540,7 +4410,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
                           selectedColor: _accentGreen.withValues(alpha: 0.15),
                           checkmarkColor: _accentGreen,
                           side: BorderSide(
-                            color: active ? _accentGreen : const Color(0xFFD5E3F0),
+                            color: active
+                                ? _accentGreen
+                                : const Color(0xFFD5E3F0),
                           ),
                           labelStyle: TextStyle(
                             color: active ? _accentGreen : _inkPrimary,
@@ -3560,10 +4432,17 @@ class _SettingsSheetState extends State<SettingsSheet> {
               const Divider(height: 1, color: _borderSoft),
               ListTile(
                 dense: true,
-                contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 2,
+                ),
                 title: const Text(
                   '下载保存目录',
-                  style: TextStyle(color: _inkPrimary, fontSize: 13.5, fontWeight: FontWeight.w600),
+                  style: TextStyle(
+                    color: _inkPrimary,
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
                 subtitle: Text(
                   dl.saveDirectory,
@@ -3571,7 +4450,11 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
-                trailing: const Icon(Icons.folder_open_rounded, color: _accentGreen, size: 20),
+                trailing: const Icon(
+                  Icons.folder_open_rounded,
+                  color: _accentGreen,
+                  size: 20,
+                ),
                 onTap: _openEditDownloadPathDialog,
               ),
               const Divider(height: 1, color: _borderSoft),
@@ -3613,7 +4496,11 @@ class _SettingsSheetState extends State<SettingsSheet> {
           children: [
             Text(
               '下载记录 (${dl.tasks.length})',
-              style: const TextStyle(color: _inkPrimary, fontSize: 14, fontWeight: FontWeight.w700),
+              style: const TextStyle(
+                color: _inkPrimary,
+                fontSize: 14,
+                fontWeight: FontWeight.w700,
+              ),
             ),
             const Spacer(),
             if (widget.currentSong != null)
@@ -3621,15 +4508,23 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 style: FilledButton.styleFrom(
                   backgroundColor: _accentGreen,
                   foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
                   minimumSize: Size.zero,
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
                 ),
                 onPressed: _isDownloadingCurrent ? null : _downloadCurrentSong,
                 icon: const Icon(Icons.download_rounded, size: 15),
                 label: Text(
                   _isDownloadingCurrent ? '下载中...' : '下载当前曲目',
-                  style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
             if (dl.tasks.isNotEmpty)
@@ -3638,7 +4533,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   dl.tasks.clear();
                   _notifyChanged();
                 },
-                child: const Text('清空记录', style: TextStyle(color: _inkSecondary, fontSize: 12)),
+                child: const Text(
+                  '清空记录',
+                  style: TextStyle(color: _inkSecondary, fontSize: 12),
+                ),
               ),
           ],
         ),
@@ -3677,7 +4575,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   Row(
                     children: [
                       Icon(
-                        isDone ? Icons.check_circle_rounded : Icons.downloading_rounded,
+                        isDone
+                            ? Icons.check_circle_rounded
+                            : Icons.downloading_rounded,
                         color: isDone ? _accentGreen : const Color(0xFF2563EB),
                         size: 18,
                       ),
@@ -3695,9 +4595,13 @@ class _SettingsSheetState extends State<SettingsSheet> {
                         ),
                       ),
                       Text(
-                        isDone ? task.fileSizeLabel : '${(task.progress * 100).round()}%',
+                        isDone
+                            ? task.fileSizeLabel
+                            : '${(task.progress * 100).round()}%',
                         style: TextStyle(
-                          color: isDone ? _accentGreen : const Color(0xFF2563EB),
+                          color: isDone
+                              ? _accentGreen
+                              : const Color(0xFF2563EB),
                           fontSize: 12,
                           fontWeight: FontWeight.w700,
                         ),
@@ -3717,7 +4621,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
                         value: task.progress,
                         minHeight: 5,
                         backgroundColor: const Color(0xFFE5EFF8),
-                        valueColor: const AlwaysStoppedAnimation<Color>(_accentGreen),
+                        valueColor: const AlwaysStoppedAnimation<Color>(
+                          _accentGreen,
+                        ),
                       ),
                     ),
                   ],
@@ -3849,10 +4755,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
             ],
           ),
         ),
-        if (trailing != null) ...[
-          const SizedBox(width: 8),
-          trailing,
-        ],
+        if (trailing != null) ...[const SizedBox(width: 8), trailing],
       ],
     );
   }
@@ -3881,7 +4784,11 @@ class _SettingsSheetState extends State<SettingsSheet> {
       activeThumbColor: _accentGreen,
       title: Text(
         title,
-        style: const TextStyle(color: _inkPrimary, fontSize: 13.5, fontWeight: FontWeight.w600),
+        style: const TextStyle(
+          color: _inkPrimary,
+          fontSize: 13.5,
+          fontWeight: FontWeight.w600,
+        ),
       ),
       subtitle: Text(
         subtitle,
@@ -3907,7 +4814,11 @@ class _SettingsSheetState extends State<SettingsSheet> {
           Expanded(
             child: Text(
               text,
-              style: const TextStyle(color: Color(0xFF395975), fontSize: 11.5, height: 1.45),
+              style: const TextStyle(
+                color: Color(0xFF395975),
+                fontSize: 11.5,
+                height: 1.45,
+              ),
             ),
           ),
         ],
