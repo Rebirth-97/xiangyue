@@ -530,6 +530,26 @@ class CharacterArcClipper extends CustomClipper<Path> {
   }
 }
 
+/// 底部白色操控岛 + 柔色功能区组合异型裁剪器（用于为操控岛与功能区组件精准铺贴自定义组件背景纹理）
+class ControlIslandsSkinClipper extends CustomClipper<Path> {
+  const ControlIslandsSkinClipper(this.metrics);
+
+  final IslandLayoutMetrics metrics;
+
+  @override
+  Path getClip(Size size) {
+    return Path()
+      ..addPath(metrics.buildWhiteIslandPath(), Offset.zero)
+      ..addPath(metrics.buildGreenZonePath(), Offset.zero);
+  }
+
+  @override
+  bool shouldReclip(covariant ControlIslandsSkinClipper oldClipper) {
+    return oldClipper.metrics.size != metrics.size ||
+        oldClipper.metrics.isMirrored != metrics.isMirrored;
+  }
+}
+
 /// 角色展示区背景绘制器（轮廓 100% 源自 SVG，支持随歌曲情绪/封面柔和动态配色）
 class CharacterZonePainter extends CustomPainter {
   const CharacterZonePainter(this.metrics, {this.palette});

@@ -2,8 +2,8 @@
 class AppVersionMeta {
   static const String appName = '享乐 (XiangYue)';
   static const String packageName = 'com.xiangyue.daoyan.music';
-  static const String currentVersion = '1.1.2';
-  static const int currentBuildNumber = 3;
+  static const String currentVersion = '1.2.0';
+  static const int currentBuildNumber = 4;
   static const String authorName = 'Rebirth-97';
   static const String githubRepoPath = 'Rebirth-97/xiangyue';
   static const String githubUrl = 'https://' 'github.com/$githubRepoPath';

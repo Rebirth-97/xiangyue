@@ -7,8 +7,9 @@ import '../services/mood_theme_engine.dart';
 import 'irregular_islands_painter.dart';
 
 /// 播放界面全屏背景层：
-/// - 若开启「使用歌曲封面作为背景」且音源提供封面（本地内嵌封面或在线专辑封面），平滑过渡展示封面背景；
-/// - 若音源无封面或关闭封面背景，则按歌曲情绪分析结果自动切换 6 套内置柔和插画风情绪背景；
+/// - 若用户设置了「自定义界面背景壁纸」且文件可读，最优先展示自定义壁纸（支持高斯模糊与柔和暗化调节）；
+/// - 否则若开启「使用歌曲封面作为背景」且音源提供封面，平滑过渡展示封面背景；
+/// - 否则按歌曲情绪分析结果自动切换 6 套内置柔和插画风情绪背景；
 /// - 底部从红线位置向上叠加情绪专属柔色雾面渐变，确保底部操控岛与歌词区高对比且清爽不刺眼。
 class MoodSceneBackground extends StatelessWidget {
   const MoodSceneBackground({
@@ -17,12 +18,18 @@ class MoodSceneBackground extends StatelessWidget {
     required this.palette,
     required this.useCoverAsBackground,
     this.coverUri,
+    this.customBackgroundPath,
+    this.customBackgroundBlur = 1.6,
+    this.customBackgroundDim = 0.14,
   });
 
   final IslandLayoutMetrics metrics;
   final MoodPalette palette;
   final bool useCoverAsBackground;
   final String? coverUri;
+  final String? customBackgroundPath;
+  final double customBackgroundBlur;
+  final double customBackgroundDim;
 
   @override
   Widget build(BuildContext context) {
@@ -30,6 +37,10 @@ class MoodSceneBackground extends StatelessWidget {
     final double redLineStop = (metrics.mapSvgPoint(0, 293.0).dy / h).clamp(0.55, 0.88);
     final double fadeTopStop = (metrics.mapSvgPoint(0, -360.0).dy / h).clamp(0.22, redLineStop - 0.24);
     final double span = redLineStop - fadeTopStop;
+
+    final customPath = (customBackgroundPath ?? '').trim();
+    final hasCustomBg = !kIsWeb && customPath.isNotEmpty;
+    final fogStrength = hasCustomBg ? 0.82 : 1.0;
 
     final baseFog = palette.bottomFogColor;
     final List<double> stops = [
@@ -46,17 +57,19 @@ class MoodSceneBackground extends StatelessWidget {
     final List<Color> colors = [
       baseFog.withValues(alpha: 0.0),
       baseFog.withValues(alpha: 0.0),
-      baseFog.withValues(alpha: 0.07),
-      baseFog.withValues(alpha: 0.22),
-      baseFog.withValues(alpha: 0.46),
-      baseFog.withValues(alpha: 0.74),
-      baseFog.withValues(alpha: 0.91),
-      baseFog.withValues(alpha: 1.0),
-      baseFog.withValues(alpha: 1.0),
+      baseFog.withValues(alpha: 0.07 * fogStrength),
+      baseFog.withValues(alpha: 0.22 * fogStrength),
+      baseFog.withValues(alpha: 0.46 * fogStrength),
+      baseFog.withValues(alpha: 0.74 * fogStrength),
+      baseFog.withValues(alpha: 0.91 * fogStrength),
+      baseFog.withValues(alpha: 0.96 * fogStrength + (hasCustomBg ? 0.0 : 0.04)),
+      baseFog.withValues(alpha: 0.98 * fogStrength + (hasCustomBg ? 0.0 : 0.02)),
     ];
 
     final hasCover = useCoverAsBackground && coverUri != null && coverUri!.isNotEmpty;
-    final bgKey = hasCover ? 'cover_$coverUri' : 'mood_${palette.mood.name}';
+    final bgKey = hasCustomBg
+        ? 'custom_bg_$customPath'
+        : (hasCover ? 'cover_$coverUri' : 'mood_${palette.mood.name}');
 
     return Stack(
       fit: StackFit.expand,
@@ -66,47 +79,13 @@ class MoodSceneBackground extends StatelessWidget {
             duration: const Duration(milliseconds: 650),
             switchInCurve: Curves.easeOutCubic,
             switchOutCurve: Curves.easeInCubic,
-            child: hasCover
-                ? _buildCoverBackdrop(coverUri!, key: ValueKey(bgKey))
-                : _buildBuiltInMoodScene(palette.mood, key: ValueKey(bgKey)),
+            child: hasCustomBg
+                ? _buildCustomImageBackdrop(customPath, key: ValueKey(bgKey))
+                : (hasCover
+                    ? _buildCoverBackdrop(coverUri!, key: ValueKey(bgKey))
+                    : _buildBuiltInMoodScene(palette.mood, key: ValueKey(bgKey))),
           ),
         ),
-        // 专业歌词对比度氛围纱层：保证复杂/明亮封面或晴空背景下 5 行歌词都清晰通透
-        if (hasCover && !palette.isVeryLightBackdrop)
-          Positioned.fill(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [
-                    Colors.black.withValues(alpha: 0.30),
-                    Colors.black.withValues(alpha: 0.20),
-                    Colors.black.withValues(alpha: 0.28),
-                    Colors.transparent,
-                  ],
-                  stops: const [0.0, 0.26, 0.56, 0.76],
-                ),
-              ),
-            ),
-          )
-        else if (!hasCover)
-          Positioned.fill(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [
-                    Colors.black.withValues(alpha: 0.12),
-                    Colors.black.withValues(alpha: 0.10),
-                    Colors.transparent,
-                  ],
-                  stops: const [0.0, 0.45, 0.66],
-                ),
-              ),
-            ),
-          ),
         // 从图 3 红横线位置开始向上丝滑渐隐至完全透明的情绪柔白渐变
         Positioned.fill(
           child: DecoratedBox(
@@ -122,6 +101,33 @@ class MoodSceneBackground extends StatelessWidget {
         ),
       ],
     );
+  }
+
+  Widget _buildCustomImageBackdrop(String filePath, {required Key key}) {
+    final blurSigma = customBackgroundBlur.clamp(0.0, 18.0);
+    final dimAlpha = customBackgroundDim.clamp(0.0, 0.75);
+    Widget content = Image.file(
+      File(filePath),
+      fit: BoxFit.cover,
+      alignment: Alignment.center,
+      errorBuilder: (_, _, _) => _buildBuiltInMoodScene(palette.mood),
+    );
+    if (blurSigma >= 0.15) {
+      content = ImageFiltered(
+        imageFilter: ui.ImageFilter.blur(sigmaX: blurSigma, sigmaY: blurSigma),
+        child: content,
+      );
+    }
+    if (dimAlpha >= 0.01) {
+      content = ColorFiltered(
+        colorFilter: ColorFilter.mode(
+          const Color(0xFF0A1422).withValues(alpha: dimAlpha),
+          BlendMode.srcOver,
+        ),
+        child: content,
+      );
+    }
+    return SizedBox.expand(key: key, child: content);
   }
 
   Widget _buildCoverBackdrop(String uri, {required Key key}) {

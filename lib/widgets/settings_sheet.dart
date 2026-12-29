@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:io';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'app_themes.dart';
 
 import 'package:material_ui/material_ui.dart';
@@ -10,6 +12,9 @@ import '../models/mock_music_data.dart';
 import '../models/platform_account_models.dart';
 import '../models/player_settings.dart';
 import '../services/app_storage_service.dart';
+import '../services/audio_cache_service_web.dart'
+    if (dart.library.io) '../services/audio_cache_service_io.dart';
+import '../services/media_notification_service.dart';
 import '../services/config_backup_service_web.dart'
     if (dart.library.io) '../services/config_backup_service_io.dart';
 import '../services/custom_audio_source_service_web.dart'
@@ -22,6 +27,10 @@ import '../services/platform_account_service_web.dart'
     if (dart.library.io) '../services/platform_account_service_io.dart';
 import '../services/platform_playlist_importer_web.dart'
     if (dart.library.io) '../services/platform_playlist_importer_io.dart';
+import '../services/visual_customization_service_web.dart'
+    if (dart.library.io) '../services/visual_customization_service_io.dart';
+import 'audio_fx_panel.dart';
+import 'color_picker_dialog.dart';
 import 'download_confirm_dialog.dart';
 import 'gitee_feedback_update_panel.dart';
 import 'lan_scanner_web.dart' if (dart.library.io) 'lan_scanner_io.dart';
@@ -55,6 +64,10 @@ class SettingsSheet extends StatefulWidget {
     this.onDownloadSong,
     this.initialTab = 0,
     this.initialSourceSubTab = 0,
+    this.initialAudioLyricsSubTab = 0,
+    this.onAudioFxDiscreteChanged,
+    this.onAudioFxBypassChanged,
+    this.onOpenFullScreenLyrics,
   });
 
   final PlayerSettings settings;
@@ -85,6 +98,10 @@ class SettingsSheet extends StatefulWidget {
   onDownloadSong;
   final int initialTab;
   final int initialSourceSubTab;
+  final int initialAudioLyricsSubTab;
+  final VoidCallback? onAudioFxDiscreteChanged;
+  final ValueChanged<bool>? onAudioFxBypassChanged;
+  final VoidCallback? onOpenFullScreenLyrics;
 
   @override
   State<SettingsSheet> createState() => _SettingsSheetState();
@@ -102,14 +119,14 @@ class _SettingsSheetState extends State<SettingsSheet> {
     (label: '曲库音源', icon: Icons.library_music_rounded),
     (label: '主题外观', icon: Icons.palette_outlined),
     (label: '音质歌词', icon: Icons.graphic_eq_rounded),
-    (label: '下载管理', icon: Icons.download_for_offline_rounded),
+    (label: '下载缓存', icon: Icons.download_for_offline_rounded),
     (label: '备份恢复', icon: Icons.settings_backup_restore_rounded),
     (label: '反馈更新', icon: Icons.system_update_alt_rounded),
   ];
 
   int _selectedTab = 0;
   int _sourceSubTab = 0; // 0: 曲库源, 1: 自定义音源, 2: 平台导入
-  int _audioLyricsSubTab = 0; // 0: 音质引擎, 1: 歌词适配
+  int _audioLyricsSubTab = 0; // 0: 音质引擎, 1: 音效均衡, 2: 歌词适配
   int _serviceSubTab = 0; // 0: 反馈需求, 1: 版本更新
   Color get _themeAccent => _settings.themePreset.accentColor;
   String? _scanBannerText;
@@ -117,12 +134,13 @@ class _SettingsSheetState extends State<SettingsSheet> {
   String? _jsBannerText;
   bool _jsBannerSuccess = true;
   bool _isTestingJsSource = false;
-  final TextEditingController _onlineSearchCtrl = TextEditingController();
-  String _searchPlatform = 'tx';
-  bool _isSearchingOnline = false;
-  List<SongInfo> _onlineSearchResults = const [];
   String? _downloadBannerText;
   bool _isDownloadingCurrent = false;
+  List<CachedAudioEntry> _cachedAudioEntries = const [];
+  int _cachedAudioTotalBytes = 0;
+  String _cachedAudioDir = '';
+  bool _loadingAudioCache = false;
+  bool _audioCacheLoadedOnce = false;
 
   PlayerSettings get _settings => widget.settings;
 
@@ -131,11 +149,11 @@ class _SettingsSheetState extends State<SettingsSheet> {
     super.initState();
     _selectedTab = widget.initialTab.clamp(0, _tabs.length - 1);
     _sourceSubTab = widget.initialSourceSubTab.clamp(0, 2);
+    _audioLyricsSubTab = widget.initialAudioLyricsSubTab.clamp(0, 2);
   }
 
   @override
   void dispose() {
-    _onlineSearchCtrl.dispose();
     super.dispose();
   }
 
@@ -152,23 +170,35 @@ class _SettingsSheetState extends State<SettingsSheet> {
         : (screenSize.height * 0.88).clamp(420.0, 820.0);
 
     final accent = _themeAccent;
+    final hasCustomSheetBg =
+        !kIsWeb && _settings.customSettingsBgImagePath.trim().isNotEmpty;
     return MediaQuery.withClampedTextScaling(
       minScaleFactor: 0.85,
       maxScaleFactor: 1.10,
       child: Theme(
-        data: ThemeData.light(useMaterial3: true).copyWith(
-          colorScheme: ColorScheme.fromSeed(
-            seedColor: accent,
-            brightness: Brightness.light,
-          ),
-        ),
+        data: buildLightSheetTheme(seedColor: accent),
         child: Container(
           height: sheetHeight,
+          clipBehavior: Clip.antiAlias,
           decoration: const BoxDecoration(
             color: _bgSurface,
             borderRadius: BorderRadius.vertical(top: Radius.circular(30)),
           ),
-          child: SafeArea(
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              if (hasCustomSheetBg)
+                Positioned.fill(
+                  child: Opacity(
+                    opacity: _settings.customSettingsBgOpacity.clamp(0.06, 0.55),
+                    child: Image.file(
+                      File(_settings.customSettingsBgImagePath.trim()),
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                    ),
+                  ),
+                ),
+              SafeArea(
             top: false,
             child: Column(
               children: [
@@ -272,7 +302,8 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
                     child: _buildSubSegmentBar(
                       items: const [
-                        (label: '音质引擎', icon: Icons.graphic_eq_rounded),
+                        (label: '音质引擎', icon: Icons.high_quality_rounded),
+                        (label: '音效均衡', icon: Icons.equalizer_rounded),
                         (label: '歌词适配', icon: Icons.subtitles_rounded),
                       ],
                       selectedIndex: _audioLyricsSubTab,
@@ -293,28 +324,35 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     ),
                   ),
 
-                // 当前模块正文（独立滚动隔离，底部安全内边距）
+                // 当前模块正文（独立滚动隔离，边界贴顶贴底零回滚物理吸附）
                 Expanded(
-                  child: SingleChildScrollView(
-                    padding: EdgeInsets.fromLTRB(
-                      16,
-                      4,
-                      16,
-                      24 + MediaQuery.viewInsetsOf(context).bottom,
+                  child: ScrollConfiguration(
+                    behavior: ScrollConfiguration.of(context).copyWith(
+                      overscroll: false,
                     ),
-                    physics: const BouncingScrollPhysics(),
-                    child: switch (_selectedTab) {
-                      0 => _buildMusicSourcesHubTab(),
-                      1 => _buildThemeAppearanceTab(),
-                      2 => _buildAudioLyricsHubTab(),
-                      3 => _buildDownloadManagerTab(),
-                      4 => _buildBackupRestoreTab(),
-                      _ => _buildFeedbackAndUpdateHubTab(),
-                    },
+                    child: SingleChildScrollView(
+                      padding: EdgeInsets.fromLTRB(
+                        16,
+                        4,
+                        16,
+                        16 + MediaQuery.viewInsetsOf(context).bottom,
+                      ),
+                      physics: const ClampingScrollPhysics(),
+                      child: switch (_selectedTab) {
+                        0 => _buildMusicSourcesHubTab(),
+                        1 => _buildThemeAppearanceTab(),
+                        2 => _buildAudioLyricsHubTab(),
+                        3 => _buildDownloadManagerTab(),
+                        4 => _buildBackupRestoreTab(),
+                        _ => _buildFeedbackAndUpdateHubTab(),
+                      },
+                    ),
                   ),
                 ),
               ],
             ),
+              ),
+            ],
           ),
         ),
       ),
@@ -579,9 +617,30 @@ class _SettingsSheetState extends State<SettingsSheet> {
 
   /// 模块 3：音质与歌词中心（合并原「音质引擎」与「歌词适配」，通过固定二级胶囊切换）
   Widget _buildAudioLyricsHubTab() {
-    return _audioLyricsSubTab == 0
-        ? _buildAudioEngineTab()
-        : _buildLyricsAdaptTab();
+    return switch (_audioLyricsSubTab) {
+      0 => _buildAudioEngineTab(),
+      1 => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _sectionHeader(title: '专业音效与均衡器', subtitle: '支持从主界面音质按钮侧滑快速呼出'),
+          const SizedBox(height: 10),
+          AudioFxPanel(
+            fx: _settings.audio.fx,
+            accentColor: _themeAccent,
+            onChanged: _notifyChanged,
+            onDiscreteChanged: () {
+              if (widget.onAudioFxDiscreteChanged != null) {
+                widget.onAudioFxDiscreteChanged!();
+              } else {
+                _notifyChanged();
+              }
+            },
+            onTemporaryBypassChanged: widget.onAudioFxBypassChanged,
+          ),
+        ],
+      ),
+      _ => _buildLyricsAdaptTab(),
+    };
   }
 
   /// 模块 5：配置备份与恢复中心（由顶栏独立归位至核心六大模块）
@@ -589,17 +648,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _sectionHeader(
-          title: '配置备份与恢复',
-          subtitle: '支持系统文件（SAF）导出导入与跨设备剪贴板配置码一键迁移',
-        ),
+        _sectionHeader(title: '配置备份与恢复', subtitle: '导出或导入全部配置与歌单'),
         const SizedBox(height: 10),
         _buildConfigBackupRestoreCard(),
-        const SizedBox(height: 12),
-        _infoTipCard(
-          icon: Icons.verified_user_outlined,
-          text: '提示：备份文件为标准 JSON 格式，换机或重装《享乐》后可完整还原曲库源、自定义 JS 音源、导入歌单、收藏列表及主题/音质/歌词偏好。',
-        ),
       ],
     );
   }
@@ -785,10 +836,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _sectionHeader(
-          title: '主题与视觉外观',
-          subtitle: '定制专属主题强调色、播放页氛围背景、气泡动效与听歌陪伴角色',
-        ),
+        _sectionHeader(title: '主题与视觉外观', subtitle: '主题配色、全局字体、自定义背景与陪伴角色'),
         const SizedBox(height: 10),
         // 顶部实时视觉状态预览卡
         Container(
@@ -895,15 +943,6 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   ),
                 ],
               ),
-              const SizedBox(height: 4),
-              const Text(
-                '切换设置中心与交互高亮色调，偏好会自动持久化并支持配置备份',
-                style: TextStyle(
-                  color: _inkSecondary,
-                  fontSize: 11.5,
-                  height: 1.35,
-                ),
-              ),
               const SizedBox(height: 10),
               Wrap(
                 spacing: 8,
@@ -973,8 +1012,8 @@ class _SettingsSheetState extends State<SettingsSheet> {
               const SizedBox(height: 10),
               const Divider(height: 1, color: _borderSoft),
               _switchRow(
-                title: '全局统一主题配色（聚合开关）',
-                subtitle: '默认关闭（播放页、侧滑栏与音乐气泡随歌曲情绪自动换色）；开启后全局所有界面统一采用上方固定主题配色',
+                title: '全局统一主题配色',
+                subtitle: '开启后固定使用所选主题色；关闭则随歌曲情绪自动换色',
                 value: _settings.globalFixedThemeEnabled,
                 onChanged: (v) {
                   _settings.globalFixedThemeEnabled = v;
@@ -984,6 +1023,14 @@ class _SettingsSheetState extends State<SettingsSheet> {
             ],
           ),
         ),
+        const SizedBox(height: 12),
+
+        // 全局自定义字体（支持读取本机任意文件夹 .ttf / .otf / .ttc 字体即时生效）
+        _buildCustomGlobalFontCard(accent),
+        const SizedBox(height: 12),
+
+        // 自定义界面背景壁纸 & 组件背景纹理（主播放界面 / 底部异型操控岛 / 设置面板）
+        _buildCustomVisualSkinsCard(accent),
         const SizedBox(height: 12),
 
         // 听歌陪伴 IP 角色切换（全设置中心唯一归位入口）
@@ -996,7 +1043,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
             children: [
               _switchRow(
                 title: '使用歌曲封面作为播放界面背景',
-                subtitle: '切歌时同步切换封面背景并提取柔色氛围；关闭后展示内置情绪插画背景',
+                subtitle: '无自定义背景图时自动以歌曲封面渲染柔光背景',
                 value: _settings.useCoverAsBackground,
                 onChanged: (v) {
                   _settings.useCoverAsBackground = v;
@@ -1006,7 +1053,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
               const Divider(height: 1, color: _borderSoft),
               _switchRow(
                 title: '启用路径气泡粒子动效',
-                subtitle: '播放时沿底部异型岛路径升腾气泡；关闭可进一步降低 WSA 或低配设备耗电',
+                subtitle: '播放时升腾流体气泡粒子',
                 value: _settings.enableBubbleAnimation,
                 onChanged: (v) {
                   _settings.enableBubbleAnimation = v;
@@ -1016,7 +1063,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
               const Divider(height: 1, color: _borderSoft),
               _switchRow(
                 title: '底部异型岛左右手镜像布局',
-                subtitle: '将主播放按钮与 IP 陪伴角色左右镜像互换，适配左手单手握持操作习惯',
+                subtitle: '主播放按钮与陪伴角色左右镜像互换',
                 value: _settings.isBottomLayoutMirrored,
                 onChanged: (v) {
                   _settings.isBottomLayoutMirrored = v;
@@ -1061,7 +1108,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
       children: [
         _sectionHeader(
           title: '自定义曲库库源',
-          subtitle: '支持公网 IP/域名服务器、局域网 NAS 与本机目录多源聚合扫描',
+          subtitle: '本地目录 · 局域网 NAS · 公网服务器',
           trailing: FilledButton.icon(
             style: FilledButton.styleFrom(
               backgroundColor: _accentGreen,
@@ -1127,11 +1174,6 @@ class _SettingsSheetState extends State<SettingsSheet> {
           ),
         ],
         ..._settings.librarySources.map(_buildLibrarySourceCard),
-        const SizedBox(height: 6),
-        _infoTipCard(
-          icon: Icons.verified_user_outlined,
-          text: '支持规范连接协议：公网（WebDAV / Navidrome / Subsonic / Jellyfin / Emby + HTTPS/Token），局域网 NAS（SMB3 / SMB2 / WebDAV / NFS / DLNA），本地路径自动识别非加密无损音频。',
-        ),
       ],
     );
   }
@@ -1164,15 +1206,6 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 ),
               ),
             ],
-          ),
-          const SizedBox(height: 4),
-          const Text(
-            '男孩与女孩角色均支持颈部轻微摇摆、呼吸微动及随歌曲情绪「悲·欢·离·合」连续五官变化',
-            style: TextStyle(
-              color: _inkSecondary,
-              fontSize: 11.5,
-              height: 1.35,
-            ),
           ),
           const SizedBox(height: 10),
           Row(
@@ -1269,6 +1302,728 @@ class _SettingsSheetState extends State<SettingsSheet> {
               );
             }).toList(),
           ),
+        ],
+      ),
+    );
+  }
+
+  String? _visualFeedbackBanner;
+
+  Future<void> _pickAndApplyCustomFont() async {
+    final picked = await _showVisualFilePickerDialog(
+      title: '选择本地字体文件 (.ttf / .otf / .ttc)',
+      kind: 'font',
+      initialDir: '/storage/emulated/0/Download',
+      extensions: VisualCustomizationService.supportedFontExtensions,
+    );
+    if (picked == null || !mounted) return;
+    final res = await VisualCustomizationService.applyGlobalFontFromFile(
+      picked.path,
+    );
+    if (!mounted) return;
+    if (res.ok) {
+      _settings.customFontFilePath = picked.path;
+      _settings.customFontDisplayName = picked.name;
+      setState(() => _visualFeedbackBanner = '已启用字体「${picked.name}」');
+      _notifyChanged();
+    } else {
+      setState(() => _visualFeedbackBanner = res.message);
+    }
+  }
+
+  Future<void> _resetCustomFont() async {
+    await VisualCustomizationService.applyGlobalFontFromFile('');
+    _settings.customFontFilePath = '';
+    _settings.customFontDisplayName = '';
+    setState(() => _visualFeedbackBanner = '已恢复系统默认字体');
+    _notifyChanged();
+  }
+
+  Future<({String name, String path})?> _showVisualFilePickerDialog({
+    required String title,
+    required String kind,
+    required String initialDir,
+    required List<String> extensions,
+  }) async {
+    String currentDir = initialDir;
+    List<LocalVisualFileEntry> files = const [];
+    bool loading = true;
+    bool initialized = false;
+    String? err;
+
+    Future<void> scanDir(String dir, StateSetter setDialogState) async {
+      setDialogState(() {
+        currentDir = dir;
+        loading = true;
+        err = null;
+      });
+      final list = await VisualCustomizationService.listFilesInDirectory(
+        dir,
+        fontsOnly: kind == 'font',
+      );
+      if (!mounted) return;
+      setDialogState(() {
+        files = list;
+        loading = false;
+      });
+    }
+
+    return showDialog<({String name, String path})>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          if (!initialized) {
+            initialized = true;
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              scanDir(currentDir, setDialogState);
+            });
+          }
+          return Theme(
+            data: kLightDialogTheme,
+            child: AlertDialog(
+              backgroundColor: Colors.white,
+              surfaceTintColor: Colors.transparent,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(24),
+              ),
+              title: Text(
+                title,
+                style: const TextStyle(
+                  color: _inkPrimary,
+                  fontSize: 15.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              content: SizedBox(
+                width: 360,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: _themeAccent,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(vertical: 11),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(13),
+                          ),
+                        ),
+                        onPressed: () async {
+                          final picked = await VisualCustomizationService
+                              .pickVisualAssetWithSystemPicker(kind: kind);
+                          if (!ctx.mounted) return;
+                          if (picked.cancelled) return;
+                          if (picked.ok &&
+                              picked.savedPath != null &&
+                              picked.savedPath!.isNotEmpty) {
+                            Navigator.of(ctx).pop((
+                              name: picked.fileName ??
+                                  picked.savedPath!.split('/').last,
+                              path: picked.savedPath!,
+                            ));
+                          } else {
+                            setDialogState(
+                              () => err = picked.error ?? '未能读取所选文件',
+                            );
+                          }
+                        },
+                        icon: Icon(
+                          kind == 'font'
+                              ? Icons.font_download_rounded
+                              : Icons.photo_library_rounded,
+                          size: 18,
+                        ),
+                        label: Text(
+                          kind == 'font' ? '从系统文件夹选择字体' : '从系统相册 / 文件夹选择图片',
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              currentDir,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: _inkSecondary,
+                                fontSize: 11.5,
+                              ),
+                            ),
+                          ),
+                          TextButton.icon(
+                            style: TextButton.styleFrom(
+                              foregroundColor: _themeAccent,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 4,
+                              ),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            onPressed: () async {
+                              final pickedPath =
+                                  await LocalDirectoryPickerDialog.show(
+                                    ctx,
+                                    initialPath: currentDir,
+                                    title: '浏览本地文件夹（点文件可直接选中）',
+                                    customFileExtensions: extensions,
+                                  );
+                              if (pickedPath == null ||
+                                  pickedPath.isEmpty ||
+                                  !ctx.mounted) {
+                                return;
+                              }
+                              final isFile = kind == 'font'
+                                  ? VisualCustomizationService.isFontFileName(
+                                      pickedPath,
+                                    )
+                                  : VisualCustomizationService.isImageFileName(
+                                      pickedPath,
+                                    );
+                              if (isFile) {
+                                Navigator.of(ctx).pop((
+                                  name: pickedPath.split('/').last,
+                                  path: pickedPath,
+                                ));
+                              } else {
+                                await scanDir(pickedPath, setDialogState);
+                              }
+                            },
+                            icon: const Icon(
+                              Icons.drive_folder_upload_rounded,
+                              size: 16,
+                            ),
+                            label: const Text(
+                              '浏览文件夹',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Container(
+                        constraints: const BoxConstraints(
+                          minHeight: 72,
+                          maxHeight: 190,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF6F9FC),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: _borderSoft),
+                        ),
+                        child: loading
+                            ? Center(
+                                child: SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: _themeAccent,
+                                  ),
+                                ),
+                              )
+                            : files.isEmpty
+                                ? Center(
+                                    child: Padding(
+                                      padding: const EdgeInsets.all(12),
+                                      child: Text(
+                                        '当前目录未找到${kind == 'font' ? '字体 (.ttf/.otf/.ttc)' : '图片'}，可点「浏览文件夹」切换目录',
+                                        textAlign: TextAlign.center,
+                                        style: const TextStyle(
+                                          color: _inkSecondary,
+                                          fontSize: 11.5,
+                                        ),
+                                      ),
+                                    ),
+                                  )
+                                : ListView.separated(
+                                    shrinkWrap: true,
+                                    itemCount: files.length,
+                                    separatorBuilder: (_, _) => const Divider(
+                                      height: 1,
+                                      color: _borderSoft,
+                                    ),
+                                    itemBuilder: (_, idx) {
+                                      final f = files[idx];
+                                      final sizeLabel =
+                                          f.sizeBytes >= 1024 * 1024
+                                              ? '${(f.sizeBytes / (1024 * 1024)).toStringAsFixed(1)} MB'
+                                              : '${(f.sizeBytes / 1024).toStringAsFixed(0)} KB';
+                                      return ListTile(
+                                        dense: true,
+                                        visualDensity: VisualDensity.compact,
+                                        leading: Icon(
+                                          kind == 'font'
+                                              ? Icons.font_download_rounded
+                                              : Icons.image_rounded,
+                                          color: _themeAccent,
+                                          size: 20,
+                                        ),
+                                        title: Text(
+                                          f.name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            color: _inkPrimary,
+                                            fontSize: 12.5,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                        subtitle: Text(
+                                          sizeLabel,
+                                          style: const TextStyle(
+                                            color: _inkSecondary,
+                                            fontSize: 10.5,
+                                          ),
+                                        ),
+                                        onTap: () => Navigator.of(ctx).pop((
+                                          name: f.name,
+                                          path: f.path,
+                                        )),
+                                      );
+                                    },
+                                  ),
+                      ),
+                      if (err != null) ...[
+                        const SizedBox(height: 8),
+                        Text(
+                          err!,
+                          style: const TextStyle(
+                            color: Color(0xFFB91C1C),
+                            fontSize: 11.5,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(ctx).pop(),
+                  child: const Text(
+                    '取消',
+                    style: TextStyle(color: _inkSecondary),
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildCustomGlobalFontCard(Color accent) {
+    final hasFont = _settings.customFontFilePath.trim().isNotEmpty;
+    final fontLabel = hasFont
+        ? (_settings.customFontDisplayName.trim().isNotEmpty
+              ? _settings.customFontDisplayName
+              : _settings.customFontFilePath.split('/').last)
+        : '系统默认字体';
+
+    return _cardWrapper(
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.font_download_outlined, color: accent, size: 19),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text(
+                  '全局自定义字体',
+                  style: TextStyle(
+                    color: _inkPrimary,
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              if (hasFont)
+                TextButton(
+                  key: const ValueKey('reset_custom_font_btn'),
+                  style: TextButton.styleFrom(
+                    foregroundColor: _inkSecondary,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 2,
+                    ),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: _resetCustomFont,
+                  child: const Text('恢复默认', style: TextStyle(fontSize: 12)),
+                ),
+              const SizedBox(width: 4),
+              FilledButton.tonalIcon(
+                key: const ValueKey('pick_custom_font_btn'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: accent.withValues(alpha: 0.14),
+                  foregroundColor: accent,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 7,
+                  ),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(11),
+                  ),
+                ),
+                onPressed: _pickAndApplyCustomFont,
+                icon: const Icon(Icons.folder_open_rounded, size: 15),
+                label: const Text(
+                  '本地字体',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF6FAFD),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: _borderSoft),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '当前字体：$fontLabel',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: hasFont ? accent : _inkPrimary,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                const Text(
+                  '享乐 XiangYue · 24bit/192kHz 母带无损与歌词预览 AaBb 0123',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: _inkSecondary, fontSize: 12),
+                ),
+              ],
+            ),
+          ),
+          if (_visualFeedbackBanner != null) ...[
+            const SizedBox(height: 6),
+            Text(
+              _visualFeedbackBanner!,
+              style: TextStyle(
+                color: accent,
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCustomVisualSkinsCard(Color accent) {
+    final hasPlayerBg = _settings.customPlayerBgImagePath.trim().isNotEmpty;
+    final hasCompBg = _settings.customComponentBgImagePath.trim().isNotEmpty;
+    final hasSheetBg = _settings.customSettingsBgImagePath.trim().isNotEmpty;
+
+    Widget skinRow({
+      required String keyId,
+      required IconData icon,
+      required String title,
+      required String currentPath,
+      required ValueChanged<String> onSelected,
+      required VoidCallback onClear,
+    }) {
+      final active = currentPath.trim().isNotEmpty;
+      final fileName = active ? currentPath.replaceAll('\\', '/').split('/').last : '默认外观';
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Row(
+          children: [
+            Container(
+              width: 38,
+              height: 38,
+              clipBehavior: Clip.antiAlias,
+              decoration: BoxDecoration(
+                color: accent.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: active ? accent.withValues(alpha: 0.5) : _borderSoft,
+                ),
+              ),
+              child: (!kIsWeb && active)
+                  ? Image.file(
+                      File(currentPath.trim()),
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) =>
+                          Icon(icon, color: accent, size: 19),
+                    )
+                  : Icon(icon, color: accent, size: 19),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: const TextStyle(
+                      color: _inkPrimary,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  Text(
+                    fileName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: active ? accent : _inkSecondary,
+                      fontSize: 11,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (active)
+              IconButton(
+                tooltip: '清除背景图',
+                constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+                padding: EdgeInsets.zero,
+                onPressed: onClear,
+                icon: const Icon(
+                  Icons.close_rounded,
+                  size: 17,
+                  color: _inkSecondary,
+                ),
+              ),
+            OutlinedButton(
+              key: ValueKey('pick_skin_$keyId'),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: accent,
+                side: BorderSide(color: accent.withValues(alpha: 0.45)),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                minimumSize: Size.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+              ),
+              onPressed: () async {
+                final picked = await _showVisualFilePickerDialog(
+                  title: '选择$title图片',
+                  kind: 'image',
+                  initialDir: '/storage/emulated/0/Pictures',
+                  extensions:
+                      VisualCustomizationService.supportedImageExtensions,
+                );
+                if (picked != null && mounted) {
+                  onSelected(picked.path);
+                  _notifyChanged();
+                }
+              },
+              child: Text(
+                active ? '更换' : '选图',
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return _cardWrapper(
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.wallpaper_rounded, color: accent, size: 19),
+              const SizedBox(width: 8),
+              const Text(
+                '自定义界面与组件背景图片',
+                style: TextStyle(
+                  color: _inkPrimary,
+                  fontSize: 14.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          skinRow(
+            keyId: 'player_bg',
+            icon: Icons.panorama_rounded,
+            title: '播放主界面背景壁纸',
+            currentPath: _settings.customPlayerBgImagePath,
+            onSelected: (p) => _settings.customPlayerBgImagePath = p,
+            onClear: () {
+              _settings.customPlayerBgImagePath = '';
+              _notifyChanged();
+            },
+          ),
+          if (hasPlayerBg) ...[
+            Row(
+              children: [
+                const Text(
+                  '壁纸柔焦模糊',
+                  style: TextStyle(color: _inkSecondary, fontSize: 11.5),
+                ),
+                Expanded(
+                  child: Slider(
+                    value: _settings.customPlayerBgBlur.clamp(0.0, 16.0),
+                    min: 0.0,
+                    max: 16.0,
+                    activeColor: accent,
+                    onChanged: (v) {
+                      _settings.customPlayerBgBlur = v;
+                      _notifyChanged();
+                    },
+                  ),
+                ),
+                Text(
+                  _settings.customPlayerBgBlur.toStringAsFixed(1),
+                  style: TextStyle(
+                    color: accent,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
+            Row(
+              children: [
+                const Text(
+                  '壁纸暗化对比',
+                  style: TextStyle(color: _inkSecondary, fontSize: 11.5),
+                ),
+                Expanded(
+                  child: Slider(
+                    value: _settings.customPlayerBgDim.clamp(0.0, 0.65),
+                    min: 0.0,
+                    max: 0.65,
+                    activeColor: accent,
+                    onChanged: (v) {
+                      _settings.customPlayerBgDim = v;
+                      _notifyChanged();
+                    },
+                  ),
+                ),
+                Text(
+                  '${(_settings.customPlayerBgDim * 100).round()}%',
+                  style: TextStyle(
+                    color: accent,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
+          ],
+          const Divider(height: 10, color: _borderSoft),
+          skinRow(
+            keyId: 'island_bg',
+            icon: Icons.widgets_rounded,
+            title: '底部异型操控岛 / 角色区组件纹理',
+            currentPath: _settings.customComponentBgImagePath,
+            onSelected: (p) => _settings.customComponentBgImagePath = p,
+            onClear: () {
+              _settings.customComponentBgImagePath = '';
+              _notifyChanged();
+            },
+          ),
+          if (hasCompBg)
+            Row(
+              children: [
+                const Text(
+                  '组件纹理透明度',
+                  style: TextStyle(color: _inkSecondary, fontSize: 11.5),
+                ),
+                Expanded(
+                  child: Slider(
+                    value: _settings.customComponentBgOpacity.clamp(0.08, 0.85),
+                    min: 0.08,
+                    max: 0.85,
+                    activeColor: accent,
+                    onChanged: (v) {
+                      _settings.customComponentBgOpacity = v;
+                      _notifyChanged();
+                    },
+                  ),
+                ),
+                Text(
+                  '${(_settings.customComponentBgOpacity * 100).round()}%',
+                  style: TextStyle(
+                    color: accent,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
+          const Divider(height: 10, color: _borderSoft),
+          skinRow(
+            keyId: 'settings_bg',
+            icon: Icons.dashboard_customize_rounded,
+            title: '设置中心面板背景图片',
+            currentPath: _settings.customSettingsBgImagePath,
+            onSelected: (p) => _settings.customSettingsBgImagePath = p,
+            onClear: () {
+              _settings.customSettingsBgImagePath = '';
+              _notifyChanged();
+            },
+          ),
+          if (hasSheetBg)
+            Row(
+              children: [
+                const Text(
+                  '面板背景透明度',
+                  style: TextStyle(color: _inkSecondary, fontSize: 11.5),
+                ),
+                Expanded(
+                  child: Slider(
+                    value: _settings.customSettingsBgOpacity.clamp(0.06, 0.55),
+                    min: 0.06,
+                    max: 0.55,
+                    activeColor: accent,
+                    onChanged: (v) {
+                      _settings.customSettingsBgOpacity = v;
+                      _notifyChanged();
+                    },
+                  ),
+                ),
+                Text(
+                  '${(_settings.customSettingsBgOpacity * 100).round()}%',
+                  style: TextStyle(
+                    color: accent,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
         ],
       ),
     );
@@ -2130,7 +2885,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
       children: [
         _sectionHeader(
           title: '自定义 JS 音源',
-          subtitle: '兼容洛雪 (LX) 与 MusicFree 音源脚本，支持多档无损音质解析',
+          subtitle: '兼容洛雪 LX 与 MusicFree 音源',
         ),
         const SizedBox(height: 10),
         Wrap(
@@ -2251,7 +3006,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 ),
                 SizedBox(height: 4),
                 Text(
-                  '点击上方「浏览在线音源库」即可一键检测并启用多平台有效 JS 音源（支持同时启用多个音源自动择优竞速）',
+                  '点击「浏览在线音源库」一键检测并启用有效音源',
                   textAlign: TextAlign.center,
                   style: TextStyle(color: _inkSecondary, fontSize: 11.5),
                 ),
@@ -2321,162 +3076,6 @@ class _SettingsSheetState extends State<SettingsSheet> {
               .where((s) => !s.isInvalid)
               .map(_buildCustomJsSourceCard),
         ],
-        const SizedBox(height: 12),
-        // 全网搜歌试听卡片（使用已导入的自定义 JS 音源实时解析并支持多音质切换）
-        _cardWrapper(
-          padding: const EdgeInsets.all(14),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                '全网搜歌试听（在线多音质）',
-                style: TextStyle(
-                  color: _inkPrimary,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const SizedBox(height: 4),
-              const Text(
-                '搜索 QQ音乐 / 网易云 / 酷我曲目并加入播放列表，播放时由上方启用的 JS 音源解析直链且支持切音质',
-                style: TextStyle(color: _inkSecondary, fontSize: 11),
-              ),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 6,
-                children:
-                    const [
-                      ('tx', 'QQ音乐'),
-                      ('wy', '网易云'),
-                      ('kg', '酷狗'),
-                      ('kw', '酷我'),
-                    ].map((pair) {
-                      final active = _searchPlatform == pair.$1;
-                      return ChoiceChip(
-                        label: Text(pair.$2),
-                        selected: active,
-                        backgroundColor: const Color(0xFFF0F5FA),
-                        selectedColor: _accentGreen.withValues(alpha: 0.15),
-                        checkmarkColor: _accentGreen,
-                        side: BorderSide(
-                          color: active
-                              ? _accentGreen
-                              : const Color(0xFFD5E3F0),
-                        ),
-                        labelStyle: TextStyle(
-                          color: active ? _accentGreen : _inkPrimary,
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                        onSelected: (_) =>
-                            setState(() => _searchPlatform = pair.$1),
-                      );
-                    }).toList(),
-              ),
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _onlineSearchCtrl,
-                      style: const TextStyle(color: _inkPrimary, fontSize: 13),
-                      decoration: _fieldDecoration(
-                        '输入歌名或歌手',
-                        hint: '例如：周杰伦 晴天',
-                      ),
-                      onSubmitted: (_) => _runOnlineSearch(),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  FilledButton(
-                    style: FilledButton.styleFrom(
-                      backgroundColor: _accentGreen,
-                      foregroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 13,
-                      ),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                    ),
-                    onPressed: _isSearchingOnline ? null : _runOnlineSearch,
-                    child: _isSearchingOnline
-                        ? const SizedBox(
-                            width: 15,
-                            height: 15,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Colors.white,
-                            ),
-                          )
-                        : const Text(
-                            '搜索',
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                  ),
-                ],
-              ),
-              if (_onlineSearchResults.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                ..._onlineSearchResults.take(8).map((song) {
-                  return ListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    leading: const Icon(
-                      Icons.music_note_rounded,
-                      color: _accentGreen,
-                      size: 20,
-                    ),
-                    title: Text(
-                      song.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: _inkPrimary,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    subtitle: Text(
-                      '${song.artist} · ${MockMusicData.formatTrackDuration(song)}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: _inkSecondary,
-                        fontSize: 11,
-                      ),
-                    ),
-                    trailing: FilledButton(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: _accentGreen.withValues(alpha: 0.14),
-                        foregroundColor: _accentGreen,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 4,
-                        ),
-                        minimumSize: Size.zero,
-                      ),
-                      onPressed: () {
-                        widget.onPlayOnlineSong?.call(song);
-                      },
-                      child: const Text(
-                        '试听',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                  );
-                }),
-              ],
-            ],
-          ),
-        ),
       ],
     );
   }
@@ -2623,38 +3222,6 @@ class _SettingsSheetState extends State<SettingsSheet> {
         ],
       ),
     );
-  }
-
-  Future<void> _runOnlineSearch() async {
-    final kw = _onlineSearchCtrl.text.trim();
-    if (kw.isEmpty) return;
-    setState(() {
-      _isSearchingOnline = true;
-      _onlineSearchResults = const [];
-    });
-    try {
-      final list = await CustomAudioSourceService.searchOnlineSongs(
-        keyword: kw,
-        platformCode: _searchPlatform,
-        defaultQuality: _settings.audio.defaultQuality,
-      );
-      if (!mounted) return;
-      setState(() {
-        _isSearchingOnline = false;
-        _onlineSearchResults = list;
-        if (list.isEmpty) {
-          _jsBannerText = '未搜到与「$kw」相关的在线曲目';
-          _jsBannerSuccess = false;
-        }
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _isSearchingOnline = false;
-        _jsBannerText = '搜歌失败：$e';
-        _jsBannerSuccess = false;
-      });
-    }
   }
 
   Future<void> _openRepoBrowserDialog() async {
@@ -3316,83 +3883,412 @@ class _SettingsSheetState extends State<SettingsSheet> {
   }
 
   Future<void> _openImportLocalJsDialog() async {
-    final pathCtrl = TextEditingController(
-      text: '/storage/emulated/0/Download/',
-    );
+    String currentDir = '/storage/emulated/0/Download';
+    final pathCtrl = TextEditingController(text: '$currentDir/');
+    List<({String name, String path, int sizeBytes})> jsFiles = const [];
+    bool loadingDir = true;
+    bool importing = false;
+    bool initialized = false;
     String? err;
+
+    Future<void> scanFolder(
+      String folderPath,
+      StateSetter setDialogState,
+    ) async {
+      setDialogState(() {
+        currentDir = folderPath;
+        loadingDir = true;
+        err = null;
+      });
+      final found = await CustomAudioSourceService.listLocalJsFilesInDirectory(
+        folderPath,
+      );
+      if (!mounted) return;
+      setDialogState(() {
+        jsFiles = found;
+        loadingDir = false;
+      });
+    }
+
+    void finishImport(BuildContext dialogCtx, CustomAudioSource src) {
+      for (final s in _settings.customSources) {
+        s.enabled = false;
+      }
+      _settings.customSources.insert(0, src);
+      if (dialogCtx.mounted) Navigator.of(dialogCtx).pop();
+      _jsBannerText = '已从本地导入并启用「${src.name}」';
+      _jsBannerSuccess = true;
+      _notifyChanged();
+    }
+
     await showDialog<void>(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => Theme(
-          data: kLightDialogTheme,
-          child: AlertDialog(
-            backgroundColor: Colors.white,
-            surfaceTintColor: Colors.transparent,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(24),
-            ),
-            title: const Text(
-              '导入本地 .js 音源文件',
-              style: TextStyle(
-                color: _inkPrimary,
-                fontSize: 16.5,
-                fontWeight: FontWeight.w700,
+        builder: (ctx, setDialogState) {
+          if (!initialized) {
+            initialized = true;
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              scanFolder(currentDir, setDialogState);
+            });
+          }
+          return Theme(
+            data: kLightDialogTheme,
+            child: AlertDialog(
+              backgroundColor: Colors.white,
+              surfaceTintColor: Colors.transparent,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(24),
               ),
-            ),
-            content: SizedBox(
-              width: 340,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _dialogTextField(
-                    controller: pathCtrl,
-                    label: '本地 .js 文件路径',
-                    hint: '/storage/emulated/0/Download/xxx.js',
-                  ),
-                  if (err != null) ...[
-                    const SizedBox(height: 8),
-                    Text(
-                      err!,
-                      style: const TextStyle(
-                        color: Color(0xFFB91C1C),
-                        fontSize: 11.5,
+              title: const Text(
+                '导入本地 .js 音源文件',
+                style: TextStyle(
+                  color: _inkPrimary,
+                  fontSize: 16.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              content: SizedBox(
+                width: 360,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      // 1. 系统文件/文件夹选择器（支持 Android 11+ 全目录无权限障碍直选 .js）
+                      FilledButton.icon(
+                        key: const ValueKey('pick_local_js_system_btn'),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: _accentGreen,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 11,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                        ),
+                        onPressed: importing
+                            ? null
+                            : () async {
+                                setDialogState(() {
+                                  importing = true;
+                                  err = null;
+                                });
+                                try {
+                                  final picked =
+                                      await CustomAudioSourceService
+                                          .pickLocalJsFileWithSystemPicker();
+                                  if (!ctx.mounted) return;
+                                  if (picked.cancelled) {
+                                    setDialogState(() => importing = false);
+                                    return;
+                                  }
+                                  if (!picked.ok ||
+                                      picked.content == null ||
+                                      picked.content!.trim().isEmpty) {
+                                    setDialogState(() {
+                                      importing = false;
+                                      err = picked.error ?? '未读取到有效 .js 音源内容';
+                                    });
+                                    return;
+                                  }
+                                  final src = await CustomAudioSourceService
+                                      .importFromScriptText(
+                                        rawScript: picked.content!,
+                                        sourceUrl:
+                                            picked.uri ??
+                                            picked.fileName ??
+                                            'local.js',
+                                        fallbackName:
+                                            picked.fileName ??
+                                            'custom_source.js',
+                                      );
+                                  if (!ctx.mounted) return;
+                                  finishImport(ctx, src);
+                                } catch (e) {
+                                  if (ctx.mounted) {
+                                    setDialogState(() {
+                                      importing = false;
+                                      err = '导入失败：$e';
+                                    });
+                                  }
+                                }
+                              },
+                        icon: const Icon(Icons.folder_open_rounded, size: 18),
+                        label: Text(
+                          importing ? '正在读取并解析音源...' : '打开系统文件夹选择 .js 音源',
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
                       ),
-                    ),
-                  ],
-                ],
+                      const SizedBox(height: 12),
+
+                      // 2. 应用内文件夹实时浏览与 .js 文件一键点选
+                      Row(
+                        children: [
+                          const Text(
+                            '当前文件夹内 .js 音源',
+                            style: TextStyle(
+                              color: _inkPrimary,
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const Spacer(),
+                          TextButton.icon(
+                            key: const ValueKey('browse_local_js_folder_btn'),
+                            style: TextButton.styleFrom(
+                              foregroundColor: _accentGreen,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 4,
+                              ),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            onPressed: importing
+                                ? null
+                                : () async {
+                                    final pickedPath =
+                                        await LocalDirectoryPickerDialog.show(
+                                          ctx,
+                                          initialPath: currentDir,
+                                          title: '浏览文件夹（直接点击 .js 自动导入）',
+                                          pickJsFileMode: true,
+                                        );
+                                    if (pickedPath != null &&
+                                        pickedPath.isNotEmpty &&
+                                        ctx.mounted) {
+                                      if (pickedPath.toLowerCase().endsWith(
+                                        '.js',
+                                      )) {
+                                        setDialogState(() {
+                                          importing = true;
+                                          err = null;
+                                        });
+                                        try {
+                                          final src =
+                                              await CustomAudioSourceService
+                                                  .importFromLocalFile(
+                                                    pickedPath,
+                                                  );
+                                          if (!ctx.mounted) return;
+                                          finishImport(ctx, src);
+                                        } catch (e) {
+                                          if (ctx.mounted) {
+                                            setDialogState(() {
+                                              importing = false;
+                                              err = '导入失败：$e';
+                                            });
+                                          }
+                                        }
+                                      } else {
+                                        pathCtrl.text = '$pickedPath/';
+                                        await scanFolder(
+                                          pickedPath,
+                                          setDialogState,
+                                        );
+                                      }
+                                    }
+                                  },
+                            icon: const Icon(
+                              Icons.drive_folder_upload_rounded,
+                              size: 16,
+                            ),
+                            label: const Text(
+                              '切换文件夹',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      Text(
+                        currentDir,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: _inkSecondary,
+                          fontSize: 11,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Container(
+                        constraints: const BoxConstraints(
+                          minHeight: 74,
+                          maxHeight: 168,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF6F9FC),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: _borderSoft),
+                        ),
+                        child: loadingDir
+                            ? const Center(
+                                child: SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: _accentGreen,
+                                  ),
+                                ),
+                              )
+                            : jsFiles.isEmpty
+                                ? const Center(
+                                    child: Padding(
+                                      padding: EdgeInsets.all(12),
+                                      child: Text(
+                                        '当前文件夹未扫描到 .js 文件，可点右上角「切换文件夹」或点上方绿色按钮调用系统文件管理器选择',
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(
+                                          color: _inkSecondary,
+                                          fontSize: 11.5,
+                                          height: 1.35,
+                                        ),
+                                      ),
+                                    ),
+                                  )
+                                : ListView.separated(
+                                    shrinkWrap: true,
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 4,
+                                    ),
+                                    itemCount: jsFiles.length,
+                                    separatorBuilder: (_, _) => const Divider(
+                                      height: 1,
+                                      color: _borderSoft,
+                                    ),
+                                    itemBuilder: (_, idx) {
+                                      final f = jsFiles[idx];
+                                      final kb = (f.sizeBytes / 1024)
+                                          .toStringAsFixed(1);
+                                      return ListTile(
+                                        dense: true,
+                                        visualDensity: VisualDensity.compact,
+                                        leading: const Icon(
+                                          Icons.javascript_rounded,
+                                          color: _accentGreen,
+                                          size: 22,
+                                        ),
+                                        title: Text(
+                                          f.name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            color: _inkPrimary,
+                                            fontSize: 12.5,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                        subtitle: Text(
+                                          '$kb KB · 点击直接导入',
+                                          style: const TextStyle(
+                                            color: _inkSecondary,
+                                            fontSize: 10.5,
+                                          ),
+                                        ),
+                                        trailing: const Icon(
+                                          Icons.add_circle_outline_rounded,
+                                          color: _accentGreen,
+                                          size: 18,
+                                        ),
+                                        onTap: importing
+                                            ? null
+                                            : () async {
+                                                setDialogState(() {
+                                                  importing = true;
+                                                  err = null;
+                                                });
+                                                try {
+                                                  final src =
+                                                      await CustomAudioSourceService
+                                                          .importFromLocalFile(
+                                                            f.path,
+                                                          );
+                                                  if (!ctx.mounted) return;
+                                                  finishImport(ctx, src);
+                                                } catch (e) {
+                                                  if (ctx.mounted) {
+                                                    setDialogState(() {
+                                                      importing = false;
+                                                      err = '导入失败：$e';
+                                                    });
+                                                  }
+                                                }
+                                              },
+                                      );
+                                    },
+                                  ),
+                      ),
+                      const SizedBox(height: 12),
+
+                      // 3. 手动路径输入兜底
+                      _dialogTextField(
+                        controller: pathCtrl,
+                        label: '或手动输入 .js 文件路径',
+                        hint: '/storage/emulated/0/Download/xxx.js',
+                      ),
+                      if (err != null) ...[
+                        const SizedBox(height: 8),
+                        Text(
+                          err!,
+                          style: const TextStyle(
+                            color: Color(0xFFB91C1C),
+                            fontSize: 11.5,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
               ),
+              actions: [
+                TextButton(
+                  onPressed: importing ? null : () => Navigator.of(ctx).pop(),
+                  child: const Text(
+                    '取消',
+                    style: TextStyle(color: _inkSecondary),
+                  ),
+                ),
+                FilledButton(
+                  style: FilledButton.styleFrom(backgroundColor: _accentGreen),
+                  onPressed: importing
+                      ? null
+                      : () async {
+                          setDialogState(() {
+                            importing = true;
+                            err = null;
+                          });
+                          try {
+                            final src =
+                                await CustomAudioSourceService
+                                    .importFromLocalFile(pathCtrl.text.trim());
+                            if (!ctx.mounted) return;
+                            finishImport(ctx, src);
+                          } catch (e) {
+                            if (ctx.mounted) {
+                              setDialogState(() {
+                                importing = false;
+                                err = '导入失败：$e';
+                              });
+                            }
+                          }
+                        },
+                  child: const Text(
+                    '按路径导入',
+                    style: TextStyle(color: Colors.white),
+                  ),
+                ),
+              ],
             ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(),
-                child: const Text('取消', style: TextStyle(color: _inkSecondary)),
-              ),
-              FilledButton(
-                style: FilledButton.styleFrom(backgroundColor: _accentGreen),
-                onPressed: () async {
-                  try {
-                    final src =
-                        await CustomAudioSourceService.importFromLocalFile(
-                          pathCtrl.text.trim(),
-                        );
-                    for (final s in _settings.customSources) {
-                      s.enabled = false;
-                    }
-                    _settings.customSources.insert(0, src);
-                    if (!ctx.mounted) return;
-                    Navigator.of(ctx).pop();
-                    _jsBannerText = '已从本地导入并启用「${src.name}」';
-                    _jsBannerSuccess = true;
-                    _notifyChanged();
-                  } catch (e) {
-                    setDialogState(() => err = '导入失败：$e');
-                  }
-                },
-                child: const Text('导入', style: TextStyle(color: Colors.white)),
-              ),
-            ],
-          ),
-        ),
+          );
+        },
       ),
     );
   }
@@ -3405,16 +4301,11 @@ class _SettingsSheetState extends State<SettingsSheet> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _sectionHeader(
-          title: '第三方音乐平台曲库导入',
-          subtitle: '支持主流平台账号歌单同步、分享链接解析与标准歌单文件导入',
+          title: '第三方音乐平台导入',
+          subtitle: '账号登录同步与歌单分享链接导入',
         ),
         const SizedBox(height: 10),
         ..._settings.platforms.map(_buildPlatformCard),
-        const SizedBox(height: 6),
-        _infoTipCard(
-          icon: Icons.info_outline_rounded,
-          text: '导入成功后，对应平台歌单曲目将自动加入《享乐》播放列表，并优先匹配您曲库中的非加密无损音源与在线歌词。',
-        ),
       ],
     );
   }
@@ -3500,10 +4391,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     const SizedBox(height: 3),
                     Text(
                       platform.hasLoginSession
-                          ? '已登录：${platform.authNickname.isNotEmpty ? platform.authNickname : (platform.authUserId.isNotEmpty ? 'UID ${platform.authUserId}' : '账号在线')} · ${platform.lastSyncLabel}'
+                          ? '已登录：${platform.authNickname.isNotEmpty ? platform.authNickname : (platform.authUserId.isNotEmpty ? 'UID ${platform.authUserId}' : '在线')} · ${platform.lastSyncLabel}'
                           : (platform.isConnected
-                                ? '账号/凭证：${platform.accountHint} · ${platform.lastSyncLabel}'
-                                : platform.supportedMethods.join(' / ')),
+                                ? '${platform.accountHint} · ${platform.lastSyncLabel}'
+                                : '未同步'),
                       style: const TextStyle(
                         color: _inkSecondary,
                         fontSize: 11.5,
@@ -3604,11 +4495,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
                           : platform.brandColor,
                     ),
                     label: Text(
-                      platform.hasLoginSession
-                          ? '账号已认证 · 多选同步（我喜欢 / 最近播放 / 歌单）'
-                          : (platform.id == 'qishui'
-                                ? '账号登录 · 抖音一键 / 手机号 / Root'
-                                : '账号登录 · Root 一键获取认证'),
+                      platform.hasLoginSession ? '已认证 · 选择歌单同步' : '账号登录同步',
                       style: const TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.w700,
@@ -3935,6 +4822,151 @@ class _SettingsSheetState extends State<SettingsSheet> {
   }
 
   // ===========================================================================
+  Widget _buildColorPaletteWithPicker({
+    required String title,
+    required List<int> presets,
+    required int currentArgb,
+    required ValueChanged<int> onSelected,
+    required String pickerKeyId,
+  }) {
+    final normalizedCurrent = currentArgb | 0xFF000000;
+    final isCustomSelected = !presets.any(
+      (p) => (p | 0xFF000000) == normalizedCurrent,
+    );
+    final hexLabel = XiangYueColorPickerDialog.formatHex(normalizedCurrent);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text(
+              title,
+              style: const TextStyle(
+                color: _inkPrimary,
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const Spacer(),
+            Text(
+              hexLabel,
+              style: const TextStyle(
+                color: _inkSecondary,
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 10,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            for (final argb in presets)
+              GestureDetector(
+                onTap: () => onSelected(argb | 0xFF000000),
+                child: Container(
+                  width: 28,
+                  height: 28,
+                  decoration: BoxDecoration(
+                    color: Color(argb | 0xFF000000),
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: normalizedCurrent == (argb | 0xFF000000)
+                          ? _accentGreen
+                          : const Color(0xFFCBD9E6),
+                      width: normalizedCurrent == (argb | 0xFF000000)
+                          ? 2.6
+                          : 1.2,
+                    ),
+                  ),
+                  child: normalizedCurrent == (argb | 0xFF000000)
+                      ? Icon(
+                          Icons.check_rounded,
+                          size: 16,
+                          color:
+                              Color(argb | 0xFF000000).computeLuminance() > 0.65
+                                  ? _inkPrimary
+                                  : Colors.white,
+                        )
+                      : null,
+                ),
+              ),
+            // 自定义颜色盘 & HEX 颜色值入口
+            GestureDetector(
+              key: ValueKey('custom_color_picker_$pickerKeyId'),
+              onTap: () async {
+                final picked = await XiangYueColorPickerDialog.show(
+                  context,
+                  title: '自定义$title',
+                  initialColor: normalizedCurrent,
+                );
+                if (picked != null) {
+                  onSelected(picked | 0xFF000000);
+                }
+              },
+              child: Container(
+                height: 28,
+                padding: const EdgeInsets.symmetric(horizontal: 9),
+                decoration: BoxDecoration(
+                  color: isCustomSelected
+                      ? Color(normalizedCurrent)
+                      : const Color(0xFFF0F5FA),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(
+                    color: isCustomSelected
+                        ? _accentGreen
+                        : const Color(0xFFCBD9E6),
+                    width: isCustomSelected ? 2.2 : 1.2,
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 14,
+                      height: 14,
+                      decoration: const BoxDecoration(
+                        shape: BoxShape.circle,
+                        gradient: SweepGradient(
+                          colors: [
+                            Color(0xFFFF4D4F),
+                            Color(0xFFFFD166),
+                            Color(0xFF3BF58A),
+                            Color(0xFF38BDF8),
+                            Color(0xFFC084FC),
+                            Color(0xFFFF4D4F),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    Text(
+                      isCustomSelected ? hexLabel : '色盘/色值',
+                      style: TextStyle(
+                        color: isCustomSelected
+                            ? (Color(normalizedCurrent).computeLuminance() >
+                                    0.65
+                                ? _inkPrimary
+                                : Colors.white)
+                            : _inkPrimary,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
   // 模块 3：歌词在线自动适配功能
   // ===========================================================================
   Widget _buildLyricsAdaptTab() {
@@ -3942,6 +4974,644 @@ class _SettingsSheetState extends State<SettingsSheet> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        _sectionHeader(
+          title: '桌面歌词与蓝牙歌词',
+          subtitle: '支持悬浮窗歌词、完全桌面歌词（养鱼模式）、双样式与车载蓝牙 AVRCP 推送',
+        ),
+        const SizedBox(height: 10),
+        _cardWrapper(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 38,
+                    height: 38,
+                    decoration: BoxDecoration(
+                      color: _accentGreen.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: const Icon(
+                      Icons.fullscreen_rounded,
+                      color: _accentGreen,
+                      size: 22,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  const Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '完全桌面歌词模式',
+                          style: TextStyle(
+                            color: _inkPrimary,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        Text(
+                          '整页只显示歌词 · 单击回播放页，双击进歌词设置',
+                          style: TextStyle(
+                            color: _inkSecondary,
+                            fontSize: 11.5,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  FilledButton(
+                    key: const ValueKey('open_fullscreen_lyrics_btn'),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: _accentGreen,
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                      shape: const StadiumBorder(),
+                    ),
+                    onPressed: () {
+                      Navigator.of(context).pop();
+                      widget.onOpenFullScreenLyrics?.call();
+                    },
+                    child: const Text(
+                      '立即进入',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  for (final item in const [
+                    (id: 'fish', label: '养鱼模式'),
+                    (id: 'aurora', label: '星河微光'),
+                    (id: 'pure', label: '极简深邃'),
+                  ])
+                    ChoiceChip(
+                      label: Text(item.label),
+                      selected: cfg.fullScreenLyricsBgMode == item.id,
+                      selectedColor: _accentGreen.withValues(alpha: 0.16),
+                      labelStyle: TextStyle(
+                        color: cfg.fullScreenLyricsBgMode == item.id
+                            ? _accentGreen
+                            : _inkPrimary,
+                        fontSize: 12,
+                        fontWeight: cfg.fullScreenLyricsBgMode == item.id
+                            ? FontWeight.w700
+                            : FontWeight.w500,
+                      ),
+                      onSelected: (_) {
+                        cfg.fullScreenLyricsBgMode = item.id;
+                        _notifyChanged();
+                      },
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+        _cardWrapper(
+          child: Column(
+            children: [
+              _switchRow(
+                title: '开启桌面悬浮歌词',
+                subtitle: '切到桌面或其他应用时悬浮显示实时歌词（单击回播放页 / 双击进歌词设置）',
+                value: cfg.desktopLyricsEnabled,
+                onChanged: (v) async {
+                  if (v) {
+                    final granted = await MediaNotificationService.instance
+                        .checkOverlayPermission();
+                    if (!granted) {
+                      if (mounted) {
+                        ScaffoldMessenger.maybeOf(context)
+                          ?..hideCurrentSnackBar()
+                          ..showSnackBar(
+                            const SnackBar(
+                              content: Text('请先授予「享乐」悬浮窗权限，授权后返回再开启桌面歌词'),
+                              duration: Duration(milliseconds: 2400),
+                            ),
+                          );
+                      }
+                      await MediaNotificationService.instance
+                          .requestOverlayPermission();
+                      return;
+                    }
+                  }
+                  cfg.desktopLyricsEnabled = v;
+                  if (!v) cfg.desktopLyricsLocked = false;
+                  _notifyChanged();
+                },
+              ),
+              if (cfg.desktopLyricsEnabled) ...[
+                const Divider(height: 1, color: _borderSoft),
+                _switchRow(
+                  title: '锁定桌面歌词位置',
+                  subtitle: '锁定后隐藏工具栏并开启触摸穿透，避免误触；可随时在此解锁',
+                  value: cfg.desktopLyricsLocked,
+                  onChanged: (v) {
+                    cfg.desktopLyricsLocked = v;
+                    _notifyChanged();
+                  },
+                ),
+              ],
+              const Divider(height: 1, color: _borderSoft),
+              _switchRow(
+                title: '开启蓝牙歌词（车载 / 蓝牙设备）',
+                subtitle: '通过系统媒体通道实时向车载屏幕、蓝牙音箱与手表推送当前歌词',
+                value: cfg.bluetoothLyricsEnabled,
+                onChanged: (v) {
+                  cfg.bluetoothLyricsEnabled = v;
+                  _notifyChanged();
+                },
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+        _cardWrapper(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                '桌面歌词样式与外观定制',
+                style: TextStyle(
+                  color: _inkPrimary,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  ChoiceChip(
+                    key: const ValueKey('lyrics_style_mv_dual'),
+                    label: const Text('电视 MV 双行（左上高亮 / 右下下句）'),
+                    selected: cfg.desktopLyricsStyle == 'mv_dual',
+                    selectedColor: _accentGreen.withValues(alpha: 0.16),
+                    labelStyle: TextStyle(
+                      color: cfg.desktopLyricsStyle == 'mv_dual'
+                          ? _accentGreen
+                          : _inkPrimary,
+                      fontSize: 12,
+                      fontWeight: cfg.desktopLyricsStyle == 'mv_dual'
+                          ? FontWeight.w700
+                          : FontWeight.w500,
+                    ),
+                    onSelected: (_) {
+                      cfg.desktopLyricsStyle = 'mv_dual';
+                      _notifyChanged();
+                    },
+                  ),
+                  ChoiceChip(
+                    key: const ValueKey('lyrics_style_player'),
+                    label: const Text('App 播放界面样式（居中多行）'),
+                    selected: cfg.desktopLyricsStyle == 'player',
+                    selectedColor: _accentGreen.withValues(alpha: 0.16),
+                    labelStyle: TextStyle(
+                      color: cfg.desktopLyricsStyle == 'player'
+                          ? _accentGreen
+                          : _inkPrimary,
+                      fontSize: 12,
+                      fontWeight: cfg.desktopLyricsStyle == 'player'
+                          ? FontWeight.w700
+                          : FontWeight.w500,
+                    ),
+                    onSelected: (_) {
+                      cfg.desktopLyricsStyle = 'player';
+                      _notifyChanged();
+                    },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              // 实时样式预览盒
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 12,
+                ),
+                decoration: BoxDecoration(
+                  color: Color(cfg.desktopLyricsBgColor).withValues(
+                    alpha: cfg.desktopLyricsBgOpacity.clamp(0.0, 1.0),
+                  ),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: Color(
+                      cfg.desktopLyricsHighlightColor,
+                    ).withValues(alpha: 0.45),
+                  ),
+                ),
+                child: cfg.desktopLyricsStyle == 'mv_dual'
+                    ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text(
+                            '微风穿过城市的清晨 带着清澈的光',
+                            textAlign: TextAlign.left,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: Color(cfg.desktopLyricsHighlightColor),
+                              fontSize: (cfg.desktopLyricsFontSize * 0.85)
+                                  .clamp(12.0, 20.0),
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '把所有疲惫都留在云朵之上',
+                            textAlign: TextAlign.right,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: Color(cfg.desktopLyricsNormalColor),
+                              fontSize: (cfg.desktopLyricsFontSize * 0.72)
+                                  .clamp(11.0, 17.0),
+                            ),
+                          ),
+                        ],
+                      )
+                    : Column(
+                        children: [
+                          for (int i = 0; i < cfg.desktopLyricsLineCount; i++)
+                            Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 1.5),
+                              child: Text(
+                                const [
+                                  '前奏轻轻推开晨雾',
+                                  '微风穿过城市的清晨 带着清澈的光',
+                                  '把所有疲惫都留在云朵之上',
+                                  '旋律在耳畔慢慢流淌',
+                                  '这一刻只属于享受音乐',
+                                ][i],
+                                textAlign: TextAlign.center,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: i ==
+                                          (cfg.desktopLyricsLineCount ~/ 2)
+                                      ? Color(cfg.desktopLyricsHighlightColor)
+                                      : Color(
+                                          cfg.desktopLyricsNormalColor,
+                                        ).withValues(alpha: 0.75),
+                                  fontSize: i ==
+                                          (cfg.desktopLyricsLineCount ~/ 2)
+                                      ? (cfg.desktopLyricsFontSize * 0.84)
+                                          .clamp(12.0, 20.0)
+                                      : (cfg.desktopLyricsFontSize * 0.70)
+                                          .clamp(10.5, 16.0),
+                                  fontWeight: i ==
+                                          (cfg.desktopLyricsLineCount ~/ 2)
+                                      ? FontWeight.w700
+                                      : FontWeight.w400,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+              ),
+              if (cfg.desktopLyricsStyle == 'player') ...[
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    const Text(
+                      '显示歌词行数',
+                      style: TextStyle(
+                        color: _inkPrimary,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const Spacer(),
+                    Wrap(
+                      spacing: 6,
+                      children: [
+                        for (int n = 1; n <= 5; n++)
+                          ChoiceChip(
+                            label: Text('$n行'),
+                            selected: cfg.desktopLyricsLineCount == n,
+                            selectedColor: _accentGreen.withValues(alpha: 0.16),
+                            labelStyle: TextStyle(
+                              color: cfg.desktopLyricsLineCount == n
+                                  ? _accentGreen
+                                  : _inkPrimary,
+                              fontSize: 11.5,
+                              fontWeight: cfg.desktopLyricsLineCount == n
+                                  ? FontWeight.w700
+                                  : FontWeight.w500,
+                            ),
+                            visualDensity: VisualDensity.compact,
+                            onSelected: (_) {
+                              cfg.desktopLyricsLineCount = n;
+                              _notifyChanged();
+                            },
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ],
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  const Text(
+                    '歌词字号',
+                    style: TextStyle(
+                      color: _inkPrimary,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const Spacer(),
+                  Text(
+                    '${cfg.desktopLyricsFontSize.round()} sp',
+                    style: const TextStyle(
+                      color: _accentGreen,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+              Slider(
+                value: cfg.desktopLyricsFontSize.clamp(13.0, 28.0),
+                min: 13.0,
+                max: 28.0,
+                divisions: 15,
+                activeColor: _accentGreen,
+                onChanged: (v) {
+                  cfg.desktopLyricsFontSize = v.roundToDouble();
+                  _notifyChanged();
+                },
+              ),
+              Row(
+                children: [
+                  const Text(
+                    '悬浮窗宽度',
+                    style: TextStyle(
+                      color: _inkPrimary,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const Spacer(),
+                  Text(
+                    '${(cfg.desktopLyricsWidthPercent * 100).round()}%',
+                    style: const TextStyle(
+                      color: _accentGreen,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+              Slider(
+                value: cfg.desktopLyricsWidthPercent.clamp(0.55, 1.0),
+                min: 0.55,
+                max: 1.0,
+                divisions: 9,
+                activeColor: _accentGreen,
+                onChanged: (v) {
+                  cfg.desktopLyricsWidthPercent = double.parse(
+                    v.toStringAsFixed(2),
+                  );
+                  _notifyChanged();
+                },
+              ),
+              Row(
+                children: [
+                  const Text(
+                    '悬浮窗高度',
+                    style: TextStyle(
+                      color: _inkPrimary,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const Spacer(),
+                  Text(
+                    cfg.desktopLyricsHeightDp < 64
+                        ? '自适应'
+                        : '${cfg.desktopLyricsHeightDp.round()} dp',
+                    style: const TextStyle(
+                      color: _accentGreen,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+              Slider(
+                value: cfg.desktopLyricsHeightDp < 64
+                    ? 60.0
+                    : cfg.desktopLyricsHeightDp.clamp(60.0, 260.0),
+                min: 60.0,
+                max: 260.0,
+                divisions: 20,
+                activeColor: _accentGreen,
+                onChanged: (v) {
+                  cfg.desktopLyricsHeightDp = v <= 64 ? 0.0 : v.roundToDouble();
+                  _notifyChanged();
+                },
+              ),
+              const SizedBox(height: 6),
+              _buildColorPaletteWithPicker(
+                title: '桌面歌词高亮颜色',
+                presets: const [
+                  0xFF3BF58A,
+                  0xFF38BDF8,
+                  0xFFFFD166,
+                  0xFFFF6B95,
+                  0xFFC084FC,
+                  0xFFFFFFFF,
+                  0xFFFF7A45,
+                ],
+                currentArgb: cfg.desktopLyricsHighlightColor,
+                pickerKeyId: 'desktop_highlight',
+                onSelected: (argb) {
+                  cfg.desktopLyricsHighlightColor = argb;
+                  _notifyChanged();
+                },
+              ),
+              const SizedBox(height: 12),
+              _buildColorPaletteWithPicker(
+                title: '桌面歌词非高亮颜色',
+                presets: const [
+                  0xFFE8F4FF,
+                  0xFFB0C4DE,
+                  0xFFA7F3D0,
+                  0xFFFDE68A,
+                  0xFFFBCFE8,
+                  0xFF94A3B8,
+                ],
+                currentArgb: cfg.desktopLyricsNormalColor,
+                pickerKeyId: 'desktop_normal',
+                onSelected: (argb) {
+                  cfg.desktopLyricsNormalColor = argb;
+                  _notifyChanged();
+                },
+              ),
+              const SizedBox(height: 12),
+              _buildColorPaletteWithPicker(
+                title: '悬浮窗背景颜色',
+                presets: const [
+                  0xFF102036,
+                  0xFF0A0E14,
+                  0xFF0D261F,
+                  0xFF1E1330,
+                  0xFF241914,
+                  0xFFF4F8FC,
+                ],
+                currentArgb: cfg.desktopLyricsBgColor,
+                pickerKeyId: 'desktop_bg',
+                onSelected: (argb) {
+                  cfg.desktopLyricsBgColor = argb;
+                  _notifyChanged();
+                },
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  const Text(
+                    '悬浮窗背景不透明度',
+                    style: TextStyle(
+                      color: _inkPrimary,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const Spacer(),
+                  Text(
+                    '${(cfg.desktopLyricsBgOpacity * 100).round()}%',
+                    style: const TextStyle(
+                      color: _accentGreen,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+              Slider(
+                value: cfg.desktopLyricsBgOpacity.clamp(0.0, 1.0),
+                min: 0.0,
+                max: 1.0,
+                divisions: 20,
+                activeColor: _accentGreen,
+                onChanged: (v) {
+                  cfg.desktopLyricsBgOpacity = double.parse(
+                    v.toStringAsFixed(2),
+                  );
+                  _notifyChanged();
+                },
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+        _cardWrapper(
+          child: Column(
+            children: [
+              SwitchListTile(
+                key: const ValueKey('lyrics_slide_instant_play_switch'),
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 2,
+                ),
+                activeThumbColor: _accentGreen,
+                title: const Text(
+                  '滑动歌词免抬手直接播放',
+                  style: TextStyle(
+                    color: _inkPrimary,
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                subtitle: const Text(
+                  '默认关闭（长按滑动抬手后播放）；开启后滑到哪句直接播放该句',
+                  style: TextStyle(color: _inkSecondary, fontSize: 11.5),
+                ),
+                value: cfg.slideLyricsInstantPlay,
+                onChanged: (v) {
+                  cfg.slideLyricsInstantPlay = v;
+                  _notifyChanged();
+                },
+              ),
+              const Divider(height: 1, color: _borderSoft),
+              _switchRow(
+                title: '自定义 App 播放界面歌词颜色',
+                subtitle: '默认关闭（保留原封面智能自适应纯白/深墨蓝配色）；开启后独立设置播放页歌词颜色，不影响桌面歌词',
+                value: cfg.playerLyricsCustomColorEnabled,
+                onChanged: (v) {
+                  cfg.playerLyricsCustomColorEnabled = v;
+                  _notifyChanged();
+                },
+              ),
+              if (cfg.playerLyricsCustomColorEnabled) ...[
+                const Divider(height: 1, color: _borderSoft),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _buildColorPaletteWithPicker(
+                        title: '播放界面高亮歌词颜色',
+                        presets: const [
+                          0xFFFFFFFF,
+                          0xFF3BF58A,
+                          0xFF38BDF8,
+                          0xFFFFD166,
+                          0xFFFF6B95,
+                          0xFFC084FC,
+                          0xFF14263B,
+                        ],
+                        currentArgb: cfg.playerLyricsHighlightColor,
+                        pickerKeyId: 'player_highlight',
+                        onSelected: (argb) {
+                          cfg.playerLyricsHighlightColor = argb;
+                          _notifyChanged();
+                        },
+                      ),
+                      const SizedBox(height: 12),
+                      _buildColorPaletteWithPicker(
+                        title: '播放界面非高亮歌词颜色',
+                        presets: const [
+                          0xFFE8F4FF,
+                          0xFFB0C4DE,
+                          0xFFA7F3D0,
+                          0xFFFDE68A,
+                          0xFFFBCFE8,
+                          0xFF5D748B,
+                        ],
+                        currentArgb: cfg.playerLyricsNormalColor,
+                        pickerKeyId: 'player_normal',
+                        onSelected: (argb) {
+                          cfg.playerLyricsNormalColor = argb;
+                          _notifyChanged();
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
         _sectionHeader(
           title: '歌词在线自动适配',
           subtitle: '按声纹/元数据精准匹配多词库时间轴，支持双语与实时偏移校准',
@@ -4038,8 +5708,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     ),
                     onSelected: (selected) {
                       if (selected) {
-                        if (!cfg.enabledSources.contains(source))
+                        if (!cfg.enabledSources.contains(source)) {
                           cfg.enabledSources.add(source);
+                        }
                       } else if (cfg.enabledSources.length > 1) {
                         cfg.enabledSources.remove(source);
                       }
@@ -4047,17 +5718,6 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     },
                   );
                 }).toList(),
-              ),
-              const SizedBox(height: 10),
-              const Divider(height: 1, color: _borderSoft),
-              _switchRow(
-                title: '全局统一主题配色（聚合开关）',
-                subtitle: '默认关闭（播放页、侧滑栏与音乐气泡随歌曲情绪自动换色）；开启后全局所有界面统一采用上方固定主题配色',
-                value: _settings.globalFixedThemeEnabled,
-                onChanged: (v) {
-                  _settings.globalFixedThemeEnabled = v;
-                  _notifyChanged();
-                },
               ),
             ],
           ),
@@ -4417,17 +6077,6 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   );
                 }).toList(),
               ),
-              const SizedBox(height: 10),
-              const Divider(height: 1, color: _borderSoft),
-              _switchRow(
-                title: '全局统一主题配色（聚合开关）',
-                subtitle: '默认关闭（播放页、侧滑栏与音乐气泡随歌曲情绪自动换色）；开启后全局所有界面统一采用上方固定主题配色',
-                value: _settings.globalFixedThemeEnabled,
-                onChanged: (v) {
-                  _settings.globalFixedThemeEnabled = v;
-                  _notifyChanged();
-                },
-              ),
             ],
           ),
         ),
@@ -4438,11 +6087,267 @@ class _SettingsSheetState extends State<SettingsSheet> {
   // ===========================================================================
   // 模块 5：下载管理（下载策略配置 + 下载记录）
   // ===========================================================================
+  Future<void> _refreshAudioCacheList() async {
+    if (_loadingAudioCache) return;
+    setState(() => _loadingAudioCache = true);
+    try {
+      final entries = await AudioCacheService.listCachedEntries();
+      final summary = await AudioCacheService.getCacheSummary();
+      if (!mounted) return;
+      setState(() {
+        _cachedAudioEntries = entries;
+        _cachedAudioTotalBytes = summary.totalBytes;
+        _cachedAudioDir = summary.directoryPath;
+        _audioCacheLoadedOnce = true;
+      });
+    } finally {
+      if (mounted) setState(() => _loadingAudioCache = false);
+    }
+  }
+
+  String _formatCacheBytes(int bytes) {
+    if (bytes >= 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    if (bytes >= 1024) {
+      return '${(bytes / 1024).toStringAsFixed(0)} KB';
+    }
+    return '$bytes B';
+  }
+
   Widget _buildDownloadManagerTab() {
     final dl = _settings.download;
+    if (!_audioCacheLoadedOnce && !_loadingAudioCache) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_audioCacheLoadedOnce && !_loadingAudioCache) {
+          unawaited(_refreshAudioCacheList());
+        }
+      });
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        _sectionHeader(
+          title: '本地歌曲缓存管理',
+          subtitle: '按播放原音质与标准音频格式（FLAC / MP3 / M4A / WAV）自动缓存，下次同音质秒开',
+        ),
+        const SizedBox(height: 10),
+        _cardWrapper(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 38,
+                    height: 38,
+                    decoration: BoxDecoration(
+                      color: _accentGreen.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: const Icon(
+                      Icons.storage_rounded,
+                      color: _accentGreen,
+                      size: 20,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '已缓存 ${_cachedAudioEntries.length} 首 · ${_formatCacheBytes(_cachedAudioTotalBytes)} / 512 MB',
+                          key: const ValueKey('audio_cache_summary_text'),
+                          style: const TextStyle(
+                            color: _inkPrimary,
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        Text(
+                          _cachedAudioDir.isNotEmpty
+                              ? _cachedAudioDir
+                              : '仅更换音质或本地无缓存时才重新加载音源',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: _inkSecondary,
+                            fontSize: 11,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '刷新缓存列表',
+                    onPressed: _loadingAudioCache ? null : _refreshAudioCacheList,
+                    icon: _loadingAudioCache
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: _accentGreen,
+                            ),
+                          )
+                        : const Icon(
+                            Icons.refresh_rounded,
+                            color: _inkSecondary,
+                            size: 20,
+                          ),
+                  ),
+                  if (_cachedAudioEntries.isNotEmpty)
+                    TextButton(
+                      key: const ValueKey('clear_all_audio_cache_btn'),
+                      style: TextButton.styleFrom(
+                        foregroundColor: const Color(0xFFEF4444),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onPressed: () async {
+                        await AudioCacheService.clearAll();
+                        await _refreshAudioCacheList();
+                        if (mounted) {
+                          setState(() {
+                            _downloadBannerText = '已清空全部本地歌曲播放缓存';
+                          });
+                        }
+                      },
+                      child: const Text(
+                        '一键清空',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              if (_cachedAudioEntries.isEmpty) ...[
+                const SizedBox(height: 10),
+                const Text(
+                  '暂无本地播放缓存；播放任意在线或 NAS 歌曲后，将按当前音质自动保存为标准音频文件。',
+                  style: TextStyle(color: _inkSecondary, fontSize: 11.5),
+                ),
+              ] else ...[
+                const SizedBox(height: 10),
+                const Divider(height: 1, color: _borderSoft),
+                const SizedBox(height: 6),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 220),
+                  child: ListView.separated(
+                    shrinkWrap: true,
+                    itemCount: _cachedAudioEntries.length,
+                    separatorBuilder: (_, _) =>
+                        const Divider(height: 1, color: _borderSoft),
+                    itemBuilder: (_, idx) {
+                      final item = _cachedAudioEntries[idx];
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 6),
+                        child: Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: _accentGreen.withValues(alpha: 0.12),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                item.formatCode,
+                                style: const TextStyle(
+                                  color: _accentGreen,
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                            ),
+                            if (item.hasLyrics) ...[
+                              const SizedBox(width: 4),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 5,
+                                  vertical: 3,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: const Color(
+                                    0xFF0EA5E9,
+                                  ).withValues(alpha: 0.14),
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: const Text(
+                                  'LRC',
+                                  style: TextStyle(
+                                    color: Color(0xFF0284C7),
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                              ),
+                            ],
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    item.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: _inkPrimary,
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  Text(
+                                    '${item.artist.isNotEmpty ? '${item.artist} · ' : ''}${item.qualityLabel} · ${item.formattedSize}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: _inkSecondary,
+                                      fontSize: 11,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: '删除该首缓存',
+                              constraints: const BoxConstraints(
+                                minWidth: 32,
+                                minHeight: 32,
+                              ),
+                              padding: EdgeInsets.zero,
+                              onPressed: () async {
+                                await AudioCacheService.deleteFile(item.filePath);
+                                await _refreshAudioCacheList();
+                              },
+                              icon: const Icon(
+                                Icons.delete_outline_rounded,
+                                color: _inkSecondary,
+                                size: 18,
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
         _sectionHeader(
           title: '无损下载管理',
           subtitle: '支持离线保存非加密无损音频、自动内嵌专辑封面与 .lrc 歌词',
@@ -4865,33 +6770,6 @@ class _SettingsSheetState extends State<SettingsSheet> {
       ),
       value: value,
       onChanged: onChanged,
-    );
-  }
-
-  Widget _infoTipCard({required IconData icon, required String text}) {
-    return Container(
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: const Color(0xFFEAF3FB),
-        borderRadius: BorderRadius.circular(14),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Icon(icon, size: 17, color: const Color(0xFF3A6A94)),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              text,
-              style: const TextStyle(
-                color: Color(0xFF395975),
-                fontSize: 11.5,
-                height: 1.45,
-              ),
-            ),
-          ),
-        ],
-      ),
     );
   }
 

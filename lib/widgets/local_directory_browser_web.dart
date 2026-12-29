@@ -11,6 +11,19 @@ class DirectoryEntry {
   final int audioFileCount;
 }
 
+/// 单个本地 .js 音源文件条目
+class DirectoryJsFileEntry {
+  const DirectoryJsFileEntry({
+    required this.name,
+    required this.fullPath,
+    required this.sizeBytes,
+  });
+
+  final String name;
+  final String fullPath;
+  final int sizeBytes;
+}
+
 /// 目录列举结果
 class DirectoryListResult {
   const DirectoryListResult({
@@ -18,6 +31,7 @@ class DirectoryListResult {
     required this.parentPath,
     required this.folders,
     required this.currentAudioCount,
+    this.jsFiles = const [],
     this.notice,
   });
 
@@ -25,6 +39,7 @@ class DirectoryListResult {
   final String? parentPath;
   final List<DirectoryEntry> folders;
   final int currentAudioCount;
+  final List<DirectoryJsFileEntry> jsFiles;
   final String? notice;
 }
 
@@ -62,7 +77,11 @@ class LocalDirectoryBrowser {
     ],
   };
 
-  static Future<DirectoryListResult> listDirectory(String path) async {
+  static Future<DirectoryListResult> listDirectory(
+    String path, {
+    bool includeJsFiles = false,
+    List<String>? customFileExtensions,
+  }) async {
     final normalized = _normalize(path);
     final children = _virtualTree[normalized] ?? const [];
     final folders = children

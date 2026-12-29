@@ -15,6 +15,7 @@ import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -26,8 +27,8 @@ import java.util.concurrent.Executors
 /**
  * 《享乐》Android 原生系统通知栏媒体播放控制服务：
  * - 基于 MediaSession + Notification.MediaStyle，完整适配 Android 11+ / HyperOS 系统媒体中心卡片
- * - 支持显示圆角专辑封面、歌名、歌手、上一首 / 播放暂停 / 下一首控制键、可拖动播放进度条与起止时间
- * - 响应通知栏按钮、锁屏媒体卡片与蓝牙/线控媒体按键，并实时回调 Flutter 播放控制器
+ * - 完整 5 键播控：循环模式、上一首、播放/暂停、下一首、桌面歌词开关
+ * - 实时联动刷新多尺寸桌面小部件（4×1 / 4×2 / 2×2）
  */
 class MediaPlaybackService : Service() {
     companion object {
@@ -35,10 +36,15 @@ class MediaPlaybackService : Service() {
         const val NOTIFICATION_ID = 202609
 
         const val ACTION_UPDATE = "com.xiangyue.daoyan.music.action.UPDATE"
+        const val ACTION_UPDATE_LYRIC = "com.xiangyue.daoyan.music.action.UPDATE_LYRIC"
         const val ACTION_CLEAR = "com.xiangyue.daoyan.music.action.CLEAR"
         const val ACTION_PREVIOUS = "com.xiangyue.daoyan.music.action.PREVIOUS"
         const val ACTION_TOGGLE = "com.xiangyue.daoyan.music.action.TOGGLE"
         const val ACTION_NEXT = "com.xiangyue.daoyan.music.action.NEXT"
+        const val ACTION_CYCLE_LOOP = "com.xiangyue.daoyan.music.action.CYCLE_LOOP"
+        const val ACTION_TOGGLE_DESKTOP_LYRICS = "com.xiangyue.daoyan.music.action.TOGGLE_DESKTOP_LYRICS"
+        const val CUSTOM_ACTION_CYCLE_LOOP = "com.xiangyue.daoyan.music.custom.CYCLE_LOOP"
+        const val CUSTOM_ACTION_TOGGLE_DESKTOP_LYRICS = "com.xiangyue.daoyan.music.custom.TOGGLE_DESKTOP_LYRICS"
 
         const val EXTRA_SONG_ID = "songId"
         const val EXTRA_TITLE = "title"
@@ -48,6 +54,11 @@ class MediaPlaybackService : Service() {
         const val EXTRA_IS_PLAYING = "isPlaying"
         const val EXTRA_POSITION_MS = "positionMs"
         const val EXTRA_DURATION_MS = "durationMs"
+        const val EXTRA_LOOP_MODE = "loopMode"
+        const val EXTRA_LYRIC_PRIMARY = "lyricPrimary"
+        const val EXTRA_LYRIC_SECONDARY = "lyricSecondary"
+        const val EXTRA_BLUETOOTH_LYRICS = "bluetoothLyricsEnabled"
+        const val EXTRA_DESKTOP_LYRICS = "desktopLyricsEnabled"
 
         @Volatile
         var onMediaAction: ((action: String, seekMs: Long?) -> Unit)? = null
@@ -66,6 +77,11 @@ class MediaPlaybackService : Service() {
     private var isPlaying: Boolean = false
     private var currentPositionMs: Long = 0L
     private var currentDurationMs: Long = 0L
+    private var currentLoopMode: String = "sequence"
+    private var bluetoothLyricsEnabled: Boolean = false
+    private var desktopLyricsEnabled: Boolean = false
+    private var currentLyricPrimary: String = ""
+    private var currentLyricSecondary: String = ""
 
     override fun onCreate() {
         super.onCreate()
@@ -99,6 +115,13 @@ class MediaPlaybackService : Service() {
                 override fun onStop() {
                     onMediaAction?.invoke("stop", null)
                 }
+
+                override fun onCustomAction(action: String, extras: Bundle?) {
+                    when (action) {
+                        CUSTOM_ACTION_CYCLE_LOOP -> onMediaAction?.invoke("cycle_loop", null)
+                        CUSTOM_ACTION_TOGGLE_DESKTOP_LYRICS -> onMediaAction?.invoke("toggle_desktop_lyrics", null)
+                    }
+                }
             })
             isActive = true
         }
@@ -110,19 +133,60 @@ class MediaPlaybackService : Service() {
         when (intent?.action) {
             ACTION_PREVIOUS -> {
                 onMediaAction?.invoke("previous", null)
-                return START_NOT_STICKY
+                return START_STICKY
             }
             ACTION_TOGGLE -> {
                 onMediaAction?.invoke("toggle", null)
-                return START_NOT_STICKY
+                return START_STICKY
             }
             ACTION_NEXT -> {
                 onMediaAction?.invoke("next", null)
-                return START_NOT_STICKY
+                return START_STICKY
+            }
+            ACTION_CYCLE_LOOP -> {
+                onMediaAction?.invoke("cycle_loop", null)
+                return START_STICKY
+            }
+            ACTION_TOGGLE_DESKTOP_LYRICS -> {
+                onMediaAction?.invoke("toggle_desktop_lyrics", null)
+                return START_STICKY
             }
             ACTION_CLEAR -> {
                 clearAndStop()
                 return START_NOT_STICKY
+            }
+            ACTION_UPDATE_LYRIC -> {
+                val primary = intent.getStringExtra(EXTRA_LYRIC_PRIMARY)?.trim() ?: ""
+                val secondary = intent.getStringExtra(EXTRA_LYRIC_SECONDARY)?.trim() ?: ""
+                val title = intent.getStringExtra(EXTRA_TITLE)?.takeIf { it.isNotBlank() } ?: currentTitle
+                val artist = intent.getStringExtra(EXTRA_ARTIST) ?: currentArtist
+                val playing = intent.getBooleanExtra(EXTRA_IS_PLAYING, isPlaying)
+                val btEnabled = intent.getBooleanExtra(EXTRA_BLUETOOTH_LYRICS, bluetoothLyricsEnabled)
+                val desktopEnabled = intent.getBooleanExtra(EXTRA_DESKTOP_LYRICS, desktopLyricsEnabled)
+
+                val btChanged = btEnabled != bluetoothLyricsEnabled ||
+                    (btEnabled && (primary != currentLyricPrimary || title != currentTitle || artist != currentArtist))
+                val desktopChanged = desktopEnabled != desktopLyricsEnabled
+                val lyricChanged = primary != currentLyricPrimary
+                currentTitle = title
+                currentArtist = artist
+                isPlaying = playing
+                currentLyricPrimary = primary
+                currentLyricSecondary = secondary
+                bluetoothLyricsEnabled = btEnabled
+                desktopLyricsEnabled = desktopEnabled
+
+                if (btChanged) {
+                    updateSessionMetadata()
+                }
+                if (desktopChanged) {
+                    updateSessionPlaybackState()
+                    postMediaNotification()
+                }
+                if (desktopChanged || lyricChanged) {
+                    syncDesktopWidgets(updateArtwork = false)
+                }
+                return START_STICKY
             }
             ACTION_UPDATE -> {
                 val songId = intent.getStringExtra(EXTRA_SONG_ID) ?: ""
@@ -133,16 +197,29 @@ class MediaPlaybackService : Service() {
                 val playing = intent.getBooleanExtra(EXTRA_IS_PLAYING, false)
                 val posMs = intent.getLongExtra(EXTRA_POSITION_MS, 0L).coerceAtLeast(0L)
                 val durMs = intent.getLongExtra(EXTRA_DURATION_MS, 0L).coerceAtLeast(0L)
+                val loopMode = intent.getStringExtra(EXTRA_LOOP_MODE)?.takeIf { it.isNotBlank() } ?: currentLoopMode
+                val desktopEnabled = if (intent.hasExtra(EXTRA_DESKTOP_LYRICS)) {
+                    intent.getBooleanExtra(EXTRA_DESKTOP_LYRICS, desktopLyricsEnabled)
+                } else {
+                    desktopLyricsEnabled
+                }
 
+                if (songId != currentSongId) {
+                    currentLyricPrimary = ""
+                    currentLyricSecondary = ""
+                }
                 currentSongId = songId
                 currentTitle = title
                 currentArtist = artist
                 isPlaying = playing
                 currentPositionMs = posMs
                 currentDurationMs = durMs
+                currentLoopMode = loopMode
+                desktopLyricsEnabled = desktopEnabled
 
                 val artKey = "$songId|$coverUri|$audioUri"
-                if (artKey != currentCoverKey) {
+                val coverChanged = artKey != currentCoverKey
+                if (coverChanged) {
                     currentCoverKey = artKey
                     currentArtwork = null
                     loadArtworkAsync(artKey, coverUri, audioUri)
@@ -151,6 +228,19 @@ class MediaPlaybackService : Service() {
                 updateSessionMetadata()
                 updateSessionPlaybackState()
                 postMediaNotification()
+                syncDesktopWidgets(updateArtwork = coverChanged)
+                if (desktopLyricsEnabled) {
+                    DesktopLyricsOverlayManager.updateLyric(
+                        context = applicationContext,
+                        primary = currentLyricPrimary,
+                        secondary = currentLyricSecondary,
+                        lines = null,
+                        activeIndex = null,
+                        title = currentTitle,
+                        artist = currentArtist,
+                        isPlaying = isPlaying
+                    )
+                }
             }
         }
         return START_NOT_STICKY
@@ -163,6 +253,22 @@ class MediaPlaybackService : Service() {
         } catch (_: Exception) {}
         artworkExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun syncDesktopWidgets(updateArtwork: Boolean) {
+        try {
+            XiangYueWidgetUpdater.saveAndUpdateAll(
+                context = applicationContext,
+                title = currentTitle,
+                artist = currentArtist,
+                lyric = currentLyricPrimary,
+                isPlaying = isPlaying,
+                loopMode = currentLoopMode,
+                desktopLyricsEnabled = desktopLyricsEnabled,
+                artwork = currentArtwork,
+                updateArtwork = updateArtwork
+            )
+        } catch (_: Throwable) {}
     }
 
     private fun ensureNotificationChannel() {
@@ -184,11 +290,19 @@ class MediaPlaybackService : Service() {
     }
 
     private fun updateSessionMetadata() {
+        val useBluetoothLyric = bluetoothLyricsEnabled && currentLyricPrimary.isNotBlank()
+        val sessionTitle = if (useBluetoothLyric) currentLyricPrimary else currentTitle
+        val sessionArtist = if (useBluetoothLyric) {
+            if (currentArtist.isNotBlank()) "$currentTitle - $currentArtist" else currentTitle
+        } else {
+            currentArtist
+        }
         val builder = MediaMetadata.Builder()
-            .putString(MediaMetadata.METADATA_KEY_TITLE, currentTitle)
-            .putString(MediaMetadata.METADATA_KEY_ARTIST, currentArtist)
-            .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, currentTitle)
-            .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, currentArtist)
+            .putString(MediaMetadata.METADATA_KEY_TITLE, sessionTitle)
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, sessionArtist)
+            .putString(MediaMetadata.METADATA_KEY_ALBUM, currentTitle)
+            .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, sessionTitle)
+            .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, sessionArtist)
             .putLong(MediaMetadata.METADATA_KEY_DURATION, currentDurationMs)
 
         val art = currentArtwork ?: fallbackAppIcon()
@@ -210,9 +324,35 @@ class MediaPlaybackService : Service() {
 
         val stateCode = if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
         val speed = if (isPlaying) 1.0f else 0.0f
+
+        val loopIcon = when (currentLoopMode) {
+            "singleLoop" -> R.drawable.ic_notif_loop_single
+            "shuffle" -> R.drawable.ic_notif_loop_shuffle
+            else -> R.drawable.ic_notif_loop_sequence
+        }
+        val loopTitle = when (currentLoopMode) {
+            "singleLoop" -> "单曲循环"
+            "shuffle" -> "随机播放"
+            else -> "顺序播放"
+        }
+        val loopCustomAction = PlaybackState.CustomAction.Builder(
+            CUSTOM_ACTION_CYCLE_LOOP,
+            loopTitle,
+            loopIcon
+        ).build()
+
+        val lyricsCustomAction = PlaybackState.CustomAction.Builder(
+            CUSTOM_ACTION_TOGGLE_DESKTOP_LYRICS,
+            if (desktopLyricsEnabled) "关闭桌面歌词" else "开启桌面歌词",
+            if (desktopLyricsEnabled) R.drawable.ic_notif_lyrics_on else R.drawable.ic_notif_lyrics_off
+        ).build()
+
+        // Android 13+ / HyperOS 系统媒体中心通知卡片直接读取 PlaybackState 的 CustomAction 槽位
         val state = PlaybackState.Builder()
             .setActions(actions)
             .setState(stateCode, currentPositionMs, speed)
+            .addCustomAction(loopCustomAction)
+            .addCustomAction(lyricsCustomAction)
             .build()
         mediaSession.setPlaybackState(state)
     }
@@ -247,6 +387,22 @@ class MediaPlaybackService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val loopIcon = when (currentLoopMode) {
+            "singleLoop" -> R.drawable.ic_notif_loop_single
+            "shuffle" -> R.drawable.ic_notif_loop_shuffle
+            else -> R.drawable.ic_notif_loop_sequence
+        }
+        val loopTitle = when (currentLoopMode) {
+            "singleLoop" -> "单曲循环"
+            "shuffle" -> "随机播放"
+            else -> "顺序播放"
+        }
+        val loopAction = Notification.Action.Builder(
+            loopIcon,
+            loopTitle,
+            serviceActionPendingIntent(ACTION_CYCLE_LOOP, 104)
+        ).build()
+
         val prevAction = Notification.Action.Builder(
             android.R.drawable.ic_media_previous,
             "上一首",
@@ -265,9 +421,16 @@ class MediaPlaybackService : Service() {
             serviceActionPendingIntent(ACTION_NEXT, 103)
         ).build()
 
+        val lyricsAction = Notification.Action.Builder(
+            if (desktopLyricsEnabled) R.drawable.ic_notif_lyrics_on else R.drawable.ic_notif_lyrics_off,
+            if (desktopLyricsEnabled) "关闭桌面歌词" else "开启桌面歌词",
+            serviceActionPendingIntent(ACTION_TOGGLE_DESKTOP_LYRICS, 105)
+        ).build()
+
+        // 紧凑态展示 上一首(1)、播放/暂停(2)、下一首(3)；展开态完整展示 循环模式(0)、上一首(1)、播放/暂停(2)、下一首(3)、桌面歌词开关(4)
         val style = Notification.MediaStyle()
             .setMediaSession(mediaSession.sessionToken)
-            .setShowActionsInCompactView(0, 1, 2)
+            .setShowActionsInCompactView(1, 2, 3)
 
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
@@ -290,9 +453,11 @@ class MediaPlaybackService : Service() {
             .setOnlyAlertOnce(true)
             .setOngoing(true)
             .setShowWhen(false)
+            .addAction(loopAction)
             .addAction(prevAction)
             .addAction(playPauseAction)
             .addAction(nextAction)
+            .addAction(lyricsAction)
             .setStyle(style)
             .build()
     }
@@ -339,6 +504,7 @@ class MediaPlaybackService : Service() {
                         currentArtwork = bmp
                         updateSessionMetadata()
                         postMediaNotification()
+                        syncDesktopWidgets(updateArtwork = true)
                     }
                 }
             }

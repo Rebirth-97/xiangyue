@@ -6,6 +6,7 @@ import '../models/player_settings.dart';
 import '../services/app_log_service.dart';
 import '../services/gitee_feedback_update_service_web.dart'
     if (dart.library.io) '../services/gitee_feedback_update_service_io.dart';
+import 'app_themes.dart';
 
 /// 设置页「功能开发与反馈需求」标签页（支持设备参数 + 运行时日志一键推送至 Gitee Issues）
 class GiteeFeedbackTab extends StatefulWidget {
@@ -1015,7 +1016,7 @@ class _GiteeUpdatePushDialogState extends State<GiteeUpdatePushDialog> {
   Widget build(BuildContext context) {
     final r = widget.release;
     return Theme(
-      data: ThemeData.light(useMaterial3: true),
+      data: kLightDialogTheme,
       child: AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
         title: Row(

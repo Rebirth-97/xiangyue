@@ -7,6 +7,7 @@ import android.content.Intent
 import android.net.Uri
 import android.annotation.SuppressLint
 import android.content.ContentUris
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
@@ -40,17 +41,24 @@ class MainActivity : FlutterActivity() {
     private val channelName = "com.xiangyue.music/js_runtime"
     private val localMediaChannelName = "com.xiangyue.music/local_media"
     private val mediaNotificationChannelName = "com.xiangyue.music/media_notification"
+    private val audioFxChannelName = "com.xiangyue.music/audio_fx"
+    private val audioFxManager = AudioFxManager()
     private val reqCodeAudioPerm = 20261
     private val reqCodeExportBackup = 20262
     private val reqCodeImportBackup = 20263
     private val reqCodeInitialPerms = 20264
     private val reqCodePlatformLogin = 20265
     private val reqCodeQqCaptcha = 20266
+    private val reqCodeImportLocalJs = 20267
+    private val reqCodePickVisualAsset = 20268
     private var pendingBackupExportContent: String? = null
     private var pendingBackupExportResult: MethodChannel.Result? = null
     private var pendingBackupImportResult: MethodChannel.Result? = null
     private var pendingPlatformLoginResult: MethodChannel.Result? = null
     private var pendingQqCaptchaResult: MethodChannel.Result? = null
+    private var pendingLocalJsImportResult: MethodChannel.Result? = null
+    private var pendingVisualAssetResult: MethodChannel.Result? = null
+    private var pendingVisualAssetKind: String = "image"
     @Volatile
     private var qishuiLoginGeneration: Int = 0
     @Volatile
@@ -77,8 +85,31 @@ class MainActivity : FlutterActivity() {
     private val queuedJsCalls = mutableListOf<String>()
     private val pendingPermCallbacks = mutableListOf<(Boolean) -> Unit>()
 
+    override fun onCreate(savedInstanceState: android.os.Bundle?) {
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        super.onCreate(savedInstanceState)
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, audioFxChannelName)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "attachSession" -> {
+                        val sid = call.argument<Int>("sessionId") ?: 0
+                        result.success(audioFxManager.attachSession(sid))
+                    }
+                    "applyConfig" -> {
+                        val json = call.argument<String>("configJson") ?: "{}"
+                        result.success(audioFxManager.applyConfig(json))
+                    }
+                    "release" -> {
+                        audioFxManager.release()
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
         methodChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
         methodChannel.setMethodCallHandler { call, result ->
             when (call.method) {
@@ -209,6 +240,74 @@ class MainActivity : FlutterActivity() {
                         result.success(JSONObject().put("ok", false).put("error", e.message ?: "无法打开系统文件选择器").toString())
                     }
                 }
+                "pickLocalJsFile" -> {
+                    pendingLocalJsImportResult?.success(
+                        JSONObject().put("ok", false).put("error", "已有正在进行的本地音源选择操作").toString()
+                    )
+                    pendingLocalJsImportResult = result
+                    try {
+                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                            putExtra(
+                                Intent.EXTRA_MIME_TYPES,
+                                arrayOf(
+                                    "application/javascript",
+                                    "text/javascript",
+                                    "application/x-javascript",
+                                    "text/plain",
+                                    "application/octet-stream"
+                                )
+                            )
+                        }
+                        startActivityForResult(intent, reqCodeImportLocalJs)
+                    } catch (e: Exception) {
+                        pendingLocalJsImportResult = null
+                        result.success(
+                            JSONObject().put("ok", false).put("error", e.message ?: "无法打开系统文件夹选择器").toString()
+                        )
+                    }
+                }
+                "moveTaskToBack" -> {
+                    val moved = runCatching { moveTaskToBack(true) }.getOrDefault(false)
+                    result.success(moved)
+                }
+                "pickLocalVisualAsset" -> {
+                    val kind = call.argument<String>("kind") ?: "image"
+                    pendingVisualAssetResult?.success(
+                        JSONObject().put("ok", false).put("error", "已有正在进行的文件选择操作").toString()
+                    )
+                    pendingVisualAssetResult = result
+                    pendingVisualAssetKind = kind
+                    try {
+                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            if (kind == "font") {
+                                type = "*/*"
+                                putExtra(
+                                    Intent.EXTRA_MIME_TYPES,
+                                    arrayOf(
+                                        "font/ttf",
+                                        "font/otf",
+                                        "font/collection",
+                                        "application/x-font-ttf",
+                                        "application/x-font-opentype",
+                                        "application/font-sfnt",
+                                        "application/octet-stream"
+                                    )
+                                )
+                            } else {
+                                type = "image/*"
+                            }
+                        }
+                        startActivityForResult(intent, reqCodePickVisualAsset)
+                    } catch (e: Exception) {
+                        pendingVisualAssetResult = null
+                        result.success(
+                            JSONObject().put("ok", false).put("error", e.message ?: "无法打开系统文件选择器").toString()
+                        )
+                    }
+                }
                 "getDeviceDiagnostics" -> {
                     Thread {
                         val payload = collectDeviceDiagnosticsInternal()
@@ -307,7 +406,7 @@ class MainActivity : FlutterActivity() {
                     }.start()
                 }
                 "startQishuiOfficialLogin" -> {
-                    // 抖音一键登录：拉起抖音 App（绝不拉起汽水音乐 App）；回到享乐后在内嵌官方 OAuth 页完成授权码签发
+                    // 抖音授权登录：直接在享乐内嵌官方 OAuth 页完成授权并复用 Cookie（不拉起抖音 App，也不拉起汽水音乐 App）
                     val mode = call.argument<String>("mode") ?: "douyin"
                     val timeoutSec = (call.argument<Int>("timeoutSeconds") ?: call.argument<Int>("timeoutSec") ?: 180).coerceIn(30, 300)
                     if (mode == "douyin") {
@@ -389,8 +488,91 @@ class MainActivity : FlutterActivity() {
                 mediaNotificationChannel.invokeMethod("onMediaAction", args)
             }
         }
+        DesktopLyricsOverlayManager.onOverlayAction = { action, value ->
+            mainHandler.post {
+                val args = mutableMapOf<String, Any>("action" to action)
+                if (value != null) {
+                    args["value"] = value
+                }
+                mediaNotificationChannel.invokeMethod("onDesktopLyricsAction", args)
+            }
+        }
         mediaNotificationChannel.setMethodCallHandler { call, result ->
             when (call.method) {
+                "checkOverlayPermission" -> {
+                    result.success(DesktopLyricsOverlayManager.hasOverlayPermission(this))
+                }
+                "requestOverlayPermission" -> {
+                    result.success(DesktopLyricsOverlayManager.requestOverlayPermission(this))
+                }
+                "updateDesktopLyricsConfig" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    val locked = call.argument<Boolean>("locked") ?: false
+                    val fontSize = (call.argument<Number>("fontSize") ?: 18.0).toFloat()
+                    val dualLine = call.argument<Boolean>("dualLine") ?: true
+                    val style = call.argument<String>("style") ?: "mv_dual"
+                    val lineCount = (call.argument<Number>("lineCount") ?: 2).toInt()
+                    val widthPercent = (call.argument<Number>("widthPercent") ?: 0.92).toFloat()
+                    val heightDp = (call.argument<Number>("heightDp") ?: 0.0).toFloat()
+                    val highlightColor = ((call.argument<Number>("highlightColor")?.toLong() ?: 0xFF3BF58AL) and 0xFFFFFFFFL).toInt()
+                    val normalColor = ((call.argument<Number>("normalColor")?.toLong() ?: 0xFFE8F4FFL) and 0xFFFFFFFFL).toInt()
+                    val bgColor = ((call.argument<Number>("bgColor")?.toLong() ?: 0xFF102036L) and 0xFFFFFFFFL).toInt()
+                    val bgOpacity = (call.argument<Number>("bgOpacity") ?: 0.78).toFloat()
+                    val ok = DesktopLyricsOverlayManager.configure(
+                        context = applicationContext,
+                        enabled = enabled,
+                        locked = locked,
+                        fontSizeSp = fontSize,
+                        dualLine = dualLine,
+                        style = style,
+                        lineCount = lineCount,
+                        widthPercent = widthPercent,
+                        heightDp = heightDp,
+                        highlightColor = highlightColor,
+                        normalColor = normalColor,
+                        bgColor = bgColor,
+                        bgOpacity = bgOpacity
+                    )
+                    result.success(ok)
+                }
+                "updateLyricBroadcast" -> {
+                    val primary = call.argument<String>("primary") ?: ""
+                    val secondary = call.argument<String>("secondary") ?: ""
+                    val rawLines = call.argument<List<*>>("lines")
+                    val lines = rawLines?.map { it?.toString() ?: "" } ?: emptyList()
+                    val activeIndex = (call.argument<Number>("activeIndex") ?: 0).toInt()
+                    val title = call.argument<String>("title") ?: ""
+                    val artist = call.argument<String>("artist") ?: ""
+                    val isPlaying = call.argument<Boolean>("isPlaying") ?: false
+                    val btEnabled = call.argument<Boolean>("bluetoothLyricsEnabled") ?: false
+                    val desktopEnabled = call.argument<Boolean>("desktopLyricsEnabled") ?: false
+                    if (desktopEnabled) {
+                        DesktopLyricsOverlayManager.updateLyric(
+                            context = applicationContext,
+                            primary = primary,
+                            secondary = secondary,
+                            lines = lines,
+                            activeIndex = activeIndex,
+                            title = title,
+                            artist = artist,
+                            isPlaying = isPlaying
+                        )
+                    }
+                    val intent = Intent(this, MediaPlaybackService::class.java).apply {
+                        action = MediaPlaybackService.ACTION_UPDATE_LYRIC
+                        putExtra(MediaPlaybackService.EXTRA_LYRIC_PRIMARY, primary)
+                        putExtra(MediaPlaybackService.EXTRA_LYRIC_SECONDARY, secondary)
+                        putExtra(MediaPlaybackService.EXTRA_TITLE, title)
+                        putExtra(MediaPlaybackService.EXTRA_ARTIST, artist)
+                        putExtra(MediaPlaybackService.EXTRA_IS_PLAYING, isPlaying)
+                        putExtra(MediaPlaybackService.EXTRA_BLUETOOTH_LYRICS, btEnabled)
+                        putExtra(MediaPlaybackService.EXTRA_DESKTOP_LYRICS, desktopEnabled)
+                    }
+                    try {
+                        startService(intent)
+                    } catch (_: Exception) {}
+                    result.success(true)
+                }
                 "updatePlayback" -> {
                     val intent = Intent(this, MediaPlaybackService::class.java).apply {
                         action = MediaPlaybackService.ACTION_UPDATE
@@ -402,6 +584,8 @@ class MainActivity : FlutterActivity() {
                         putExtra(MediaPlaybackService.EXTRA_IS_PLAYING, call.argument<Boolean>("isPlaying") ?: false)
                         putExtra(MediaPlaybackService.EXTRA_POSITION_MS, (call.argument<Number>("positionMs") ?: 0L).toLong())
                         putExtra(MediaPlaybackService.EXTRA_DURATION_MS, (call.argument<Number>("durationMs") ?: 0L).toLong())
+                        putExtra(MediaPlaybackService.EXTRA_LOOP_MODE, call.argument<String>("loopMode") ?: "sequence")
+                        putExtra(MediaPlaybackService.EXTRA_DESKTOP_LYRICS, call.argument<Boolean>("desktopLyricsEnabled") ?: false)
                     }
                     try {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -535,6 +719,103 @@ class MainActivity : FlutterActivity() {
                         JSONObject().put("ok", true).put("content", text).toString()
                     } catch (e: Exception) {
                         JSONObject().put("ok", false).put("error", e.message ?: "读取失败").toString()
+                    }
+                    mainHandler.post { res?.success(payload) }
+                }.start()
+            } else {
+                res?.success(JSONObject().put("ok", false).put("cancelled", true).toString())
+            }
+        } else if (requestCode == reqCodeImportLocalJs) {
+            val res = pendingLocalJsImportResult
+            pendingLocalJsImportResult = null
+            val uri = data?.data
+            if (resultCode == Activity.RESULT_OK && uri != null) {
+                Thread {
+                    val payload = try {
+                        var displayName = "custom_source.js"
+                        contentResolver.query(
+                            uri,
+                            arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                            null,
+                            null,
+                            null
+                        )?.use { cursor ->
+                            if (cursor.moveToFirst()) {
+                                val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                                if (idx >= 0) {
+                                    val n = cursor.getString(idx)?.trim()
+                                    if (!n.isNullOrEmpty()) displayName = n
+                                }
+                            }
+                        }
+                        val text = contentResolver.openInputStream(uri)?.use {
+                            it.bufferedReader(Charsets.UTF_8).readText()
+                        } ?: ""
+                        JSONObject()
+                            .put("ok", true)
+                            .put("fileName", displayName)
+                            .put("uri", uri.toString())
+                            .put("content", text)
+                            .toString()
+                    } catch (e: Exception) {
+                        JSONObject().put("ok", false).put("error", e.message ?: "读取本地音源文件失败").toString()
+                    }
+                    mainHandler.post { res?.success(payload) }
+                }.start()
+            } else {
+                res?.success(JSONObject().put("ok", false).put("cancelled", true).toString())
+            }
+        } else if (requestCode == reqCodePickVisualAsset) {
+            val res = pendingVisualAssetResult
+            val kind = pendingVisualAssetKind
+            pendingVisualAssetResult = null
+            val uri = data?.data
+            if (resultCode == Activity.RESULT_OK && uri != null) {
+                Thread {
+                    val payload = try {
+                        var displayName = if (kind == "font") "custom_font.ttf" else "custom_bg.jpg"
+                        contentResolver.query(
+                            uri,
+                            arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                            null,
+                            null,
+                            null
+                        )?.use { cursor ->
+                            if (cursor.moveToFirst()) {
+                                val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                                if (idx >= 0) {
+                                    val n = cursor.getString(idx)?.trim()
+                                    if (!n.isNullOrEmpty()) displayName = n
+                                }
+                            }
+                        }
+                        val subDirName = if (kind == "font") "custom_fonts" else "custom_backgrounds"
+                        val outDir = File(filesDir, subDirName)
+                        if (!outDir.exists()) outDir.mkdirs()
+                        val dot = displayName.lastIndexOf('.')
+                        val ext = if (dot > 0) displayName.substring(dot).lowercase() else (if (kind == "font") ".ttf" else ".jpg")
+                        val safeBase = displayName
+                            .replace(Regex("[^A-Za-z0-9\\u4e00-\\u9fa5_-]"), "_")
+                            .take(36)
+                            .ifEmpty { kind }
+                        val outFile = File(outDir, "${safeBase}_${System.currentTimeMillis()}$ext")
+                        contentResolver.openInputStream(uri)?.use { input ->
+                            FileOutputStream(outFile).use { output ->
+                                input.copyTo(output)
+                            }
+                        }
+                        if (!outFile.exists() || outFile.length() < 32L) {
+                            JSONObject().put("ok", false).put("error", "所选文件内容为空或无法读取").toString()
+                        } else {
+                            JSONObject()
+                                .put("ok", true)
+                                .put("fileName", displayName)
+                                .put("savedPath", outFile.absolutePath.replace('\\', '/'))
+                                .put("sizeBytes", outFile.length())
+                                .toString()
+                        }
+                    } catch (e: Exception) {
+                        JSONObject().put("ok", false).put("error", e.message ?: "导入文件失败").toString()
                     }
                     mainHandler.post { res?.success(payload) }
                 }.start()
@@ -1034,10 +1315,21 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         qishuiWebAuthManager.onHostResume()
     }
 
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        // 根界面侧滑/返回键仅将任务退回桌面后台继续播放音乐，绝不 finish() 销毁 FlutterEngine 导致音乐暂停
+        if (moveTaskToBack(true)) {
+            return
+        }
+        super.onBackPressed()
+    }
+
     override fun onDestroy() {
+        runCatching { audioFxManager.release() }
         runCatching { qishuiWebAuthManager.destroy() }
         jsWebView?.destroy()
         jsWebView = null

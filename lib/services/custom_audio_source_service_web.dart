@@ -45,6 +45,27 @@ class CustomAudioSourceService {
     throw UnsupportedError('Web 端不支持直接读取本地文件路径，请在 Android 手机端操作');
   }
 
+  static Future<CustomAudioSource> importFromScriptText({
+    required String rawScript,
+    required String sourceUrl,
+    required String fallbackName,
+  }) async {
+    throw UnsupportedError('Web 端不支持导入本地自定义 JS 音源，请在 Android 手机端操作');
+  }
+
+  static Future<({bool ok, bool cancelled, String? fileName, String? uri, String? content, String? error})>
+      pickLocalJsFileWithSystemPicker() async => (
+        ok: false,
+        cancelled: false,
+        fileName: null,
+        uri: null,
+        content: null,
+        error: 'Web 端不支持系统本地文件选择器',
+      );
+
+  static Future<List<({String name, String path, int sizeBytes})>>
+      listLocalJsFilesInDirectory(String dirPath) async => const [];
+
   static Map<String, dynamic> buildNormalizedLxMusicInfo({
     required String platformCode,
     required Map<String, dynamic> rawMusicInfo,

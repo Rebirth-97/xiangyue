@@ -16,6 +16,19 @@ class DirectoryEntry {
   final int audioFileCount;
 }
 
+/// 单个本地 .js 音源文件条目
+class DirectoryJsFileEntry {
+  const DirectoryJsFileEntry({
+    required this.name,
+    required this.fullPath,
+    required this.sizeBytes,
+  });
+
+  final String name;
+  final String fullPath;
+  final int sizeBytes;
+}
+
 /// 目录列举结果
 class DirectoryListResult {
   const DirectoryListResult({
@@ -23,6 +36,7 @@ class DirectoryListResult {
     required this.parentPath,
     required this.folders,
     required this.currentAudioCount,
+    this.jsFiles = const [],
     this.notice,
   });
 
@@ -30,6 +44,7 @@ class DirectoryListResult {
   final String? parentPath;
   final List<DirectoryEntry> folders;
   final int currentAudioCount;
+  final List<DirectoryJsFileEntry> jsFiles;
   final String? notice;
 }
 
@@ -40,9 +55,49 @@ class LocalDirectoryBrowser {
   static String get defaultRoot =>
       Platform.isAndroid ? '/storage/emulated/0' : Directory.current.path;
 
-  static Future<DirectoryListResult> listDirectory(String path) async {
+  static Future<List<DirectoryJsFileEntry>> _scanMatchingFilesInDir(
+    String dirPath,
+    List<String> extensions,
+  ) async {
+    if (extensions.isEmpty) return const [];
+    final lowerExts = extensions.map((e) => e.toLowerCase()).toList();
+    final dir = Directory(dirPath);
+    if (!await dir.exists()) return const [];
+    final items = <({DirectoryJsFileEntry entry, DateTime modified})>[];
+    try {
+      await for (final entity in dir.list(followLinks: false)) {
+        if (entity is! File) continue;
+        final name = _baseName(entity.path);
+        final lower = name.toLowerCase();
+        if (name.startsWith('.') || !lowerExts.any(lower.endsWith)) continue;
+        try {
+          final st = await entity.stat();
+          items.add((
+            entry: DirectoryJsFileEntry(
+              name: name,
+              fullPath: entity.path.replaceAll('\\', '/'),
+              sizeBytes: st.size,
+            ),
+            modified: st.modified,
+          ));
+        } catch (_) {}
+      }
+    } catch (_) {}
+    items.sort((a, b) => b.modified.compareTo(a.modified));
+    return items.map((e) => e.entry).toList(growable: false);
+  }
+
+  static Future<DirectoryListResult> listDirectory(
+    String path, {
+    bool includeJsFiles = false,
+    List<String>? customFileExtensions,
+  }) async {
     final normalized = _normalize(path);
     final parent = _parentOf(normalized);
+    final exts = customFileExtensions ?? (includeJsFiles ? const ['.js'] : const <String>[]);
+    final jsFiles = exts.isNotEmpty
+        ? await _scanMatchingFilesInDir(normalized, exts)
+        : const <DirectoryJsFileEntry>[];
 
     if (Platform.isAndroid) {
       try {
@@ -67,6 +122,7 @@ class LocalDirectoryBrowser {
             parentPath: _parentOf(currentPath),
             folders: folders.isNotEmpty ? folders : _fallbackStandardFolders(currentPath),
             currentAudioCount: currentAudioCount,
+            jsFiles: jsFiles,
             notice: granted ? null : '请授予「音乐和音频」权限以查看本机完整音频目录。',
           );
         }
@@ -135,6 +191,7 @@ class LocalDirectoryBrowser {
         parentPath: parent,
         folders: folders,
         currentAudioCount: currentAudioCount,
+        jsFiles: jsFiles,
       );
     } on FileSystemException {
       return DirectoryListResult(

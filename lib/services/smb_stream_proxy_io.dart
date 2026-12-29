@@ -68,6 +68,77 @@ class SmbStreamProxy {
     return 'http://127.0.0.1:$port/smb/$token/$encodedName';
   }
 
+  /// 解析 HTTP Range 请求头（兼容 `bytes=start-end`、`bytes=start-`、后缀 `bytes=-N` 及越界 416 校验）
+  static ({int start, int end, bool isPartial, bool isUnsatisfiable}) parseHttpRange(
+    String? rangeHeader,
+    int totalSize,
+  ) {
+    if (totalSize <= 0) {
+      return (start: 0, end: -1, isPartial: false, isUnsatisfiable: true);
+    }
+    if (rangeHeader == null || !rangeHeader.toLowerCase().startsWith('bytes=')) {
+      return (start: 0, end: totalSize - 1, isPartial: false, isUnsatisfiable: false);
+    }
+    final spec = rangeHeader.substring(6).split(',').first.trim();
+    final parts = spec.split('-');
+    if (parts.length != 2) {
+      return (start: 0, end: totalSize - 1, isPartial: false, isUnsatisfiable: false);
+    }
+    final startStr = parts[0].trim();
+    final endStr = parts[1].trim();
+
+    // 后缀范围请求：bytes=-N（常用于 ExoPlayer 读取 MP3/FLAC/M4A 尾部标签或索引）
+    if (startStr.isEmpty && endStr.isNotEmpty) {
+      final suffixLen = int.tryParse(endStr);
+      if (suffixLen == null || suffixLen <= 0) {
+        return (start: 0, end: -1, isPartial: false, isUnsatisfiable: true);
+      }
+      final take = math.min(suffixLen, totalSize);
+      return (
+        start: totalSize - take,
+        end: totalSize - 1,
+        isPartial: true,
+        isUnsatisfiable: false,
+      );
+    }
+
+    if (startStr.isNotEmpty) {
+      final parsedStart = int.tryParse(startStr);
+      final parsedEnd = endStr.isNotEmpty ? int.tryParse(endStr) : null;
+      if (parsedStart == null || (endStr.isNotEmpty && parsedEnd == null)) {
+        return (start: 0, end: totalSize - 1, isPartial: false, isUnsatisfiable: false);
+      }
+      if (parsedStart < 0 || parsedStart >= totalSize) {
+        return (start: 0, end: -1, isPartial: false, isUnsatisfiable: true);
+      }
+      if (parsedEnd != null && parsedEnd < parsedStart) {
+        return (start: 0, end: -1, isPartial: false, isUnsatisfiable: true);
+      }
+      final clampedEnd = (parsedEnd ?? (totalSize - 1)).clamp(parsedStart, totalSize - 1);
+      return (
+        start: parsedStart,
+        end: clampedEnd,
+        isPartial: true,
+        isUnsatisfiable: false,
+      );
+    }
+
+    return (start: 0, end: totalSize - 1, isPartial: false, isUnsatisfiable: false);
+  }
+
+  /// 校验读取到的数据块是否完整可缓存（严禁将网络抖动造成的短读残缺块写入 LRU 缓存）
+  static bool isCacheableBlock({
+    required int blockLength,
+    required int expectedLength,
+    required int totalSize,
+  }) {
+    if (blockLength <= 0) return false;
+    if (totalSize > 0 && expectedLength > 0) {
+      return blockLength >= expectedLength;
+    }
+    return true;
+  }
+
   /// 释放后台 Isolate（可选）
   static void shutdown() {
     _isolate?.kill(priority: Isolate.immediate);
@@ -297,13 +368,23 @@ class _IsolateSmbEngine {
               if (n <= 0) break;
               filled += n;
             }
+            if (totalSize > 0 && filled < toRead) {
+              throw FileSystemException(
+                'SMB short read ($filled/$toRead bytes at offset $blockStart)',
+              );
+            }
             return filled == toRead ? buf : Uint8List.sublistView(buf, 0, filled);
           } finally {
             handle.busy = false;
           }
         });
 
-        if (!rt.disposed && data.isNotEmpty) {
+        if (!rt.disposed &&
+            SmbStreamProxy.isCacheableBlock(
+              blockLength: data.length,
+              expectedLength: toRead,
+              totalSize: totalSize,
+            )) {
           _putCacheBlock(rt, blockIndex, data);
         }
         return data;
@@ -397,21 +478,21 @@ class _IsolateSmbEngine {
       }
 
       final rangeHeader = request.headers.value(HttpHeaders.rangeHeader);
-      int start = 0;
-      int end = totalSize - 1;
-      bool isPartial = false;
-
-      if (rangeHeader != null && rangeHeader.startsWith('bytes=')) {
-        final spec = rangeHeader.substring(6).split(',').first.trim();
-        final parts = spec.split('-');
-        final parsedStart = parts.isNotEmpty && parts[0].isNotEmpty ? int.tryParse(parts[0]) : null;
-        final parsedEnd = parts.length > 1 && parts[1].isNotEmpty ? int.tryParse(parts[1]) : null;
-        if (parsedStart != null) {
-          start = parsedStart.clamp(0, totalSize - 1);
-          end = (parsedEnd ?? (totalSize - 1)).clamp(start, totalSize - 1);
-          isPartial = true;
-        }
+      final range = SmbStreamProxy.parseHttpRange(rangeHeader, totalSize);
+      if (range.isUnsatisfiable) {
+        request.response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+        request.response.headers.set(
+          HttpHeaders.contentRangeHeader,
+          'bytes */$totalSize',
+        );
+        request.response.contentLength = 0;
+        headersSent = true;
+        await request.response.close();
+        return;
       }
+      final int start = range.start;
+      final int end = range.end;
+      final bool isPartial = range.isPartial;
 
       final length = end - start + 1;
       if (isPartial) {

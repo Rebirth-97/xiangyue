@@ -214,12 +214,7 @@ class _ProfileSheetState extends State<ProfileSheet> {
     final sheetHeight = (screenSize.height * 0.88).clamp(440.0, 840.0);
 
     return Theme(
-      data: ThemeData.light(useMaterial3: true).copyWith(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: _accentGreen,
-          brightness: Brightness.light,
-        ),
-      ),
+      data: buildLightSheetTheme(seedColor: _accentGreen),
       child: Container(
         height: sheetHeight,
         decoration: const BoxDecoration(

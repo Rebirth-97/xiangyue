@@ -1,3 +1,5 @@
+import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
@@ -11,15 +13,21 @@ import 'package:xiangyue_music/models/platform_account_models.dart';
 import 'package:xiangyue_music/models/player_settings.dart';
 import 'package:xiangyue_music/services/app_log_service.dart';
 import 'package:xiangyue_music/services/app_storage_service.dart';
+import 'package:xiangyue_music/services/audio_cache_service_io.dart';
 import 'package:xiangyue_music/services/audio_duration_parser.dart';
 import 'package:xiangyue_music/services/config_backup_codec.dart';
 import 'package:xiangyue_music/services/custom_audio_source_service_io.dart';
+import 'package:xiangyue_music/services/discovery_recommendation_service_io.dart';
+import 'package:xiangyue_music/widgets/color_picker_dialog.dart';
+import 'package:xiangyue_music/widgets/immersion_side_drawer.dart';
 import 'package:xiangyue_music/services/gitee_feedback_update_service_io.dart';
 import 'package:xiangyue_music/services/lyrics_adapt_service_io.dart';
 import 'package:xiangyue_music/services/media_notification_service.dart';
 import 'package:xiangyue_music/services/mood_theme_engine.dart';
+import 'package:xiangyue_music/services/kugou_crypto.dart';
 import 'package:xiangyue_music/services/platform_account_service_io.dart';
 import 'package:xiangyue_music/services/platform_playlist_importer_io.dart';
+import 'package:xiangyue_music/services/smb_stream_proxy_io.dart';
 import 'package:xiangyue_music/services/usage_analytics_service_io.dart';
 import 'package:xiangyue_music/widgets/irregular_islands_painter.dart';
 
@@ -50,7 +58,7 @@ void main() {
       translationLrc: '[00:12.50]你好世界',
     );
     expect(lines.length, 2);
-    expect(lines.first.text, 'Hello world · 你好世界');
+    expect(lines.first.text, '你好世界\nHello world');
     expect(lines.first.timestamp.inMilliseconds, 12500);
   });
 
@@ -367,17 +375,20 @@ void main() {
       await tester.tap(find.bySemanticsLabel('播放'));
       await tester.pump(const Duration(milliseconds: 100));
 
-      // 验证单击微笑设置区打开重构后的 6 大核心模块设置中心（音质歌词合并 + 备份恢复归位）
+      // 验证双击微笑入口打开重构后的 6 大核心模块设置中心（音质歌词合并 + 备份恢复归位）
       await tester.tap(find.bySemanticsLabel('设置'));
-      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 80));
+      await tester.tap(find.bySemanticsLabel('设置'));
+      await tester.pump();
       await tester.pump(const Duration(milliseconds: 450));
       expect(find.text('享乐 · 专业设置中心'), findsOneWidget);
       expect(find.text('曲库音源'), findsOneWidget);
       expect(find.text('主题外观'), findsOneWidget);
       expect(find.text('音质歌词'), findsOneWidget);
-      expect(find.text('下载管理'), findsOneWidget);
+      expect(find.text('下载缓存'), findsOneWidget);
       expect(find.text('备份恢复'), findsOneWidget);
       expect(find.text('反馈更新'), findsOneWidget);
+      expect(find.text('全网搜歌试听（在线多音质）'), findsNothing);
       // 验证「曲库音源」下内置三段子切换完整保留
       expect(find.text('曲库源'), findsOneWidget);
       expect(find.text('自定义音源'), findsOneWidget);
@@ -418,17 +429,22 @@ void main() {
       expect(find.text('作者：Rebirth-97'), findsOneWidget);
       expect(find.text('Apache License 2.0'), findsOneWidget);
 
-      // 关闭设置中心并验证双击微笑设置区弹出「享乐 · 自定义音源搜索」界面
+      // 关闭设置中心并验证单击微笑入口弹出「享乐 · 自定义音源搜索」界面，且搜索框支持一键清空
       await tester.tap(find.byTooltip('关闭设置'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));
 
       await tester.tap(find.bySemanticsLabel('设置'));
-      await tester.pump(const Duration(milliseconds: 80));
-      await tester.tap(find.bySemanticsLabel('设置'));
-      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
       await tester.pump(const Duration(milliseconds: 450));
       expect(find.text('享乐 · 自定义音源搜索'), findsOneWidget);
+
+      await tester.enterText(find.byKey(const ValueKey('custom_search_input')), '七里香');
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byKey(const ValueKey('custom_search_clear_btn')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('custom_search_clear_btn')));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.text('七里香'), findsNothing);
 
       await tester.tap(find.byTooltip('关闭搜索'));
       await tester.pump();
@@ -525,34 +541,36 @@ void main() {
   });
 
   testWidgets(
-    'Playback playlist sheet displays Favorites and combines multiple playlists & platforms',
+    'Playlist sheet default visible labels, fake-delete manager and combined-library linkage',
     (WidgetTester tester) async {
-      SharedPreferences.setMockInitialValues({});
       final favSearchSong = SongInfo(
         id: 'search_fav_1',
         title: '搜索新歌收藏曲',
-        artist: '林俊杰',
-        quality: AudioQuality.hiRes,
-        duration: const Duration(minutes: 4, seconds: 10),
+        artist: '歌手甲',
+        quality: MockMusicData.playlist.first.quality,
+        duration: const Duration(minutes: 3),
         initialPosition: Duration.zero,
         lyrics: const [],
-        onlineSource: 'tx',
+        onlineSource: 'kg',
+        onlineMeta: const {'importPlatform': 'kugou'},
+      );
+      final kugouSong = SongInfo(
+        id: 'kugou_imp_1',
+        title: '酷狗平台导入曲',
+        artist: '歌手乙',
+        quality: MockMusicData.playlist.first.quality,
+        duration: const Duration(minutes: 4),
+        initialPosition: Duration.zero,
+        lyrics: const [],
+        onlineSource: 'kg',
+        onlineMeta: const {'importPlatform': 'kugou'},
       );
       final customPlSong = SongInfo(
         id: 'custom_pl_1',
         title: '深夜自建专属曲',
-        artist: '陈奕迅',
-        quality: AudioQuality.sq,
-        duration: const Duration(minutes: 3, seconds: 50),
-        initialPosition: Duration.zero,
-        lyrics: const [],
-      );
-      final kugouSong = SongInfo(
-        id: 'kg_plat_1',
-        title: '酷狗平台导入曲',
-        artist: '邓紫棋',
-        quality: AudioQuality.sq,
-        duration: const Duration(minutes: 3, seconds: 35),
+        artist: '歌手丙',
+        quality: MockMusicData.playlist.first.quality,
+        duration: const Duration(minutes: 5),
         initialPosition: Duration.zero,
         lyrics: const [],
         onlineSource: 'kg',
@@ -569,6 +587,7 @@ void main() {
       kugouPlat.isConnected = true;
       kugouPlat.importedCount = 1;
 
+      SharedPreferences.setMockInitialValues({});
       await AppStorageService.save(
         settings: settings,
         playlist: const [],
@@ -581,6 +600,8 @@ void main() {
         loopMode: PlayLoopMode.listLoop,
         songIndex: 0,
       );
+      final payload = (await SharedPreferences.getInstance()).getString('xiangyue_app_state_v1')!;
+      SharedPreferences.setMockInitialValues({'xiangyue_app_state_v1': payload});
 
       tester.view.physicalSize = const Size(1242, 2280);
       tester.view.devicePixelRatio = 3.0;
@@ -588,35 +609,134 @@ void main() {
       addTearDown(tester.view.resetDevicePixelRatio);
 
       await tester.pumpWidget(const XiangYueApp());
-      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump(const Duration(milliseconds: 300));
       await tester.pump(const Duration(milliseconds: 250));
 
-      // 打开播放界面「播放列表」（等待 240ms 单双击分流定时器 + 弹窗滑入动画）
       await tester.tap(find.bySemanticsLabel('播放列表'));
       await tester.pump(const Duration(milliseconds: 280));
       await tester.pump(const Duration(milliseconds: 450));
       expect(find.text('享乐 · 播放列表 (0)'), findsOneWidget);
 
-      // 1. 勾选「收藏夹 (1)」，验证从搜索添加进收藏夹的新歌立即在播放界面列表中显示
-      await tester.tap(find.text('收藏夹 (1)'));
-      await tester.pump(const Duration(milliseconds: 200));
-      expect(find.text('搜索新歌收藏曲'), findsAtLeastNWidgets(1));
-      expect(find.text('享乐 · 播放列表 (1)'), findsOneWidget);
+      // 1. 默认只显示收藏夹与本机歌单；第三方平台标签（酷狗音乐）默认不显示
+      expect(find.text('收藏夹 (1)', skipOffstage: false), findsOneWidget);
+      expect(find.text('深夜歌单 (1)', skipOffstage: false), findsOneWidget);
+      expect(find.text('酷狗音乐 (1)', skipOffstage: false), findsNothing);
 
-      // 2. 继续叠加勾选「深夜歌单 (1)」与「酷狗音乐 (1)」，验证多歌单+多平台组合显示 3 首歌曲
-      await tester.ensureVisible(find.text('深夜歌单 (1)'));
-      await tester.tap(find.text('深夜歌单 (1)'));
-      await tester.pump(const Duration(milliseconds: 200));
-      await tester.ensureVisible(find.text('酷狗音乐 (1)'));
-      await tester.pump(const Duration(milliseconds: 100));
-      await tester.tap(find.text('酷狗音乐 (1)'));
-      await tester.pump(const Duration(milliseconds: 200));
-      expect(find.text('享乐 · 播放列表 (3)'), findsOneWidget);
+      // 2. 标题行「标签」入口：假删除只隐藏标签、不删除数据；勾选谁显示谁，并同步组合曲库
+      final visBtn = find.byKey(const ValueKey('playlist_label_visibility_btn'));
+      expect(visBtn, findsOneWidget);
+      await tester.tap(visBtn);
+      await tester.pump(const Duration(milliseconds: 550));
+      expect(find.text('标签显示与歌单删除'), findsOneWidget);
+      // 验证内置收藏夹、第三方平台曲库均提供直接永久删除按钮
+      expect(find.byKey(const ValueKey('perm_delete_pl_btn_fav')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('perm_delete_pl_btn_plat:kugou')),
+        findsOneWidget,
+      );
+
+      // 对「酷狗音乐」点「仅显示」：标签栏只剩酷狗音乐，组合曲库也只含酷狗的歌曲
+      final kugouRow = find.byKey(const ValueKey('label_vis_row_plat:kugou'));
+      await tester.ensureVisible(kugouRow);
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.tap(find.descendant(of: kugouRow, matching: find.text('仅显示')));
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(
+        find.byKey(const ValueKey('playlist_source_chip_plat:kugou'), skipOffstage: false),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('playlist_source_chip_fav'), skipOffstage: false),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('playlist_source_chip_pl:pl_night'), skipOffstage: false),
+        findsNothing,
+      );
+
+      // 再勾选「收藏夹」，此时只显示 2 个标签：组合曲库同步只含这两个标签的歌（不含深夜歌单）
+      final favCheckbox = find.descendant(
+        of: find.byKey(const ValueKey('label_vis_row_fav')),
+        matching: find.byType(Checkbox),
+      );
+      await tester.tap(favCheckbox);
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.tap(find.text('完成', skipOffstage: false).last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 600));
+
+      expect(find.text('享乐 · 播放列表 (2)'), findsOneWidget);
       expect(find.text('搜索新歌收藏曲'), findsAtLeastNWidgets(1));
-      expect(find.text('深夜自建专属曲'), findsOneWidget);
-      expect(find.text('酷狗平台导入曲'), findsOneWidget);
+      expect(find.text('酷狗平台导入曲'), findsWidgets);
+      expect(find.text('深夜自建专属曲', skipOffstage: false), findsNothing);
+
+      // 3. 组合曲库弹窗只列出当前勾选显示的标签（不含假删除的「深夜歌单」）
+      await tester.tap(find.text('多库组合(2)'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(find.textContaining('歌单与多平台曲库组合'), findsOneWidget);
+      expect(find.text('酷狗音乐 (1 首)', skipOffstage: false), findsOneWidget);
+      expect(find.text('收藏夹 (1 首)', skipOffstage: false), findsOneWidget);
+      expect(find.text('深夜歌单 (1 首)', skipOffstage: false), findsNothing);
+      await tester.ensureVisible(find.text('全选有歌库'));
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tap(find.text('全选有歌库'));
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.tap(find.textContaining('确定（组合共'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(find.text('享乐 · 播放列表 (2)'), findsOneWidget);
+
+      // 4. 假删除的「深夜歌单」数据未丢（仍 1 首），重新勾选即恢复显示并纳入组合
+      await tester.tap(visBtn);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 600));
+      final nightRow = find.byKey(const ValueKey('label_vis_row_pl:pl_night'));
+      expect(
+        find.descendant(of: nightRow, matching: find.text('深夜歌单 (1 首)')),
+        findsOneWidget,
+      );
+      await tester.ensureVisible(nightRow);
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.tap(
+        find.descendant(of: nightRow, matching: find.byType(Checkbox)),
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.text('完成', skipOffstage: false).last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(find.text('享乐 · 播放列表 (3)'), findsOneWidget);
+
+      // 5. 长按「收藏夹」标签 -> 手动假删除，立即从标签位置隐藏且不删歌曲
+      await tester.longPress(
+        find.byKey(const ValueKey('playlist_source_chip_fav')),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.tap(find.text('假删除此标签（不在标签位置显示）'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(
+        find.byKey(const ValueKey('playlist_source_chip_fav'), skipOffstage: false),
+        findsNothing,
+      );
+      expect(find.text('搜索新歌收藏曲', skipOffstage: false), findsNothing);
+      // 深夜歌单与酷狗的歌仍在播放列表中
+      expect(find.text('享乐 · 播放列表 (2)'), findsOneWidget);
     },
   );
+
+  test('PlayerSettings persists fake-deleted and explicitly shown playlist label keys', () {
+    final s = PlayerSettings(
+      playlistHiddenLabelKeys: ['fav', 'plat:kugou'],
+      playlistShownLabelKeys: ['plat:netease'],
+    );
+    final restored = PlayerSettings.fromJson(
+      jsonDecode(jsonEncode(s.toJson())) as Map<String, dynamic>,
+    );
+    expect(restored.playlistHiddenLabelKeys, containsAll(<String>['fav', 'plat:kugou']));
+    expect(restored.playlistShownLabelKeys, <String>['plat:netease']);
+  });
 
   test(
     'Gitee feedback payload sanitizes logs and parses Gitee release versions',
@@ -776,8 +896,8 @@ void main() {
           'OIlwieks28dk2k092lksi2UIkpappid=1005page=1pagesize=300OIlwieks28dk2k092lksi2UIkp',
         ),
       );
-      expect(AppVersionMeta.currentVersion, '1.0.2');
-      expect(AppVersionMeta.currentBuildNumber, 2);
+      expect(AppVersionMeta.currentVersion, '1.2.0');
+      expect(AppVersionMeta.currentBuildNumber, 4);
 
       // 验证酷狗多字段 hash 提取、无 hash 变灰曲目全量保留及导入差值统计格式
       expect(
@@ -995,10 +1115,9 @@ void main() {
     expect(restored.authNickname, '道焱');
 
     // 7. 酷我音乐与汽水音乐支持账号登录、凭证提取与歌单/曲目解析
-    for (final pid in const ['kugou', 'netease', 'qqmusic', 'kuwo']) {
+    for (final pid in const ['kugou', 'netease', 'qqmusic', 'kuwo', 'qishui']) {
       expect(PlatformAccountService.supportsAccountLogin(pid), isTrue);
     }
-    expect(PlatformAccountService.supportsAccountLogin('qishui'), isFalse);
 
     final kwCreds = PlatformAccountService.extractSessionCredentials(
       platformId: 'kuwo',
@@ -1067,6 +1186,78 @@ void main() {
     expect(qsTracks.single.onlineMeta?['noHash'], isTrue);
     expect(qsTracks.single.isSwitchableOnlineTrack, isTrue);
 
+    // 8. 酷狗原生二维码生成与轮询响应解析（status=4 直接返回 appid=1005 客户端凭证）
+    final qrCreate = PlatformAccountService.parseKugouQrCreateJson({
+      'status': 1,
+      'data': {
+        'qrcode': 'qr_key_abc',
+        'qrcode_img': 'data:image/png;base64,iVBORw0KGgo=',
+      },
+    });
+    expect(qrCreate.ok, isTrue);
+    expect(qrCreate.qrKey, 'qr_key_abc');
+    expect(qrCreate.qrImageBase64, contains('iVBORw0KGgo='));
+
+    final qrWait = PlatformAccountService.parseKugouQrCheckJson({
+      'data': {'status': 2, 'nickname': '祭祀深秋那丝凉'},
+    });
+    expect(qrWait.isScannedWaitingConfirm, isTrue);
+    expect(qrWait.message, contains('祭祀深秋那丝凉'));
+
+    final qrDone = PlatformAccountService.parseKugouQrCheckJson({
+      'data': {
+        'status': 4,
+        'userid': 889911,
+        'token': 'client_tok_1005',
+        'nickname': '道焱',
+      },
+    });
+    expect(qrDone.isSuccess, isTrue);
+    expect(qrDone.userId, '889911');
+    expect(qrDone.token, 'client_tok_1005');
+
+    // 9. 酷狗客户端 AES-256-CBC-PKCS7 加解密、RSA-1024 加密与 signParamsKey 校验
+    final seedMd5 = PlatformPlaylistImporter.computeMd5Hex('testseed12345678');
+    final aesIv = seedMd5.substring(16);
+    const plain = '{"mobile":"13800138000","code":"123456"}';
+    final cipherHex = KugouCrypto.aes256CbcEncryptHex(plain, seedMd5, aesIv);
+    expect(cipherHex.length, greaterThanOrEqualTo(64));
+    expect(KugouCrypto.aes256CbcDecryptUtf8(cipherHex, seedMd5, aesIv), plain);
+
+    final pkHex = KugouCrypto.rsaRawEncryptUpperHex(
+      '{"clienttime_ms":1700000000000,"key":"testseed12345678"}',
+    );
+    expect(pkHex.length, 256);
+    expect(RegExp(r'^[0-9A-F]{256}$').hasMatch(pkHex), isTrue);
+
+    expect(
+      KugouCrypto.signParamsKey(1700000000000),
+      PlatformPlaylistImporter.computeMd5Hex(
+        '1005OIlwieks28dk2k092lksi2UIkp204891700000000000',
+      ),
+    );
+    expect(
+      KugouCrypto.signParamsKey(1700000000000, isLite: true),
+      PlatformPlaylistImporter.computeMd5Hex(
+        '3116LnT6xpN3khm36zse0QzvmgTZ3waWdRSA114401700000000000',
+      ),
+    );
+    final litePkHex = KugouCrypto.rsaRawEncryptUpperHex(
+      '{"clienttime_ms":1700000000000,"key":"testseed12345678"}',
+      isLite: true,
+    );
+    expect(litePkHex.length, 256);
+    expect(litePkHex, isNot(equals(pkHex)));
+    expect(
+      KugouCrypto.encryptLiteT1(1700000000000).length,
+      greaterThanOrEqualTo(32),
+    );
+    expect(
+      KugouCrypto.encryptLiteT2(1700000000000).length,
+      greaterThanOrEqualTo(64),
+    );
+
+    // 10. 移动端 App 认证信息导入、网易云移动端 Cookie 补全与 QQ g_tk 密钥优先级
     final kgManual = PlatformAccountService.buildManualMobileSession(
       platformId: 'kugou',
       rawCredential: '{"userid":"998877","token":"kg_mobile_tok","a_id":"3116","dfid":"dev_dfid_01"}',
@@ -1302,6 +1493,13 @@ void main() {
         findsOneWidget,
       );
 
+      // 若弹出「已有播放时是否切换播放侧滑模式」确认框，先点「暂不」关闭，避免遮罩拦截后续点击
+      if (find.byType(AlertDialog, skipOffstage: false).evaluate().isNotEmpty) {
+        Navigator.of(tester.element(find.byType(AlertDialog, skipOffstage: false).last)).pop(false);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 360));
+      }
+
       // 切换至「分类 · 模式探索」视图并点击「治愈晴空」分类 -> 自动加载分类歌单并在主页显示当前播放模式悬浮胶囊
       await tester.tap(find.byKey(const ValueKey('side_drawer_tab_1')));
       await tester.pump();
@@ -1319,17 +1517,28 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('side_cat_mood_healing')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));
+      if (find.byType(AlertDialog, skipOffstage: false).evaluate().isNotEmpty) {
+        Navigator.of(tester.element(find.byType(AlertDialog, skipOffstage: false).last)).pop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 360));
+      }
 
-      // 收起侧滑抽屉，验证主页顶栏出现当前侧滑模式悬浮胶囊
+      // 模式胶囊保持在播放界面原位置：抽屉展开时被更高图层的抽屉 UI 遮住，收起抽屉后在原位可见
+      expect(find.byKey(const ValueKey('active_side_mode_badge')), findsOneWidget);
+      expect(find.textContaining('治愈晴空'), findsWidgets);
+      final badgePosInDrawer = tester.getTopLeft(
+        find.byKey(const ValueKey('active_side_mode_badge')),
+      );
       await tester.tap(find.byKey(const ValueKey('side_drawer_close_btn')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
       expect(find.byKey(const ValueKey('immersion_side_drawer')), findsNothing);
+      expect(find.byKey(const ValueKey('active_side_mode_badge')), findsOneWidget);
       expect(
-        find.byKey(const ValueKey('active_side_mode_badge')),
-        findsOneWidget,
+        tester.getTopLeft(find.byKey(const ValueKey('active_side_mode_badge'))),
+        badgePosInDrawer,
+        reason: '收起抽屉后胶囊仍保持在播放界面原位置不变',
       );
-      expect(find.textContaining('治愈晴空'), findsWidgets);
 
       // 2. 持久化镜像布局（IP 角色在右侧）-> 轻轻向左滑 32px 即可展开右侧滑
       final mirroredSettings = PlayerSettings(isBottomLayoutMirrored: true);
@@ -1360,6 +1569,248 @@ void main() {
       expect(find.text('IP 右伴 · 右侧滑出'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'Mode capsule stays at original player position and is covered by side drawer layer',
+    (WidgetTester tester) async {
+      final seededSettings = PlayerSettings()
+        ..customSources.add(CustomAudioSource(id: 'test_src', name: '测试音源', rawScript: ''))
+        ..hasRunInitialSourceAutoSetup = true;
+      SharedPreferences.setMockInitialValues({});
+      await AppStorageService.save(
+        settings: seededSettings,
+        playlist: const [],
+        recentlyPlayed: const [],
+        favoriteSongIds: const {},
+        loopMode: PlayLoopMode.listLoop,
+        songIndex: 0,
+      );
+      final savedPayload = (await SharedPreferences.getInstance()).getString('xiangyue_app_state_v1')!;
+      SharedPreferences.setMockInitialValues({'xiangyue_app_state_v1': savedPayload});
+      tester.view.physicalSize = const Size(1242, 2280);
+      tester.view.devicePixelRatio = 3.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(const XiangYueApp());
+      await tester.pump(const Duration(milliseconds: 300));
+
+      Future<void> openDrawerViaHead() async {
+        final headCenter = tester.getCenter(
+          find.byKey(const ValueKey('ip_character_head_drag_zone')),
+        );
+        final gesture = await tester.startGesture(headCenter);
+        for (int i = 0; i < 4; i++) {
+          await gesture.moveBy(const Offset(5, 0));
+          await tester.pump(const Duration(milliseconds: 16));
+        }
+        await gesture.up();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 420));
+        if (find.byType(AlertDialog, skipOffstage: false).evaluate().isNotEmpty) {
+          Navigator.of(tester.element(find.byType(AlertDialog, skipOffstage: false).last)).pop(false);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 360));
+        }
+      }
+
+      // 进入分类页签触发模式播放
+      await openDrawerViaHead();
+      await tester.tap(find.byKey(const ValueKey('side_drawer_tab_1')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.ensureVisible(find.byKey(const ValueKey('side_cat_mood_healing')));
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tap(find.byKey(const ValueKey('side_cat_mood_healing')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      if (find.byType(AlertDialog, skipOffstage: false).evaluate().isNotEmpty) {
+        Navigator.of(tester.element(find.byType(AlertDialog, skipOffstage: false).last)).pop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 360));
+      }
+
+      // 抽屉收起后在播放界面原位置可见
+      if (find.byKey(const ValueKey('side_drawer_close_btn')).evaluate().isNotEmpty) {
+        await tester.tap(find.byKey(const ValueKey('side_drawer_close_btn')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+      }
+      final badge = find.byKey(const ValueKey('active_side_mode_badge'));
+      expect(badge, findsOneWidget);
+      final originalTopLeft = tester.getTopLeft(badge);
+      final originalY = originalTopLeft.dy;
+      final headerTextBottom = tester.getBottomLeft(find.text('正在播放 · Now Playing')).dy;
+      expect(originalTopLeft.dy, greaterThan(headerTextBottom));
+
+      // 点胶囊左侧打开抽屉后，胶囊仍在原坐标（未移进抽屉顶部，由抽屉图层盖住）
+      await tester.tap(find.byKey(const ValueKey('active_side_mode_open_btn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 420));
+      expect(find.byKey(const ValueKey('immersion_side_drawer')), findsOneWidget);
+      expect(tester.getTopLeft(badge), Offset(originalTopLeft.dx, originalY));
+      // 验证 Stack 图层顺序：胶囊所在 Positioned 必须在侧滑抽屉图层之下（抽屉展开时 UI 遮住胶囊）
+      final stacks = tester.widgetList<Stack>(find.byType(Stack, skipOffstage: false));
+      bool foundUnderDrawer = false;
+      for (final st in stacks) {
+        final stackEl = tester.element(find.byWidget(st).first);
+        int capsuleChildIdx = -1;
+        int drawerChildIdx = -1;
+        int idx = 0;
+        stackEl.visitChildElements((child) {
+          bool childHasCapsule = false;
+          bool childHasDrawer = false;
+          void walk(Element el) {
+            final w = el.widget;
+            if (w.key is ValueKey<String> &&
+                ((w.key as ValueKey<String>).value == 'active_side_mode_badge')) {
+              childHasCapsule = true;
+            }
+            if (w is ImmersionSideDrawer) childHasDrawer = true;
+            el.visitChildElements(walk);
+          }
+          walk(child);
+          if (childHasCapsule && !childHasDrawer) capsuleChildIdx = idx;
+          if (childHasDrawer) drawerChildIdx = idx;
+          idx++;
+        });
+        if (capsuleChildIdx >= 0 && drawerChildIdx >= 0) {
+          expect(capsuleChildIdx, lessThan(drawerChildIdx), reason: '胶囊图层必须在侧滑抽屉之下');
+          foundUnderDrawer = true;
+        }
+      }
+      expect(foundUnderDrawer, isTrue);
+
+      // 抽屉内不存在胶囊顶部横幅槽位
+      expect(find.byKey(const ValueKey('drawer_top_mode_banner_slot')), findsNothing);
+
+      // 收起抽屉后点右侧 ×：清模式曲目且胶囊消失
+      await tester.tap(find.byKey(const ValueKey('side_drawer_close_btn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(badge, findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('active_side_mode_close_btn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 450));
+      expect(badge, findsNothing);
+    },
+  );
+
+  test('GuessYouLike keyword pool expands as user listens to more songs', () {
+    SongInfo makeSong(int i, String artist, String titleSuffix) => SongInfo(
+          id: 'u_$i',
+          title: '曲目${i}_$titleSuffix',
+          artist: artist,
+          quality: MockMusicData.playlist.first.quality,
+          duration: const Duration(minutes: 3),
+          initialPosition: Duration.zero,
+          lyrics: const [],
+          formatCode: i.isEven ? 'DJ Remix' : '流行',
+        );
+
+    final smallRecent = [
+      for (int i = 0; i < 8; i++) makeSong(i, '歌手A', '流行'),
+    ];
+    final largeRecent = [
+      for (int i = 0; i < 180; i++)
+        makeSong(100 + i, '歌手${i % 45}', i % 3 == 0 ? '古风民谣' : (i % 3 == 1 ? '摇滚' : '说唱R&B')),
+    ];
+    final poolSmall = DiscoveryRecommendationService.guessKeywordPoolSnapshot(const [], smallRecent);
+    final poolLarge = DiscoveryRecommendationService.guessKeywordPoolSnapshot(const [], largeRecent);
+
+    expect(poolLarge.length, greaterThan(poolSmall.length * 2));
+    expect(poolLarge.toSet().length, poolLarge.length);
+    expect(poolLarge.any((k) => k.contains('歌手A') || k.contains('歌手1')), isTrue);
+  });
+
+  testWidgets('Playlist sheet groups platform sub-playlists under platform pill without extra top-level pills',
+      (WidgetTester tester) async {
+    final settings = PlayerSettings()
+      ..hasRunInitialSourceAutoSetup = true
+      ..activeLibraryKey = 'plat:netease';
+    settings.platforms.firstWhere((p) => p.id == 'netease').isConnected = true;
+    SongInfo mk(String id, String t) => SongInfo(
+          id: id,
+          title: t,
+          artist: '歌手$t',
+          quality: MockMusicData.playlist.first.quality,
+          duration: const Duration(minutes: 3),
+          initialPosition: Duration.zero,
+          lyrics: const [],
+        );
+    final s1 = mk('n1', '测试曲目一');
+    final s2 = mk('n2', '测试曲目二');
+    settings.customPlaylists.add(
+      CustomPlaylist(
+        id: 'pl_netease_1700000000000_0',
+        name: '似梦羽鸭',
+        description: '从 网易云音乐 账号同步',
+        tracks: [s2],
+      ),
+    );
+
+    SharedPreferences.setMockInitialValues({});
+    await AppStorageService.save(
+      settings: settings,
+      playlist: [s1, s2],
+      recentlyPlayed: const [],
+      favoriteSongIds: const {},
+      loopMode: PlayLoopMode.listLoop,
+      songIndex: 0,
+      libraryCatalog: {
+        'plat:netease': [s1, s2],
+        'psub:netease:${Uri.encodeComponent('我喜欢的音乐')}': [s1],
+        'psub:netease:${Uri.encodeComponent('似梦羽鸭')}': [s2],
+      },
+    );
+    final savedPayload = (await SharedPreferences.getInstance()).getString('xiangyue_app_state_v1')!;
+    SharedPreferences.setMockInitialValues({'xiangyue_app_state_v1': savedPayload});
+
+    tester.view.physicalSize = const Size(1080, 2400);
+    tester.view.devicePixelRatio = 3.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(const XiangYueApp());
+    await tester.pump(const Duration(milliseconds: 350));
+
+    final listBtn = find.byWidgetPredicate(
+      (w) => w is CircularIconButton && w.semanticLabel == '播放列表',
+    );
+    await tester.tap(listBtn);
+    await tester.pump(const Duration(milliseconds: 320));
+    await tester.pump(const Duration(milliseconds: 450));
+
+    // 一级胶囊只显示平台「网易云音乐」与聚合「我的歌单」；「似梦羽鸭」仅作为网易云下的子筛选芯片存在
+    Finder txt(String s) => find.text(s, skipOffstage: false);
+    expect(txt('网易云音乐 (2)'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('playlist_source_chip_custom:all'), skipOffstage: false),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const ValueKey('playlist_source_chip_plat:netease'), skipOffstage: false),
+      findsOneWidget,
+    );
+    expect(txt('似梦羽鸭 (1)'), findsOneWidget);
+    final siyuChip = find.byKey(
+      ValueKey('playlist_sub_filter_psub:netease:${Uri.encodeComponent('似梦羽鸭')}'),
+      skipOffstage: false,
+    );
+    expect(siyuChip, findsOneWidget);
+    expect(txt('似梦羽鸭 (1)'), findsOneWidget);
+    expect(txt('全部歌曲 (2)'), findsOneWidget);
+    expect(txt('我喜欢的音乐 (1)'), findsOneWidget);
+
+    // 点击「似梦羽鸭」子歌单芯片后：播放列表切到 1 首，但一级仍归在「网易云音乐」分类下（二级筛选不消失）
+    await tester.ensureVisible(siyuChip);
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.tap(siyuChip);
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('享乐 · 播放列表 (1)'), findsOneWidget);
+    expect(txt('网易云音乐 (2)'), findsOneWidget);
+    expect(find.text('测试曲目二'), findsWidgets);
+  });
 
   test('CustomAudioSourceService strict track matcher blocks DJ/cover mismatches & UsageAnalyticsService deduplicates devices', () {
     // 1. 精确同名同歌手 -> 高分通过
@@ -1502,5 +1953,746 @@ void main() {
     expect(parsed.songs[0].onlineMeta?['importPlatform'], 'qishui');
     expect(parsed.songs[1].title, 'golden hour');
     expect(parsed.songs[1].artist, 'JVKE');
+  });
+  test('AudioEngineConfig default quality is standard and migrates legacy hiRes once', () {
+    expect(AudioEngineConfig().defaultQuality, AudioQuality.standard);
+    final legacy = AudioEngineConfig.fromJson(const <String, dynamic>{
+      'defaultQuality': 'hiRes',
+    });
+    expect(legacy.defaultQuality, AudioQuality.standard);
+    final afterSave = AudioEngineConfig.fromJson(legacy.toJson());
+    expect(afterSave.defaultQuality, AudioQuality.standard);
+    afterSave.defaultQuality = AudioQuality.hiRes;
+    final explicitResaved = AudioEngineConfig.fromJson(afterSave.toJson());
+    expect(explicitResaved.defaultQuality, AudioQuality.hiRes);
+  });
+
+  testWidgets('Tag button sits on header row and combine dialog supports platform sub-playlists',
+      (WidgetTester tester) async {
+    final songA = SongInfo(
+      id: 'qs_a',
+      title: '喜欢曲A',
+      artist: '歌手A',
+      quality: AudioQuality.standard,
+      duration: const Duration(minutes: 3),
+      initialPosition: Duration.zero,
+      lyrics: const [],
+      onlineSource: 'kg',
+      onlineMeta: const {'importPlatform': 'kugou'},
+    );
+    final songB = SongInfo(
+      id: 'qs_b',
+      title: '最近曲B',
+      artist: '歌手B',
+      quality: AudioQuality.standard,
+      duration: const Duration(minutes: 4),
+      initialPosition: Duration.zero,
+      lyrics: const [],
+      onlineSource: 'kg',
+      onlineMeta: const {'importPlatform': 'kugou'},
+    );
+    final settings = PlayerSettings(
+      activeLibraryKeys: ['plat:kugou'],
+    );
+    final kugouPlat = settings.platforms.firstWhere((p) => p.id == 'kugou');
+    kugouPlat.isConnected = true;
+    kugouPlat.importedCount = 2;
+
+    SharedPreferences.setMockInitialValues({});
+    await AppStorageService.save(
+      settings: settings,
+      playlist: [songA, songB],
+      recentlyPlayed: const [],
+      favoriteSongIds: const <String>{},
+      favoriteSongs: const [],
+      libraryCatalog: {
+        'plat:kugou': [songA, songB],
+        'psub:kugou:${Uri.encodeComponent('我喜欢的音乐')}': [songA],
+        'psub:kugou:${Uri.encodeComponent('最近播放')}': [songB],
+      },
+      loopMode: PlayLoopMode.listLoop,
+      songIndex: 0,
+    );
+    final payload = (await SharedPreferences.getInstance()).getString('xiangyue_app_state_v1')!;
+    SharedPreferences.setMockInitialValues({'xiangyue_app_state_v1': payload});
+
+    tester.view.physicalSize = const Size(1242, 2280);
+    tester.view.devicePixelRatio = 3.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(const XiangYueApp());
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 250));
+
+    await tester.tap(find.bySemanticsLabel('播放列表'));
+    await tester.pump(const Duration(milliseconds: 280));
+    await tester.pump(const Duration(milliseconds: 450));
+
+    final visBtn = find.byKey(const ValueKey('playlist_label_visibility_btn'));
+    expect(visBtn, findsOneWidget);
+    final favChip = find.byKey(const ValueKey('playlist_source_chip_fav'));
+    expect(favChip, findsOneWidget);
+    // 「标签」按钮在标题行，位于标签胶囊上方
+    expect(tester.getTopLeft(visBtn).dy < tester.getTopLeft(favChip).dy, isTrue);
+
+    // 打开组合曲库弹窗：平台内子歌单直接出现在弹窗并带勾选框
+    await tester.tap(find.text('组合曲库'));
+    await tester.pump(const Duration(milliseconds: 550));
+    expect(find.textContaining('歌单与多平台曲库组合'), findsOneWidget);
+
+    final likedSubKey = 'psub:kugou:${Uri.encodeComponent('我喜欢的音乐')}';
+    final recentSubKey = 'psub:kugou:${Uri.encodeComponent('最近播放')}';
+    final likedRow = find.byKey(ValueKey('combine_sub_row_$likedSubKey'));
+    final recentRow = find.byKey(ValueKey('combine_sub_row_$recentSubKey'));
+    expect(likedRow, findsOneWidget);
+    expect(recentRow, findsOneWidget);
+    await tester.ensureVisible(likedRow);
+    await tester.pump(const Duration(milliseconds: 120));
+
+    // 取消勾选「我喜欢的音乐」子歌单：组合列表只剩「最近播放」的 1 首歌曲
+    final likedCheckbox = find.byKey(ValueKey('combine_sub_check_$likedSubKey'));
+    await tester.tap(likedCheckbox);
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.text('享乐 · 播放列表 (1)'), findsOneWidget);
+    expect(find.text('最近曲B', skipOffstage: false), findsAtLeastNWidgets(1));
+
+    // 再勾选「我喜欢的音乐」子歌单：两个子歌单共同组合为 2 首
+    await tester.tap(likedCheckbox);
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.text('享乐 · 播放列表 (2)'), findsOneWidget);
+
+    await tester.tap(find.textContaining('确定（组合共'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.text('多库组合(2)'), findsOneWidget);
+  });
+
+  test(
+    'LyricsAdaptConfig & CustomPlaylist isFolder persist desktop and bluetooth lyrics settings',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      final settings = PlayerSettings(
+        lyrics: LyricsAdaptConfig(
+          desktopLyricsEnabled: true,
+          desktopLyricsLocked: true,
+          desktopLyricsFontSize: 22.0,
+          desktopLyricsDualLine: false,
+          bluetoothLyricsEnabled: true,
+        ),
+        customPlaylists: [
+          CustomPlaylist(
+            id: 'pl_folder_1',
+            name: '深夜私藏',
+            description: '自建收藏夹',
+            isFolder: true,
+          ),
+          CustomPlaylist(
+            id: 'pl_list_1',
+            name: '通勤歌单',
+            description: '自建歌单',
+            isFolder: false,
+          ),
+        ],
+      );
+
+      await AppStorageService.save(
+        settings: settings,
+        playlist: const [],
+        recentlyPlayed: const [],
+        favoriteSongIds: const <String>{},
+        loopMode: PlayLoopMode.listLoop,
+        songIndex: 0,
+      );
+
+      final loaded = await AppStorageService.load();
+      expect(loaded, isNotNull);
+      expect(loaded!.settings.lyrics.desktopLyricsEnabled, isTrue);
+      expect(loaded.settings.lyrics.desktopLyricsLocked, isTrue);
+      expect(loaded.settings.lyrics.desktopLyricsFontSize, 22.0);
+      expect(loaded.settings.lyrics.desktopLyricsDualLine, isFalse);
+      expect(loaded.settings.lyrics.bluetoothLyricsEnabled, isTrue);
+      expect(loaded.settings.customPlaylists.length, 2);
+      expect(loaded.settings.customPlaylists[0].isFolder, isTrue);
+      expect(loaded.settings.customPlaylists[1].isFolder, isFalse);
+    },
+  );
+
+  testWidgets(
+    'Favorite heart opens collect sheet, creates folder & playlist, and auto-shows them in playlist sheet',
+    (WidgetTester tester) async {
+      final song = SongInfo(
+        id: 'fav_sheet_test_song_1',
+        title: '星海漫游',
+        artist: '道焱乐队',
+        quality: AudioQuality.sq,
+        duration: const Duration(minutes: 3, seconds: 42),
+        initialPosition: Duration.zero,
+        lyrics: const [
+          LyricLine(timestamp: Duration.zero, text: '第一句测试歌词\nFirst lyric line'),
+          LyricLine(timestamp: Duration(seconds: 15), text: '第二句测试歌词'),
+        ],
+        sourceId: 'src_local_default',
+      );
+      final settings = PlayerSettings(
+        activeLibraryKeys: ['src:src_local_default'],
+      );
+      SharedPreferences.setMockInitialValues({});
+      await AppStorageService.save(
+        settings: settings,
+        playlist: [song],
+        recentlyPlayed: const [],
+        favoriteSongIds: const <String>{},
+        favoriteSongs: const [],
+        libraryCatalog: {
+          'src:src_local_default': [song],
+        },
+        loopMode: PlayLoopMode.listLoop,
+        songIndex: 0,
+      );
+      final payload =
+          (await SharedPreferences.getInstance()).getString('xiangyue_app_state_v1')!;
+      SharedPreferences.setMockInitialValues({'xiangyue_app_state_v1': payload});
+
+      tester.view.physicalSize = const Size(1242, 2280);
+      tester.view.devicePixelRatio = 3.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(const XiangYueApp());
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 250));
+
+      // 1. 点击播放界面收藏爱心按钮 -> 弹出收藏弹窗
+      await tester.tap(find.bySemanticsLabel('收藏'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.text('收藏当前歌曲'), findsOneWidget);
+      expect(find.byKey(const ValueKey('fav_sheet_default_fav_tile')), findsOneWidget);
+      expect(find.byKey(const ValueKey('fav_sheet_new_folder_btn')), findsOneWidget);
+      expect(find.byKey(const ValueKey('fav_sheet_new_playlist_btn')), findsOneWidget);
+
+      // 2. 点击默认收藏夹「我喜欢的音乐」收藏当前歌曲
+      await tester.tap(find.byKey(const ValueKey('fav_sheet_default_fav_tile')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.textContaining('1 首 · 点击即可收藏或取消'), findsOneWidget);
+
+      // 3. 点击「新建收藏夹」并输入名称，创建并自动收藏当前歌曲
+      await tester.tap(find.byKey(const ValueKey('fav_sheet_new_folder_btn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.enterText(
+        find.byKey(const ValueKey('new_folder_name_input')),
+        '车载私藏夹',
+      );
+      await tester.tap(find.byKey(const ValueKey('confirm_create_collection_btn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 450));
+      expect(find.text('车载私藏夹'), findsOneWidget);
+
+      // 4. 点击「新建歌单」并输入名称，创建并自动收藏当前歌曲
+      await tester.tap(find.byKey(const ValueKey('fav_sheet_new_playlist_btn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.enterText(
+        find.byKey(const ValueKey('new_playlist_name_input')),
+        '深夜循环单',
+      );
+      await tester.tap(find.byKey(const ValueKey('confirm_create_collection_btn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 450));
+      expect(find.text('深夜循环单'), findsOneWidget);
+
+      // 5. 关闭收藏弹窗并打开播放列表，验证新建收藏夹与新建歌单均默认自动显示在播放列表中
+      Navigator.of(tester.element(find.text('收藏当前歌曲'))).pop();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      await tester.tap(find.bySemanticsLabel('播放列表'));
+      await tester.pump(const Duration(milliseconds: 280));
+      await tester.pump(const Duration(milliseconds: 450));
+
+      expect(find.text('车载私藏夹 (1)', skipOffstage: false), findsOneWidget);
+      expect(find.text('深夜循环单 (1)', skipOffstage: false), findsOneWidget);
+      expect(find.text('收藏夹 (1)', skipOffstage: false), findsOneWidget);
+    },
+  );
+
+  test(
+    'LyricsAdaptConfig persists style, lineCount, size, colors and fish pond mode',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      final settings = PlayerSettings(
+        lyrics: LyricsAdaptConfig(
+          desktopLyricsStyle: 'player',
+          desktopLyricsLineCount: 4,
+          desktopLyricsWidthPercent: 0.78,
+          desktopLyricsHeightDp: 160.0,
+          desktopLyricsHighlightColor: 0xFFFFD166,
+          desktopLyricsNormalColor: 0xFFB0C4DE,
+          desktopLyricsBgColor: 0xFF1E1330,
+          desktopLyricsBgOpacity: 0.65,
+          playerLyricsCustomColorEnabled: true,
+          playerLyricsHighlightColor: 0xFF38BDF8,
+          playerLyricsNormalColor: 0xFFFDE68A,
+          fullScreenLyricsBgMode: 'fish',
+        ),
+      );
+      await AppStorageService.save(
+        settings: settings,
+        playlist: const [],
+        recentlyPlayed: const [],
+        favoriteSongIds: const <String>{},
+        loopMode: PlayLoopMode.listLoop,
+        songIndex: 0,
+      );
+      final loaded = await AppStorageService.load();
+      expect(loaded, isNotNull);
+      final l = loaded!.settings.lyrics;
+      expect(l.desktopLyricsStyle, 'player');
+      expect(l.desktopLyricsLineCount, 4);
+      expect(l.desktopLyricsWidthPercent, 0.78);
+      expect(l.desktopLyricsHeightDp, 160.0);
+      expect(l.desktopLyricsHighlightColor, 0xFFFFD166);
+      expect(l.desktopLyricsNormalColor, 0xFFB0C4DE);
+      expect(l.desktopLyricsBgColor, 0xFF1E1330);
+      expect(l.desktopLyricsBgOpacity, 0.65);
+      expect(l.playerLyricsCustomColorEnabled, isTrue);
+      expect(l.playerLyricsHighlightColor, 0xFF38BDF8);
+      expect(l.playerLyricsNormalColor, 0xFFFDE68A);
+      expect(l.fullScreenLyricsBgMode, 'fish');
+      expect(LyricsAdaptConfig().playerLyricsCustomColorEnabled, isFalse);
+      expect(XiangYueColorPickerDialog.parseHex('#38bdf8'), 0xFF38BDF8);
+      expect(XiangYueColorPickerDialog.parseHex('ff5588'), 0xFFFF5588);
+      expect(XiangYueColorPickerDialog.parseHex('invalid'), isNull);
+      expect(XiangYueColorPickerDialog.formatHex(0xFF38BDF8), '#38BDF8');
+    },
+  );
+
+  test(
+    'SmbStreamProxy.parseHttpRange handles suffix ranges, 416 out-of-bounds, and short-read cache guard',
+    () {
+      const total = 100000;
+
+      // 1. 常规闭区间与开区间
+      final normal = SmbStreamProxy.parseHttpRange('bytes=1024-2047', total);
+      expect(normal.isPartial, isTrue);
+      expect(normal.isUnsatisfiable, isFalse);
+      expect(normal.start, 1024);
+      expect(normal.end, 2047);
+
+      final openEnd = SmbStreamProxy.parseHttpRange('bytes=99000-', total);
+      expect(openEnd.isPartial, isTrue);
+      expect(openEnd.isUnsatisfiable, isFalse);
+      expect(openEnd.start, 99000);
+      expect(openEnd.end, 99999);
+
+      // 2. 后缀范围请求 bytes=-N（读取尾部标签/索引）
+      final suffix = SmbStreamProxy.parseHttpRange('bytes=-16384', total);
+      expect(suffix.isPartial, isTrue);
+      expect(suffix.isUnsatisfiable, isFalse);
+      expect(suffix.start, total - 16384);
+      expect(suffix.end, total - 1);
+
+      final hugeSuffix = SmbStreamProxy.parseHttpRange('bytes=-999999', total);
+      expect(hugeSuffix.isPartial, isTrue);
+      expect(hugeSuffix.isUnsatisfiable, isFalse);
+      expect(hugeSuffix.start, 0);
+      expect(hugeSuffix.end, total - 1);
+
+      // 3. 越界与非法范围返回 416 unsatisfiable（不再错误钳位）
+      expect(
+        SmbStreamProxy.parseHttpRange('bytes=100000-', total).isUnsatisfiable,
+        isTrue,
+      );
+      expect(
+        SmbStreamProxy.parseHttpRange('bytes=2000-1000', total).isUnsatisfiable,
+        isTrue,
+      );
+      expect(
+        SmbStreamProxy.parseHttpRange('bytes=-0', total).isUnsatisfiable,
+        isTrue,
+      );
+
+      // 4. 短读残缺块禁止写入缓存，完整块允许缓存
+      expect(
+        SmbStreamProxy.isCacheableBlock(
+          blockLength: 32768,
+          expectedLength: 65536,
+          totalSize: total,
+        ),
+        isFalse,
+      );
+      expect(
+        SmbStreamProxy.isCacheableBlock(
+          blockLength: 65536,
+          expectedLength: 65536,
+          totalSize: total,
+        ),
+        isTrue,
+      );
+      expect(
+        SmbStreamProxy.isCacheableBlock(
+          blockLength: 34464,
+          expectedLength: 34464,
+          totalSize: total,
+        ),
+        isTrue,
+      );
+    },
+  );
+
+  test(
+    'AudioCacheService caches by (songId, qualityKey), isolates quality switches, and evicts invalid cache',
+    () async {
+      final prevHttpOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() => HttpOverrides.global = prevHttpOverrides);
+      final tmpDir = await Directory.systemTemp.createTemp('xiangyue_cache_test_');
+      AudioCacheService.debugOverrideCacheDir = tmpDir;
+      addTearDown(() async {
+        AudioCacheService.debugOverrideCacheDir = null;
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final fakeAudio = Uint8List(32768);
+      for (int i = 0; i < fakeAudio.length; i++) {
+        fakeAudio[i] = i & 0xFF;
+      }
+      int requestCount = 0;
+      server.listen((req) async {
+        requestCount++;
+        req.response.headers.set(HttpHeaders.contentTypeHeader, 'audio/flac');
+        req.response.contentLength = fakeAudio.length;
+        req.response.add(fakeAudio);
+        await req.response.close();
+      });
+
+      final url = 'http://127.0.0.1:${server.port}/demo.flac';
+
+      // 1. 初始无缓存
+      expect(
+        await AudioCacheService.getCachedFilePath(songId: 'song_1', qualityKey: 'sq'),
+        isNull,
+      );
+
+      // 2. 后台写入 SQ 音质缓存（含真实 FLAC 魔数头 + 同步缓存歌词 .lrc）
+      final sampleLyrics = const [
+        LyricLine(timestamp: Duration(seconds: 5), text: '故事的小黄花'),
+        LyricLine(timestamp: Duration(seconds: 12), text: '从出生那年就飘着'),
+        LyricLine(timestamp: Duration(seconds: 20), text: '童年的荡秋千\nSwinging in childhood'),
+        LyricLine(timestamp: Duration(seconds: 28), text: '随记忆一直晃到现在'),
+      ];
+      final saved = await AudioCacheService.cacheUrlInBackground(
+        songId: 'song_1',
+        qualityKey: 'sq',
+        url: url,
+        title: '晴天',
+        artist: '周杰伦',
+        qualityLabel: 'SQ',
+        lyrics: sampleLyrics,
+      );
+      expect(saved, isNotNull);
+      expect(saved!.endsWith('.flac'), isTrue);
+      // 标准文件名应包含「歌手 - 歌名 [音质]」
+      expect(saved.contains('周杰伦 - 晴天 [SQ]'), isTrue);
+      expect(requestCount, 1);
+
+      // 验证同步缓存的 .lrc 歌词可直接读回并解析还原
+      final cachedLrc = await AudioCacheService.loadCachedLyricsLrc(
+        songId: 'song_1',
+        audioFilePath: saved,
+      );
+      expect(cachedLrc, isNotNull);
+      final parsedCachedLyrics = LyricsAdaptService.parseLrc(cachedLrc!);
+      expect(parsedCachedLyrics.length, 4);
+      expect(parsedCachedLyrics.first.text, '故事的小黄花');
+
+      // 验证通知栏载体正确透传循环模式与桌面歌词开关状态
+      final notifArgs = MediaNotificationPayload.idle(
+        loopMode: 'singleLoop',
+        desktopLyricsEnabled: true,
+      ).toChannelArgs();
+      expect(notifArgs['loopMode'], 'singleLoop');
+      expect(notifArgs['desktopLyricsEnabled'], isTrue);
+
+      // 非法路径字符自动清洗，保证跨平台文件名安全
+      final sanitizedName = AudioCacheService.buildStandardCacheFileName(
+        songId: 'song_bad',
+        qualityKey: 'hiRes',
+        extension: '.flac',
+        title: '夜曲/Live:2026?',
+        artist: '周杰伦*Feat:A',
+        qualityLabel: 'Hi-Res',
+      );
+      expect(sanitizedName.contains('/'), isFalse);
+      expect(sanitizedName.contains(':'), isFalse);
+      expect(sanitizedName.contains('*'), isFalse);
+      expect(sanitizedName.contains('?'), isFalse);
+      expect(sanitizedName.startsWith('周杰伦 Feat A - 夜曲 Live 2026 [Hi-Res]_'), isTrue);
+      expect(sanitizedName.endsWith('.flac'), isTrue);
+
+      // 验证本地文件夹实时扫描 .js 音源文件（过滤非 .js 文件）
+      final jsDir = await Directory.systemTemp.createTemp('xiangyue_js_dir_test_');
+      addTearDown(() async {
+        if (await jsDir.exists()) await jsDir.delete(recursive: true);
+      });
+      await File('${jsDir.path}${Platform.pathSeparator}demo_source.js')
+          .writeAsString('// @name 测试源\n');
+      await File('${jsDir.path}${Platform.pathSeparator}readme.txt')
+          .writeAsString('ignore me');
+      final listedJs =
+          await CustomAudioSourceService.listLocalJsFilesInDirectory(jsDir.path);
+      expect(listedJs.length, 1);
+      expect(listedJs.first.name, 'demo_source.js');
+
+      final entries = await AudioCacheService.listCachedEntries();
+      expect(entries.length, 1);
+      expect(entries.first.title, '晴天');
+      expect(entries.first.artist, '周杰伦');
+      expect(entries.first.formatCode, 'FLAC');
+      expect(entries.first.qualityLabel, 'SQ');
+      expect(entries.first.hasLyrics, isTrue);
+
+      // 魔数识别验证：MP3(ID3)、M4A(ftyp)、WAV(RIFF/WAVE) 均原样识别为标准音频格式
+      expect(
+        AudioCacheService.detectStandardAudioExtension(
+          Uint8List.fromList([0x49, 0x44, 0x33, 0x04]),
+        ),
+        '.mp3',
+      );
+      expect(
+        AudioCacheService.detectStandardAudioExtension(
+          Uint8List.fromList([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70]),
+        ),
+        '.m4a',
+      );
+      expect(
+        AudioCacheService.detectStandardAudioExtension(
+          Uint8List.fromList([
+            0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45,
+          ]),
+        ),
+        '.wav',
+      );
+
+      // 3. 下次播放同曲同音质直接命中本地缓存（无需再次请求音源）
+      final hit = await AudioCacheService.getCachedFilePath(
+        songId: 'song_1',
+        qualityKey: 'sq',
+      );
+      expect(hit, saved);
+      expect(requestCount, 1);
+
+      // 4. 更换音质（sq -> hiRes）不会误用旧音质缓存
+      final hiResMiss = await AudioCacheService.getCachedFilePath(
+        songId: 'song_1',
+        qualityKey: 'hiRes',
+      );
+      expect(hiResMiss, isNull);
+
+      // 5. 清除缓存后重新变为空
+      await AudioCacheService.evict(songId: 'song_1', qualityKey: 'sq');
+      expect(
+        await AudioCacheService.getCachedFilePath(songId: 'song_1', qualityKey: 'sq'),
+        isNull,
+      );
+    },
+  );
+
+  testWidgets(
+    'Side drawer and AudioFX drawer are mutually exclusive when either side is expanded',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({});
+      tester.view.physicalSize = const Size(1242, 2280);
+      tester.view.devicePixelRatio = 3.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(const XiangYueApp());
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 250));
+
+      // 1. 先滑开左侧「享乐 · 律动空间」侧滑栏
+      final ipDragZone = find.byKey(const ValueKey('ip_character_head_drag_zone'));
+      expect(ipDragZone, findsOneWidget);
+      await tester.drag(ipDragZone, const Offset(120, 0));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('享乐 · 律动空间'), findsOneWidget);
+
+      // 2. 此时尝试滑动另一侧音质按钮热区：应严格互斥，不能展开专业音效抽屉
+      final qualityDragZone = find.byKey(const ValueKey('quality_btn_audio_fx_drag_zone'));
+      await tester.drag(qualityDragZone, const Offset(-120, 0), warnIfMissed: false);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('享乐 · 律动空间'), findsOneWidget);
+      expect(find.text('专业音效与均衡器'), findsNothing);
+
+      // 3. 若因测试环境无音源弹出提示弹窗，先关闭顶层路由，再点击律动空间歌曲卡片「入库」
+      Navigator.of(
+        tester.element(find.text('享乐 · 律动空间')),
+      ).popUntil((route) => route.isFirst);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      // 在律动空间点击歌曲卡片「入库」弹出收藏弹窗后直接取消关闭：按钮必须保持「入库」，绝不误显「已入库」
+      final collectBtn = find.text('入库');
+      expect(collectBtn, findsAtLeastNWidgets(1));
+      await tester.tap(collectBtn.first);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 450));
+      expect(find.text('收藏当前歌曲'), findsOneWidget);
+      Navigator.of(tester.element(find.text('收藏当前歌曲'))).pop();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 450));
+      expect(find.text('已入库'), findsNothing);
+      expect(find.text('入库'), findsAtLeastNWidgets(1));
+    },
+  );
+
+  testWidgets(
+    'Favorite sheet links with visible playlist labels (excludes temp_queue, shows local & combined badge)',
+    (WidgetTester tester) async {
+      final song = SongInfo(
+        id: 'fav_link_song_1',
+        title: '晨雾与风',
+        artist: '享乐乐队',
+        quality: AudioQuality.sq,
+        duration: const Duration(minutes: 3, seconds: 10),
+        initialPosition: Duration.zero,
+        lyrics: const [
+          LyricLine(timestamp: Duration.zero, text: '第一句高亮歌词'),
+          LyricLine(timestamp: Duration(seconds: 10), text: '第二句右下角歌词'),
+        ],
+        sourceId: 'src_local_default',
+      );
+      final visibleFolder = CustomPlaylist(
+        id: 'pl_vis_folder',
+        name: '可见私藏夹',
+        isFolder: true,
+      );
+      final hiddenFolder = CustomPlaylist(
+        id: 'pl_hid_folder',
+        name: '隐藏私藏夹',
+        isFolder: true,
+      );
+      final settings = PlayerSettings(
+        activeLibraryKeys: ['src:src_local_default', 'temp_queue'],
+        customPlaylists: [visibleFolder, hiddenFolder],
+        playlistHiddenLabelKeys: ['pl:pl_hid_folder'],
+      );
+      SharedPreferences.setMockInitialValues({});
+      await AppStorageService.save(
+        settings: settings,
+        playlist: [song],
+        recentlyPlayed: const [],
+        favoriteSongIds: const <String>{},
+        libraryCatalog: {
+          'src:src_local_default': [song],
+        },
+        loopMode: PlayLoopMode.listLoop,
+        songIndex: 0,
+      );
+      final payload =
+          (await SharedPreferences.getInstance()).getString('xiangyue_app_state_v1')!;
+      SharedPreferences.setMockInitialValues({'xiangyue_app_state_v1': payload});
+
+      tester.view.physicalSize = const Size(1242, 2280);
+      tester.view.devicePixelRatio = 3.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(const XiangYueApp());
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 250));
+
+      await tester.tap(find.bySemanticsLabel('收藏'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      expect(find.byKey(const ValueKey('fav_sheet_target_src:src_local_default')), findsOneWidget);
+      expect(find.byKey(const ValueKey('fav_sheet_target_pl:pl_vis_folder')), findsOneWidget);
+      expect(find.byKey(const ValueKey('fav_sheet_target_pl:pl_hid_folder')), findsNothing);
+      expect(find.byKey(const ValueKey('fav_sheet_target_temp_queue')), findsNothing);
+      expect(find.text('已组合'), findsAtLeastNWidgets(1));
+    },
+  );
+
+  testWidgets(
+    'FullScreenLyricsPage opens from lyrics settings, supports fish pond mode, double-tap opens lyrics settings',
+    (WidgetTester tester) async {
+      final song = SongInfo(
+        id: 'fs_lyric_song_1',
+        title: '锦鲤游梦',
+        artist: '道焱',
+        quality: AudioQuality.sq,
+        duration: const Duration(minutes: 3, seconds: 20),
+        initialPosition: Duration.zero,
+        lyrics: const [
+          LyricLine(timestamp: Duration.zero, text: '左上角当前高亮句'),
+          LyricLine(timestamp: Duration(seconds: 12), text: '右下角下一句歌词'),
+        ],
+        sourceId: 'src_local_default',
+      );
+      SharedPreferences.setMockInitialValues({});
+      await AppStorageService.save(
+        settings: PlayerSettings(activeLibraryKeys: ['src:src_local_default']),
+        playlist: [song],
+        recentlyPlayed: const [],
+        favoriteSongIds: const <String>{},
+        libraryCatalog: {
+          'src:src_local_default': [song],
+        },
+        loopMode: PlayLoopMode.listLoop,
+        songIndex: 0,
+      );
+      final payload =
+          (await SharedPreferences.getInstance()).getString('xiangyue_app_state_v1')!;
+      SharedPreferences.setMockInitialValues({'xiangyue_app_state_v1': payload});
+
+      tester.view.physicalSize = const Size(1242, 2280);
+      tester.view.devicePixelRatio = 3.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(const XiangYueApp());
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 250));
+
+      await tester.tap(find.bySemanticsLabel('设置'));
+      await tester.pump(const Duration(milliseconds: 80));
+      await tester.tap(find.bySemanticsLabel('设置'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 450));
+
+      await tester.tap(find.byKey(const ValueKey('settings_tab_2')));
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.tap(find.text('歌词适配'));
+      await tester.pump(const Duration(milliseconds: 250));
+
+      expect(find.byKey(const ValueKey('open_fullscreen_lyrics_btn')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('open_fullscreen_lyrics_btn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      expect(find.byKey(const ValueKey('fullscreen_lyrics_tap_area')), findsOneWidget);
+      expect(find.byKey(const ValueKey('fs_bg_fish')), findsOneWidget);
+      expect(find.text('左上角当前高亮句'), findsOneWidget);
+      expect(find.text('右下角下一句歌词'), findsOneWidget);
+
+      final tapArea = find.byKey(const ValueKey('fullscreen_lyrics_tap_area'));
+      await tester.tap(tapArea);
+      await tester.pump(const Duration(milliseconds: 80));
+      await tester.tap(tapArea);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 600));
+
+      expect(find.text('完全桌面歌词模式'), findsOneWidget);
   });
 }

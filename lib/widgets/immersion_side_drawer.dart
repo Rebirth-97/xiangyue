@@ -37,9 +37,12 @@ class ImmersionSideDrawer extends StatefulWidget {
     this.onPlayQueue,
     this.onPlaySong,
     this.onToggleFavoriteSong,
+    this.onCollectSong,
+    this.isSongCollected,
     this.onSelectSleepTimer,
     this.onPreviewNotice,
     this.onAppendQueueSongs,
+    this.onSelectSpatialEqPreset,
   });
 
   /// `false` = IP 在左，从左滑出；`true` = IP 在右，从右滑出
@@ -70,9 +73,12 @@ class ImmersionSideDrawer extends StatefulWidget {
   )? onPlayQueue;
   final ValueChanged<SongInfo>? onPlaySong;
   final ValueChanged<SongInfo>? onToggleFavoriteSong;
+  final Future<bool> Function(SongInfo song)? onCollectSong;
+  final bool Function(String songId)? isSongCollected;
   final ValueChanged<String>? onSelectSleepTimer;
   final ValueChanged<String>? onPreviewNotice;
   final void Function(List<SongInfo> moreSongs)? onAppendQueueSongs;
+  final ValueChanged<String>? onSelectSpatialEqPreset;
 
   @override
   State<ImmersionSideDrawer> createState() => _ImmersionSideDrawerState();
@@ -1129,19 +1135,40 @@ class _ImmersionSideDrawerState extends State<ImmersionSideDrawer>
                 ),
                 const SizedBox(height: 12),
                 _buildVibeActionIcon(
-                  icon: saved ? Icons.playlist_add_check_rounded : Icons.playlist_add_rounded,
-                  color: saved ? item.vinylAccent : Colors.white,
-                  label: saved ? '已入库' : '入库',
-                  onTap: () {
+                  icon: (widget.isSongCollected?.call(item.id) ?? saved)
+                      ? Icons.playlist_add_check_rounded
+                      : Icons.playlist_add_rounded,
+                  color: (widget.isSongCollected?.call(item.id) ?? saved)
+                      ? item.vinylAccent
+                      : Colors.white,
+                  label: (widget.isSongCollected?.call(item.id) ?? saved)
+                      ? '已入库'
+                      : '入库',
+                  onTap: () async {
                     HapticFeedback.lightImpact();
-                    setState(() {
-                      if (saved) {
-                        _savedVibeIds.remove(item.id);
-                      } else {
-                        _savedVibeIds.add(item.id);
-                      }
-                    });
-                    _emitHint(saved ? '已取消入库标记（UI 预览）' : '已加入「${item.title}」入库预览');
+                    if (widget.onCollectSong != null) {
+                      final song = item.toSongInfo(
+                        widget.settings.audio.defaultQuality,
+                      );
+                      final collected = await widget.onCollectSong!(song);
+                      if (!mounted) return;
+                      setState(() {
+                        if (collected) {
+                          _savedVibeIds.add(item.id);
+                        } else {
+                          _savedVibeIds.remove(item.id);
+                        }
+                      });
+                    } else {
+                      setState(() {
+                        if (saved) {
+                          _savedVibeIds.remove(item.id);
+                        } else {
+                          _savedVibeIds.add(item.id);
+                        }
+                      });
+                      _emitHint(saved ? '已取消入库标记（UI 预览）' : '已加入「${item.title}」入库预览');
+                    }
                   },
                 ),
                 const SizedBox(height: 12),
@@ -1594,10 +1621,10 @@ class _ImmersionSideDrawerState extends State<ImmersionSideDrawer>
           ),
         ),
 
-        // 3. 专业听感 EQ 预设 + 睡眠定时渐弱停播（未来功能预留）
+        // 3. 专业听感 EQ 预设 + 睡眠定时渐弱停播（已接入底层 DSP）
         _buildExploreCard(
-          title: '空间听感与睡眠助手（功能预留）',
-          subtitle: '后续接入音频 DSP 与渐弱停播引擎',
+          title: '空间听感与睡眠助手',
+          subtitle: '已联动底层 10 段 DSP 均衡器与渐弱停播引擎',
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -1614,7 +1641,8 @@ class _ImmersionSideDrawerState extends State<ImmersionSideDrawer>
                   return GestureDetector(
                     onTap: () {
                       setState(() => _selectedEqPreset = preset);
-                      _emitHint('听感预设「$preset」（UI 预览）');
+                      widget.onSelectSpatialEqPreset?.call(preset);
+                      _emitHint('已应用 DSP 听感预设：$preset');
                     },
                     child: Container(
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),

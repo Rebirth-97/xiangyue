@@ -699,6 +699,9 @@ class _BubblePathPainter extends CustomPainter {
   }
 
   @override
+  bool? hitTest(Offset position) => false;
+
+  @override
   bool shouldRepaint(covariant _BubblePathPainter oldDelegate) {
     return oldDelegate.leftMetric != leftMetric ||
         oldDelegate.rightMetric != rightMetric ||

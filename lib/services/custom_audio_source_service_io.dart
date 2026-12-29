@@ -271,6 +271,88 @@ class CustomAudioSourceService {
     );
   }
 
+  static const MethodChannel _localMediaChannel = MethodChannel(
+    'com.xiangyue.music/local_media',
+  );
+
+  /// 打开 Android 系统文件/文件夹选择器选取本地 .js 音源文件并实时读取内容
+  static Future<({bool ok, bool cancelled, String? fileName, String? uri, String? content, String? error})>
+      pickLocalJsFileWithSystemPicker() async {
+    if (!Platform.isAndroid) {
+      return (
+        ok: false,
+        cancelled: false,
+        fileName: null,
+        uri: null,
+        content: null,
+        error: '系统文件选择器仅支持 Android 端，请直接使用下方文件夹浏览选择',
+      );
+    }
+    try {
+      final raw = await _localMediaChannel.invokeMethod<String>('pickLocalJsFile');
+      if (raw == null || raw.isEmpty) {
+        return (
+          ok: false,
+          cancelled: true,
+          fileName: null,
+          uri: null,
+          content: null,
+          error: null,
+        );
+      }
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      final ok = map['ok'] == true;
+      final cancelled = map['cancelled'] == true;
+      return (
+        ok: ok,
+        cancelled: cancelled,
+        fileName: map['fileName']?.toString(),
+        uri: map['uri']?.toString(),
+        content: map['content']?.toString(),
+        error: map['error']?.toString(),
+      );
+    } catch (e) {
+      return (
+        ok: false,
+        cancelled: false,
+        fileName: null,
+        uri: null,
+        content: null,
+        error: '$e',
+      );
+    }
+  }
+
+  /// 实时读取指定本地文件夹下的所有 .js 音源文件（按修改时间倒序）
+  static Future<List<({String name, String path, int sizeBytes})>>
+      listLocalJsFilesInDirectory(String dirPath) async {
+    final trimmed = dirPath.trim();
+    if (trimmed.isEmpty) return const [];
+    final dir = Directory(trimmed);
+    if (!await dir.exists()) return const [];
+    final items = <({String name, String path, int sizeBytes, DateTime modified})>[];
+    try {
+      await for (final entity in dir.list(followLinks: false)) {
+        if (entity is! File) continue;
+        final name = entity.path.replaceAll('\\', '/').split('/').last;
+        if (!name.toLowerCase().endsWith('.js')) continue;
+        try {
+          final st = await entity.stat();
+          items.add((
+            name: name,
+            path: entity.path,
+            sizeBytes: st.size,
+            modified: st.modified,
+          ));
+        } catch (_) {}
+      }
+    } catch (_) {}
+    items.sort((a, b) => b.modified.compareTo(a.modified));
+    return items
+        .map((e) => (name: e.name, path: e.path, sizeBytes: e.sizeBytes))
+        .toList(growable: false);
+  }
+
   /// 解析脚本文本并在原生 WebView JS 引擎中注册初始化
   static Future<CustomAudioSource> importFromScriptText({
     required String rawScript,

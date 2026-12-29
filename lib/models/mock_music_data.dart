@@ -14,6 +14,174 @@ class LyricLine {
     timestamp: Duration(milliseconds: (json['ms'] as num?)?.toInt() ?? 0),
     text: (json['text'] as String?) ?? '',
   );
+
+  static final RegExp _cjkRe = RegExp(r'[\u4e00-\u9fff]');
+  static final RegExp _latinRe = RegExp(r'[A-Za-z]');
+
+  static int _countMatches(RegExp re, String s) => re.allMatches(s).length;
+
+  static int _visualWidth(String s) {
+    int w = 0;
+    for (final rune in s.runes) {
+      w += rune > 0x7F ? 2 : 1;
+    }
+    return w;
+  }
+
+  static ({String primary, String? secondary, bool isBilingual})?
+      _orderBilingualPair(String a, String b) {
+    final sa = a.trim();
+    final sb = b.trim();
+    if (sa.isEmpty || sb.isEmpty) return null;
+    final aCjk = _countMatches(_cjkRe, sa);
+    final bCjk = _countMatches(_cjkRe, sb);
+    final aLat = _countMatches(_latinRe, sa);
+    final bLat = _countMatches(_latinRe, sb);
+    if (aCjk > 0 && bCjk == 0 && bLat >= 2) {
+      return (primary: sa, secondary: sb, isBilingual: true);
+    }
+    if (bCjk > 0 && aCjk == 0 && aLat >= 2) {
+      return (primary: sb, secondary: sa, isBilingual: true);
+    }
+    return null;
+  }
+
+  /// 智能将中英文混排或超长歌词拆分为两行：双语行强制「顶部中文，底部英文」
+  static ({String primary, String? secondary, bool isBilingual})
+      splitDisplayLines(String raw, {int wrapVisualWidth = 28}) {
+    final text = raw.trim();
+    if (text.isEmpty) {
+      return (primary: '', secondary: null, isBilingual: false);
+    }
+
+    // 1. 显式换行
+    if (text.contains('\n')) {
+      final parts = text
+          .split(RegExp(r'\r?\n'))
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      if (parts.length >= 2) {
+        final pair = _orderBilingualPair(parts[0], parts.sublist(1).join(' '));
+        if (pair != null) return pair;
+        return (
+          primary: parts[0],
+          secondary: parts.sublist(1).join(' '),
+          isBilingual: false,
+        );
+      }
+    }
+
+    // 2. 常见双语分隔符（" · "、" / "、" | "、" — "、" – "、全角空格、多空格、" - "）
+    for (final sep in const [
+      ' · ',
+      ' / ',
+      ' | ',
+      ' — ',
+      ' – ',
+      ' - ',
+      '　',
+    ]) {
+      final idx = text.indexOf(sep);
+      if (idx > 0 && idx + sep.length < text.length) {
+        final left = text.substring(0, idx);
+        final right = text.substring(idx + sep.length);
+        final pair = _orderBilingualPair(left, right);
+        if (pair != null) return pair;
+      }
+    }
+    final multiSpace = RegExp(r'\s{2,}').firstMatch(text);
+    if (multiSpace != null) {
+      final left = text.substring(0, multiSpace.start);
+      final right = text.substring(multiSpace.end);
+      final pair = _orderBilingualPair(left, right);
+      if (pair != null) return pair;
+    }
+
+    // 3. 括号双语：如 "我爱你 (I love you)" 或 "I love you（我爱你）"
+    final parenMatch = RegExp(r'^(.+?)\s*[\(（]([^()（）]+)[\)）]\s*$')
+        .firstMatch(text);
+    if (parenMatch != null) {
+      final outer = parenMatch.group(1) ?? '';
+      final inner = parenMatch.group(2) ?? '';
+      final pair = _orderBilingualPair(outer, inner);
+      if (pair != null) return pair;
+    }
+
+    // 4. 无分隔符的连续中英双语："English sentence 中文翻译" 或 "中文翻译 English sentence"
+    final enThenCn = RegExp(
+      r"^([A-Za-z0-9',.!?\-:\s]{6,}?)\s*([\u4e00-\u9fff].{1,})$",
+    ).firstMatch(text);
+    if (enThenCn != null) {
+      final pair = _orderBilingualPair(
+        enThenCn.group(1) ?? '',
+        enThenCn.group(2) ?? '',
+      );
+      if (pair != null && _countMatches(_latinRe, pair.secondary ?? '') >= 5) {
+        return pair;
+      }
+    }
+    final cnThenEn = RegExp(
+      r"^([\u4e00-\u9fff\u3000-\u303f\uff00-\uffef\s]{2,}?)\s*([A-Za-z][A-Za-z0-9',.!?\-:\s]{5,})$",
+    ).firstMatch(text);
+    if (cnThenEn != null) {
+      final pair = _orderBilingualPair(
+        cnThenEn.group(1) ?? '',
+        cnThenEn.group(2) ?? '',
+      );
+      if (pair != null && _countMatches(_latinRe, pair.secondary ?? '') >= 5) {
+        return pair;
+      }
+    }
+
+    // 5. 超长单语歌词均衡折成两行（优先在靠近中点的标点或空格处断开）
+    final totalW = _visualWidth(text);
+    if (totalW <= wrapVisualWidth) {
+      return (primary: text, secondary: null, isBilingual: false);
+    }
+    final targetW = totalW / 2.0;
+    int bestSplit = -1;
+    double bestScore = double.infinity;
+    final breakPunct = RegExp(r'[，。、；：！？,.;!?\s/·—–]');
+    int runningW = 0;
+    for (int i = 0; i < text.length; i++) {
+      final ch = text[i];
+      runningW += ch.runes.first > 0x7F ? 2 : 1;
+      if (i < 2 || i >= text.length - 2) continue;
+      if (breakPunct.hasMatch(ch)) {
+        final dist = (runningW - targetW).abs();
+        if (dist < bestScore) {
+          bestScore = dist;
+          bestSplit = i;
+        }
+      }
+    }
+    if (bestSplit != -1 && bestScore <= totalW * 0.28) {
+      final keepLeftPunct = text[bestSplit].trim().isNotEmpty &&
+          RegExp(r'[，。、；：！？,.;!?]').hasMatch(text[bestSplit]);
+      final p1 = text.substring(0, keepLeftPunct ? bestSplit + 1 : bestSplit).trim();
+      final p2 = text.substring(bestSplit + 1).trim();
+      if (p1.isNotEmpty && p2.isNotEmpty) {
+        return (primary: p1, secondary: p2, isBilingual: false);
+      }
+    }
+    // 纯中文无标点超长句按视觉宽度中点拆分
+    runningW = 0;
+    int midIdx = text.length ~/ 2;
+    for (int i = 0; i < text.length; i++) {
+      runningW += text[i].runes.first > 0x7F ? 2 : 1;
+      if (runningW >= targetW) {
+        midIdx = i + 1;
+        break;
+      }
+    }
+    midIdx = midIdx.clamp(1, text.length - 1);
+    return (
+      primary: text.substring(0, midIdx).trim(),
+      secondary: text.substring(midIdx).trim(),
+      isBilingual: false,
+    );
+  }
 }
 
 /// 音质枚举（对应本地无损分级与自定义音源 4 档标准）

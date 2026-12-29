@@ -288,6 +288,21 @@ class _SongListPageState extends State<SongListPage> {
                   hintText: '搜索歌名 / 歌手',
                   hintStyle: const TextStyle(color: Color(0xFF9EB1C4), fontSize: 13),
                   prefixIcon: const Icon(Icons.search_rounded, color: _inkSub, size: 20),
+                  suffixIcon: _query.isNotEmpty
+                      ? IconButton(
+                          key: const ValueKey('song_list_search_clear_btn'),
+                          tooltip: '清空搜索内容',
+                          icon: const Icon(
+                            Icons.cancel_rounded,
+                            color: Color(0xFF9EB1C4),
+                            size: 18,
+                          ),
+                          onPressed: () {
+                            _searchCtrl.clear();
+                            setState(() => _query = '');
+                          },
+                        )
+                      : null,
                   filled: true,
                   fillColor: Colors.white,
                   border: OutlineInputBorder(

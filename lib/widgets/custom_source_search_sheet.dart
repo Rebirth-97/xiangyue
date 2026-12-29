@@ -395,9 +395,7 @@ class _CustomSourceSearchSheetState extends State<CustomSourceSearchSheet> {
     final activeJs = widget.settings.customSources.where((s) => s.enabled).firstOrNull;
 
     return Theme(
-      data: ThemeData.light(useMaterial3: true).copyWith(
-        colorScheme: ColorScheme.fromSeed(seedColor: _accentGreen),
-      ),
+      data: buildLightSheetTheme(seedColor: _accentGreen),
       child: Container(
         height: sheetHeight,
         decoration: const BoxDecoration(
@@ -521,10 +519,12 @@ class _CustomSourceSearchSheetState extends State<CustomSourceSearchSheet> {
                       children: [
                         Expanded(
                           child: TextField(
+                            key: const ValueKey('custom_search_input'),
                             controller: _keywordCtrl,
                             autofocus: true,
                             textInputAction: TextInputAction.search,
                             style: const TextStyle(color: _inkPrimary, fontSize: 13.5),
+                            onChanged: (_) => setState(() {}),
                             onSubmitted: (_) => _doSearch(),
                             decoration: InputDecoration(
                               isDense: true,
@@ -532,6 +532,21 @@ class _CustomSourceSearchSheetState extends State<CustomSourceSearchSheet> {
                               hintStyle: const TextStyle(color: Color(0xFF9EB1C4), fontSize: 13),
                               prefixIcon:
                                   const Icon(Icons.search_rounded, color: _inkSecondary, size: 20),
+                              suffixIcon: _keywordCtrl.text.isNotEmpty
+                                  ? IconButton(
+                                      key: const ValueKey('custom_search_clear_btn'),
+                                      tooltip: '清空搜索内容',
+                                      icon: const Icon(
+                                        Icons.cancel_rounded,
+                                        color: Color(0xFF9EB1C4),
+                                        size: 18,
+                                      ),
+                                      onPressed: () {
+                                        _keywordCtrl.clear();
+                                        setState(() {});
+                                      },
+                                    )
+                                  : null,
                               filled: true,
                               fillColor: Colors.white,
                               border: OutlineInputBorder(
@@ -618,7 +633,7 @@ class _CustomSourceSearchSheetState extends State<CustomSourceSearchSheet> {
                               ),
                               const SizedBox(height: 10),
                               Text(
-                                _searching ? '正在检索全网曲目...' : '双击微笑设置按钮即可随时唤出搜索',
+                                _searching ? '正在检索全网曲目...' : '单击微笑按钮即可随时唤出搜索，双击进入设置',
                                 style: const TextStyle(
                                   color: _inkPrimary,
                                   fontSize: 14,

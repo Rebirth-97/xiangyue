@@ -9,6 +9,11 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+    <queries>
+        <package android:name="com.ss.android.ugc.aweme"/>
+        <package android:name="com.luna.music"/>
+    </queries>
     <application
         android:label="享乐"
         android:name="${applicationName}"
@@ -19,7 +24,8 @@
             android:exported="true"
             android:launchMode="singleTop"
             android:taskAffinity=""
-            android:resizeableActivity="true"
+            android:screenOrientation="portrait"
+            android:resizeableActivity="false"
             android:theme="@style/LaunchTheme"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
             android:hardwareAccelerated="true"
@@ -40,7 +46,8 @@
         <activity
             android:name=".PlatformLoginActivity"
             android:exported="false"
-            android:resizeableActivity="true"
+            android:screenOrientation="portrait"
+            android:resizeableActivity="false"
             android:theme="@android:style/Theme.Material.Light.NoActionBar"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
             android:hardwareAccelerated="true"
@@ -48,7 +55,8 @@
         <activity
             android:name=".QqCaptchaActivity"
             android:exported="false"
-            android:resizeableActivity="true"
+            android:screenOrientation="portrait"
+            android:resizeableActivity="false"
             android:theme="@android:style/Theme.Material.Light.NoActionBar"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
             android:hardwareAccelerated="true"
@@ -57,6 +65,39 @@
             android:name=".MediaPlaybackService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+        <receiver
+            android:name=".XiangYueCompactWidgetProvider"
+            android:exported="true"
+            android:label="享乐 · 紧凑播控条 (4×1)">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_compact_info" />
+        </receiver>
+        <receiver
+            android:name=".XiangYueMediumWidgetProvider"
+            android:exported="true"
+            android:label="享乐 · 流体歌词卡片 (4×2)">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_medium_info" />
+        </receiver>
+        <receiver
+            android:name=".XiangYueSquareWidgetProvider"
+            android:exported="true"
+            android:label="享乐 · 迷你唱片方块 (2×2)">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_square_info" />
+        </receiver>
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

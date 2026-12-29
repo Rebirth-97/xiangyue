@@ -126,20 +126,20 @@ class RealDownloadService {
       throw Exception('该曲目没有可下载的有效音源地址');
     }
 
-    // 勾选了同时下载歌词时，自动匹配并导出同名 .lrc 歌词文件（未播放过的歌曲也会即时在线拉取歌词）
+    // 勾选了同时下载歌词时，自动匹配并导出同名 .lrc 歌词文件（未播放过的歌曲也会即时跨内置音源拉取歌词）
     final shouldDownloadLyrics = overrideDownloadLyrics ?? settings.download.embedCoverAndLyrics;
     if (shouldDownloadLyrics) {
       List<LyricLine> lyricsToSave = song.lyrics;
-      if (lyricsToSave.length < 4) {
+      if (!LyricsAdaptService.hasRealTimedLyrics(lyricsToSave)) {
         final fetched = await LyricsAdaptService.fetchLyricsForSong(
           song: song,
           config: settings.lyrics,
         );
-        if (fetched != null && fetched.length >= 4) {
+        if (fetched != null && LyricsAdaptService.hasRealTimedLyrics(fetched)) {
           lyricsToSave = fetched;
         }
       }
-      if (lyricsToSave.length >= 4) {
+      if (LyricsAdaptService.hasRealTimedLyrics(lyricsToSave)) {
         final lrcBuf = StringBuffer();
         for (final l in lyricsToSave) {
           final m = (l.timestamp.inMinutes).toString().padLeft(2, '0');
