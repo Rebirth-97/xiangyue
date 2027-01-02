@@ -6,11 +6,16 @@ import android.app.ActivityManager
 import android.content.Intent
 import android.net.Uri
 import android.annotation.SuppressLint
+import android.content.ComponentName
 import android.content.ContentUris
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.pm.ShortcutInfo
+import android.content.pm.ShortcutManager
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.drawable.Icon
 import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.os.Build
@@ -42,7 +47,19 @@ class MainActivity : FlutterActivity() {
     private val localMediaChannelName = "com.xiangyue.music/local_media"
     private val mediaNotificationChannelName = "com.xiangyue.music/media_notification"
     private val audioFxChannelName = "com.xiangyue.music/audio_fx"
+    private val songRecognitionChannelName = "com.xiangyue.music/song_recognition"
+    private val silenceTrimChannelName = "com.xiangyue.music/silence_trim"
+    private val usbDacChannelName = "com.xiangyue.music/usb_dac"
     private val audioFxManager = AudioFxManager()
+    private val nativeDspEngine = NativeDspEngine()
+    private val silenceTrimEngine = SilenceTrimEngine()
+    private val rootAudioTuner = RootAudioTuner()
+    private val usbDacOutputManagerLazy = lazy { UsbDacOutputManager(applicationContext, mainHandler) }
+    private val usbDacOutputManager: UsbDacOutputManager by usbDacOutputManagerLazy
+    private lateinit var usbDacChannel: MethodChannel
+    private val audioFxThread = android.os.HandlerThread("XiangYueAudioFxCtrl").apply { start() }
+    private val audioFxHandler by lazy { Handler(audioFxThread.looper) }
+    private val pendingApplyConfigSeq = java.util.concurrent.atomic.AtomicInteger(0)
     private val reqCodeAudioPerm = 20261
     private val reqCodeExportBackup = 20262
     private val reqCodeImportBackup = 20263
@@ -51,6 +68,10 @@ class MainActivity : FlutterActivity() {
     private val reqCodeQqCaptcha = 20266
     private val reqCodeImportLocalJs = 20267
     private val reqCodePickVisualAsset = 20268
+    private val reqCodePickAudioFxFile = 20269
+    private val reqCodeExportAudioFxFile = 20270
+    private val reqCodeMicPerm = 20271
+    private val reqCodeMediaProjection = 20272
     private var pendingBackupExportContent: String? = null
     private var pendingBackupExportResult: MethodChannel.Result? = null
     private var pendingBackupImportResult: MethodChannel.Result? = null
@@ -59,6 +80,15 @@ class MainActivity : FlutterActivity() {
     private var pendingLocalJsImportResult: MethodChannel.Result? = null
     private var pendingVisualAssetResult: MethodChannel.Result? = null
     private var pendingVisualAssetKind: String = "image"
+    private var pendingAudioFxPickResult: MethodChannel.Result? = null
+    private var pendingAudioFxExportResult: MethodChannel.Result? = null
+    private var pendingAudioFxExportContent: String? = null
+    private var pendingMicPermResult: MethodChannel.Result? = null
+    private var pendingProjectionResult: MethodChannel.Result? = null
+    private var pendingProjectionAutoStart: Boolean = false
+    private var pendingProjectionShowFloating: Boolean = false
+    private var pendingOverlayProjectionAfterMic: Boolean = false
+    private lateinit var songRecognitionChannel: MethodChannel
     @Volatile
     private var qishuiLoginGeneration: Int = 0
     @Volatile
@@ -82,12 +112,91 @@ class MainActivity : FlutterActivity() {
     }
     private val pendingScripts = ConcurrentHashMap<String, String>()
     private val pendingHttpBodies = ConcurrentHashMap<String, String>()
-    private val queuedJsCalls = mutableListOf<String>()
+    private val queuedWebViewActions = mutableListOf<Runnable>()
     private val pendingPermCallbacks = mutableListOf<(Boolean) -> Unit>()
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         super.onCreate(savedInstanceState)
+        enableHighRefreshRate()
+        // 注册享乐 Audio Engine V2.0 实时 C++20 PCM AudioProcessor（禁用系统 12 声道空间化劫持）
+        com.ryanheise.just_audio.JustAudioPcmHook.setDisableSpatialization(true)
+        com.ryanheise.just_audio.JustAudioPcmHook.setProcessorFactory {
+            if (nativeDspEngine.isReady()) {
+                XiangYueAudioProcessor(nativeDspEngine, silenceTrimEngine)
+            } else {
+                null
+            }
+        }
+        usbDacOutputManager.init()
+        handleOverlayProjectionIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleOverlayProjectionIntent(intent)
+    }
+
+    private fun handleOverlayProjectionIntent(intent: Intent?) {
+        if (intent?.action != SongRecognitionService.ACTION_REQUEST_PROJECTION_FROM_OVERLAY) return
+        intent.action = null
+        val autoStart = intent.getBooleanExtra(SongRecognitionService.EXTRA_AUTO_START, true)
+        val showFloating = intent.getBooleanExtra(SongRecognitionService.EXTRA_SHOW_FLOATING, true)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            pendingOverlayProjectionAfterMic = true
+            pendingProjectionAutoStart = autoStart
+            pendingProjectionShowFloating = showFloating
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), reqCodeMicPerm)
+            return
+        }
+        launchScreenCaptureForSongRec(autoStart = autoStart, showFloating = showFloating)
+    }
+
+    private fun launchScreenCaptureForSongRec(autoStart: Boolean, showFloating: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        pendingProjectionAutoStart = autoStart
+        pendingProjectionShowFloating = showFloating
+        try {
+            val mpm = getSystemService(android.content.Context.MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
+            startActivityForResult(mpm.createScreenCaptureIntent(), reqCodeMediaProjection)
+        } catch (_: Throwable) {
+            pendingProjectionResult?.success(false)
+            pendingProjectionResult = null
+        }
+    }
+
+    /**
+     * 主动向系统申请同分辨率下的最高刷新率（如 120Hz），避免 HyperOS/MIUI 默认锁 60Hz 导致侧滑滚动发涩
+     */
+    private fun enableHighRefreshRate() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        try {
+            val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay
+            } ?: return
+            val currentMode = disp.mode
+            val bestMode = disp.supportedModes
+                .filter {
+                    it.physicalWidth == currentMode.physicalWidth &&
+                        it.physicalHeight == currentMode.physicalHeight
+                }
+                .maxByOrNull { it.refreshRate }
+                ?: disp.supportedModes.maxByOrNull { it.refreshRate }
+                ?: return
+            val lp = window.attributes
+            if (lp.preferredDisplayModeId != bestMode.modeId ||
+                lp.preferredRefreshRate != bestMode.refreshRate
+            ) {
+                lp.preferredDisplayModeId = bestMode.modeId
+                lp.preferredRefreshRate = bestMode.refreshRate
+                window.attributes = lp
+            }
+        } catch (_: Throwable) {}
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -97,19 +206,211 @@ class MainActivity : FlutterActivity() {
                 when (call.method) {
                     "attachSession" -> {
                         val sid = call.argument<Int>("sessionId") ?: 0
-                        result.success(audioFxManager.attachSession(sid))
+                        audioFxHandler.post {
+                            val res = audioFxManager.attachSession(sid, applicationContext)
+                            mainHandler.post { result.success(res) }
+                        }
                     }
                     "applyConfig" -> {
                         val json = call.argument<String>("configJson") ?: "{}"
-                        result.success(audioFxManager.applyConfig(json))
+                        val seq = pendingApplyConfigSeq.incrementAndGet()
+                        audioFxHandler.post {
+                            if (seq != pendingApplyConfigSeq.get()) {
+                                mainHandler.post {
+                                    result.success(
+                                        mapOf(
+                                            "ok" to true,
+                                            "coalesced" to true,
+                                            "sessionAttached" to (audioFxManager.getCurrentSessionId() > 0),
+                                            "engineReady" to true
+                                        )
+                                    )
+                                }
+                                return@post
+                            }
+                            val nativeUpdated = nativeDspEngine.updateConfigFromJson(json)
+                            val res = if (nativeUpdated && nativeDspEngine.isPcmHooked()) {
+                                // C++20 AudioProcessor 已实时接管 PCM 流：仅保留 Virtualizer/PresetReverb 空间辅助，硬旁路系统 DynamicsProcessing 避免双重 EQ
+                                audioFxManager.applySpatialAuxOnly(json, applicationContext)
+                                nativeDspEngine.buildEngineStatusMap(audioFxManager.getCurrentSessionId())
+                            } else {
+                                audioFxManager.applyConfig(json, applicationContext)
+                            }
+                            mainHandler.post { result.success(res) }
+                        }
                     }
                     "release" -> {
-                        audioFxManager.release()
-                        result.success(true)
+                        audioFxHandler.post {
+                            audioFxManager.release()
+                            mainHandler.post { result.success(true) }
+                        }
+                    }
+                    "getHardwareCapabilities" -> {
+                        audioFxHandler.post {
+                            val caps = audioFxManager.queryHardwareCapabilities(applicationContext).toMutableMap()
+                            caps["nativeDspReady"] = nativeDspEngine.isReady()
+                            caps["nativeIrLoaded"] = nativeDspEngine.isIrLoaded()
+                            mainHandler.post { result.success(caps) }
+                        }
+                    }
+                    "getNativeDspStatus" -> {
+                        audioFxHandler.post {
+                            val st = nativeDspEngine.getStatusMap()
+                            mainHandler.post { result.success(st) }
+                        }
+                    }
+                    "setNativeMetersEnabled" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: false
+                        audioFxHandler.post {
+                            nativeDspEngine.setMetersEnabled(enabled)
+                            mainHandler.post { result.success(true) }
+                        }
+                    }
+                    "loadNativeIrKernel" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        val wetMix = (call.argument<Double>("wetMix") ?: 0.55).toFloat()
+                        audioFxHandler.post {
+                            val res = nativeDspEngine.loadImpulseResponseFile(path, wetMix)
+                            mainHandler.post { result.success(res) }
+                        }
+                    }
+                    "clearNativeIrKernel" -> {
+                        audioFxHandler.post {
+                            nativeDspEngine.clearImpulseResponse()
+                            mainHandler.post { result.success(true) }
+                        }
+                    }
+                    "probeRootAudioState" -> {
+                        val sid = audioFxManager.getCurrentSessionId()
+                        Thread {
+                            val state = rootAudioTuner.probeState(applicationContext, sid)
+                            mainHandler.post { result.success(state) }
+                        }.start()
+                    }
+                    "executeRootAudioAction" -> {
+                        val action = call.argument<String>("action") ?: ""
+                        Thread {
+                            val res = rootAudioTuner.executeAction(applicationContext, action)
+                            mainHandler.post { result.success(res) }
+                        }.start()
                     }
                     else -> result.notImplemented()
                 }
             }
+        songRecognitionChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, songRecognitionChannelName)
+        SongRecognitionService.onEvent = { payload ->
+            mainHandler.post {
+                try { songRecognitionChannel.invokeMethod("onRecognitionEvent", payload) } catch (_: Throwable) {}
+            }
+        }
+        SongRecognitionService.onPlayRecognizedSong = { payload ->
+            mainHandler.post {
+                try { songRecognitionChannel.invokeMethod("onRecognizedPlayAction", payload) } catch (_: Throwable) {}
+            }
+        }
+        songRecognitionChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "checkPermissions" -> {
+                    val hasMic = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                    val hasOverlay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        android.provider.Settings.canDrawOverlays(this)
+                    } else true
+                    result.success(
+                        mapOf(
+                            "hasRecordAudio" to hasMic,
+                            "hasOverlay" to hasOverlay,
+                            "hasMediaProjection" to SongRecognitionService.hasActiveProjection,
+                            "supportsInternalCapture" to (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q),
+                            "floatingVisible" to SongRecognitionService.isFloatingVisible,
+                            "isRecognizing" to SongRecognitionService.isRecognizingNow,
+                            "mode" to SongRecognitionService.currentMode
+                        )
+                    )
+                }
+                "requestMicPermission" -> {
+                    if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                        result.success(true)
+                    } else {
+                        pendingMicPermResult?.success(false)
+                        pendingMicPermResult = result
+                        requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), reqCodeMicPerm)
+                    }
+                }
+                "requestOverlayPermission" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !android.provider.Settings.canDrawOverlays(this)) {
+                        try {
+                            val intent = Intent(
+                                android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:$packageName")
+                            )
+                            startActivity(intent)
+                        } catch (_: Throwable) {}
+                        result.success(false)
+                    } else {
+                        result.success(true)
+                    }
+                }
+                "requestInternalCapturePermission" -> {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                        result.success(false)
+                    } else {
+                        pendingProjectionAutoStart = call.argument<Boolean>("autoStart") ?: false
+                        pendingProjectionShowFloating = call.argument<Boolean>("showFloating") ?: false
+                        pendingProjectionResult?.success(false)
+                        pendingProjectionResult = result
+                        try {
+                            val mpm = getSystemService(android.content.Context.MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
+                            startActivityForResult(mpm.createScreenCaptureIntent(), reqCodeMediaProjection)
+                        } catch (_: Throwable) {
+                            pendingProjectionResult = null
+                            result.success(false)
+                        }
+                    }
+                }
+                "startRecognition" -> {
+                    val mode = call.argument<String>("mode") ?: "mic"
+                    val svcIntent = Intent(this, SongRecognitionService::class.java).apply {
+                        action = SongRecognitionService.ACTION_START_RECOGNITION
+                        putExtra(SongRecognitionService.EXTRA_MODE, mode)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        startForegroundService(svcIntent)
+                    } else {
+                        startService(svcIntent)
+                    }
+                    result.success(true)
+                }
+                "stopRecognition" -> {
+                    val svcIntent = Intent(this, SongRecognitionService::class.java).apply {
+                        action = SongRecognitionService.ACTION_STOP_RECOGNITION
+                    }
+                    startService(svcIntent)
+                    result.success(true)
+                }
+                "showFloatingRecognizer" -> {
+                    val mode = call.argument<String>("mode") ?: "internal"
+                    val svcIntent = Intent(this, SongRecognitionService::class.java).apply {
+                        action = SongRecognitionService.ACTION_SHOW_FLOATING
+                        putExtra(SongRecognitionService.EXTRA_MODE, mode)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        startForegroundService(svcIntent)
+                    } else {
+                        startService(svcIntent)
+                    }
+                    result.success(true)
+                }
+                "hideFloatingRecognizer" -> {
+                    val svcIntent = Intent(this, SongRecognitionService::class.java).apply {
+                        action = SongRecognitionService.ACTION_HIDE_FLOATING
+                    }
+                    startService(svcIntent)
+                    result.success(true)
+                }
+                else -> result.notImplemented()
+            }
+        }
+
         methodChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
         methodChannel.setMethodCallHandler { call, result ->
             when (call.method) {
@@ -146,6 +447,76 @@ class MainActivity : FlutterActivity() {
                         jsWebView?.evaluateJavascript("window.__xiangyueHttpDone($safeHttpId);", null)
                     }
                     result.success(true)
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, silenceTrimChannelName)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "configure" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: false
+                        val thresholdDb = call.argument<Int>("thresholdDb") ?: -45
+                        silenceTrimEngine.configure(enabled, thresholdDb)
+                        result.success(true)
+                    }
+                    "resetTrack" -> {
+                        val token = call.argument<String>("trackToken") ?: ""
+                        silenceTrimEngine.resetForTrack(token)
+                        result.success(true)
+                    }
+                    "getRealtimeState" -> {
+                        result.success(silenceTrimEngine.getRealtimeStateJson())
+                    }
+                    "scanFileSilence" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        val thresholdDb = call.argument<Int>("thresholdDb") ?: -45
+                        Thread {
+                            val json = silenceTrimEngine.scanFileSilenceJson(path, thresholdDb)
+                            mainHandler.post { result.success(json) }
+                        }.start()
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
+        usbDacChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, usbDacChannelName)
+        usbDacOutputManager.onStateChanged = { payload ->
+            mainHandler.post {
+                try { usbDacChannel.invokeMethod("onUsbDacStateChanged", payload) } catch (_: Throwable) {}
+            }
+        }
+        usbDacOutputManager.init()
+        usbDacChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getState" -> {
+                    result.success(usbDacOutputManager.getState())
+                }
+                "rescan" -> {
+                    result.success(usbDacOutputManager.rescan())
+                }
+                "configure" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: true
+                    val bypassDsp = call.argument<Boolean>("bypassDsp") ?: true
+                    val sampleRateMode = call.argument<String>("sampleRateMode") ?: "adaptive"
+                    val preferredDeviceId = call.argument<String>("preferredDeviceId")
+                    result.success(
+                        usbDacOutputManager.configure(
+                            enabled = enabled,
+                            bypassDsp = bypassDsp,
+                            sampleRateMode = sampleRateMode,
+                            preferredDeviceId = preferredDeviceId
+                        )
+                    )
+                }
+                "selectDevice" -> {
+                    val deviceId = call.argument<String>("deviceId")
+                    result.success(usbDacOutputManager.selectDevice(deviceId))
+                }
+                "requestUsbPermission" -> {
+                    val usbDeviceId = call.argument<Int>("usbDeviceId")
+                    result.success(usbDacOutputManager.requestUsbPermission(usbDeviceId))
                 }
                 else -> result.notImplemented()
             }
@@ -271,6 +642,59 @@ class MainActivity : FlutterActivity() {
                 "moveTaskToBack" -> {
                     val moved = runCatching { moveTaskToBack(true) }.getOrDefault(false)
                     result.success(moved)
+                }
+                "setAppLauncherIcon" -> {
+                    val presetId = call.argument<String>("presetId") ?: "default"
+                    result.success(setAppLauncherIconInternal(presetId))
+                }
+                "pinCustomAppIconShortcut" -> {
+                    val imagePath = call.argument<String>("imagePath") ?: ""
+                    val label = call.argument<String>("label") ?: "享乐"
+                    result.success(pinCustomAppIconShortcutInternal(imagePath, label))
+                }
+                "openAppPermissionSettings" -> {
+                    result.success(openAppPermissionSettingsInternal())
+                }
+                "pickAudioFxFile" -> {
+                    pendingAudioFxPickResult?.success(
+                        JSONObject().put("ok", false).put("error", "已有正在进行的效果文件选择操作").toString()
+                    )
+                    pendingAudioFxPickResult = result
+                    try {
+                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                        }
+                        startActivityForResult(intent, reqCodePickAudioFxFile)
+                    } catch (e: Exception) {
+                        pendingAudioFxPickResult = null
+                        result.success(
+                            JSONObject().put("ok", false).put("error", e.message ?: "无法打开系统文件选择器").toString()
+                        )
+                    }
+                }
+                "exportAudioFxFile" -> {
+                    val fileName = call.argument<String>("fileName") ?: "XiangYue_Preset.xyfx"
+                    val content = call.argument<String>("content") ?: ""
+                    pendingAudioFxExportResult?.success(
+                        JSONObject().put("ok", false).put("error", "已有正在进行的效果文件导出操作").toString()
+                    )
+                    pendingAudioFxExportContent = content
+                    pendingAudioFxExportResult = result
+                    try {
+                        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "application/octet-stream"
+                            putExtra(Intent.EXTRA_TITLE, fileName)
+                        }
+                        startActivityForResult(intent, reqCodeExportAudioFxFile)
+                    } catch (e: Exception) {
+                        pendingAudioFxExportResult = null
+                        pendingAudioFxExportContent = null
+                        result.success(
+                            JSONObject().put("ok", false).put("error", e.message ?: "无法打开系统文件保存器").toString()
+                        )
+                    }
                 }
                 "pickLocalVisualAsset" -> {
                     val kind = call.argument<String>("kind") ?: "image"
@@ -430,15 +854,37 @@ class MainActivity : FlutterActivity() {
                     val code = call.argument<String>("code") ?: ""
                     qishuiWebAuthManager.loginWithSms(phone, code, result)
                 }
+                "createQishuiPcQrCode" -> {
+                    qishuiWebAuthManager.createPcQrCode(result)
+                }
+                "checkQishuiPcQrCode" -> {
+                    val token = call.argument<String>("token") ?: ""
+                    qishuiWebAuthManager.checkPcQrCode(token, result)
+                }
                 "isQishuiWebSession" -> {
                     val cookie = call.argument<String>("cookie") ?: ""
                     val userId = call.argument<String>("userId") ?: ""
                     result.success(qishuiWebAuthManager.isWebSession(cookie, userId))
                 }
+                "saveQishuiWebSession" -> {
+                    val cookie = call.argument<String>("cookie") ?: ""
+                    val userId = call.argument<String>("userId") ?: ""
+                    val nickname = call.argument<String>("nickname") ?: ""
+                    qishuiWebAuthManager.saveWebSession(cookie, userId, nickname)
+                    result.success(JSONObject().put("ok", true).toString())
+                }
                 "getQishuiLunaInstallId" -> {
                     Thread {
                         val iid = qishuiWebAuthManager.ensureLunaInstallId()
                         mainHandler.post { result.success(iid) }
+                    }.start()
+                }
+                "getQishuiLunaDeviceIds" -> {
+                    Thread {
+                        val iid = qishuiWebAuthManager.ensureLunaInstallId()
+                        val did = qishuiWebAuthManager.ensureLunaDeviceId()
+                        val out = JSONObject().put("installId", iid).put("deviceId", did).toString()
+                        mainHandler.post { result.success(out) }
                     }.start()
                 }
                 "readQishuiLocalLibrary" -> {
@@ -686,6 +1132,33 @@ class MainActivity : FlutterActivity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == reqCodeMediaProjection) {
+            val res = pendingProjectionResult
+            val autoStart = pendingProjectionAutoStart
+            val showFloating = pendingProjectionShowFloating
+            pendingProjectionResult = null
+            pendingProjectionAutoStart = false
+            pendingProjectionShowFloating = false
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                val svcIntent = Intent(this, SongRecognitionService::class.java).apply {
+                    action = SongRecognitionService.ACTION_INIT_PROJECTION
+                    putExtra(SongRecognitionService.EXTRA_RESULT_CODE, resultCode)
+                    putExtra(SongRecognitionService.EXTRA_RESULT_DATA, data)
+                    putExtra(SongRecognitionService.EXTRA_MODE, "internal")
+                    putExtra(SongRecognitionService.EXTRA_AUTO_START, autoStart)
+                    putExtra(SongRecognitionService.EXTRA_SHOW_FLOATING, showFloating)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(svcIntent)
+                } else {
+                    startService(svcIntent)
+                }
+                res?.success(true)
+            } else {
+                res?.success(false)
+            }
+            return
+        }
         if (requestCode == reqCodeExportBackup) {
             val res = pendingBackupExportResult
             val body = pendingBackupExportContent ?: ""
@@ -822,6 +1295,86 @@ class MainActivity : FlutterActivity() {
             } else {
                 res?.success(JSONObject().put("ok", false).put("cancelled", true).toString())
             }
+        } else if (requestCode == reqCodePickAudioFxFile) {
+            val res = pendingAudioFxPickResult
+            pendingAudioFxPickResult = null
+            val uri = data?.data
+            if (resultCode == Activity.RESULT_OK && uri != null) {
+                Thread {
+                    val payload = try {
+                        var displayName = "effect_preset.txt"
+                        contentResolver.query(
+                            uri,
+                            arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                            null,
+                            null,
+                            null
+                        )?.use { cursor ->
+                            if (cursor.moveToFirst()) {
+                                val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                                if (idx >= 0) {
+                                    val n = cursor.getString(idx)?.trim()
+                                    if (!n.isNullOrEmpty()) displayName = n
+                                }
+                            }
+                        }
+                        val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: ByteArray(0)
+                        if (bytes.isEmpty()) {
+                            JSONObject().put("ok", false).put("error", "所选效果文件为空").toString()
+                        } else if (bytes.size > 6 * 1024 * 1024) {
+                            JSONObject().put("ok", false).put("error", "效果文件过大（上限 6MB）").toString()
+                        } else {
+                            val lower = displayName.lowercase()
+                            val isBinary = lower.endsWith(".irs") || lower.endsWith(".wav")
+                            var savedPath = ""
+                            if (isBinary) {
+                                val outDir = File(filesDir, "audio_fx_kernels")
+                                if (!outDir.exists()) outDir.mkdirs()
+                                val safeName = displayName.replace(Regex("[^A-Za-z0-9\\u4e00-\\u9fa5._-]"), "_").take(64)
+                                val outFile = File(outDir, "${System.currentTimeMillis()}_$safeName")
+                                outFile.writeBytes(bytes)
+                                savedPath = outFile.absolutePath.replace('\\', '/')
+                            }
+                            val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                            JSONObject()
+                                .put("ok", true)
+                                .put("fileName", displayName)
+                                .put("isBinary", isBinary)
+                                .put("sizeBytes", bytes.size)
+                                .put("savedPath", savedPath)
+                                .put("base64", b64)
+                                .toString()
+                        }
+                    } catch (e: Exception) {
+                        JSONObject().put("ok", false).put("error", e.message ?: "读取效果文件失败").toString()
+                    }
+                    mainHandler.post { res?.success(payload) }
+                }.start()
+            } else {
+                res?.success(JSONObject().put("ok", false).put("cancelled", true).toString())
+            }
+        } else if (requestCode == reqCodeExportAudioFxFile) {
+            val res = pendingAudioFxExportResult
+            val content = pendingAudioFxExportContent ?: ""
+            pendingAudioFxExportResult = null
+            pendingAudioFxExportContent = null
+            val uri = data?.data
+            if (resultCode == Activity.RESULT_OK && uri != null) {
+                Thread {
+                    val payload = try {
+                        contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(content.toByteArray(Charsets.UTF_8))
+                            out.flush()
+                        }
+                        JSONObject().put("ok", true).put("uri", uri.toString()).toString()
+                    } catch (e: Exception) {
+                        JSONObject().put("ok", false).put("error", e.message ?: "导出效果文件失败").toString()
+                    }
+                    mainHandler.post { res?.success(payload) }
+                }.start()
+            } else {
+                res?.success(JSONObject().put("ok", false).put("cancelled", true).toString())
+            }
         } else if (requestCode == reqCodePlatformLogin) {
             val res = pendingPlatformLoginResult
             pendingPlatformLoginResult = null
@@ -869,6 +1422,20 @@ class MainActivity : FlutterActivity() {
             pendingPermCallbacks.clear()
             for (cb in cbs) {
                 cb(granted)
+            }
+        } else if (requestCode == reqCodeMicPerm) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            val res = pendingMicPermResult
+            pendingMicPermResult = null
+            res?.success(granted)
+            if (pendingOverlayProjectionAfterMic) {
+                pendingOverlayProjectionAfterMic = false
+                if (granted) {
+                    launchScreenCaptureForSongRec(
+                        autoStart = pendingProjectionAutoStart,
+                        showFloating = pendingProjectionShowFloating
+                    )
+                }
             }
         } else if (requestCode == reqCodeInitialPerms) {
             val audioOk = hasAudioPermission()
@@ -984,6 +1551,8 @@ class MainActivity : FlutterActivity() {
 
         val tracks = JSONArray()
         val seenPaths = HashSet<String>()
+        val maxTracks = 50000
+        val deepProbeLimit = 600
 
         // 2. 通过 MediaStore.Audio.Media 查询全部音频（Android 11-16 商业级标准方案）
         val projection = mutableListOf(
@@ -1023,7 +1592,7 @@ class MainActivity : FlutterActivity() {
                     cursor.getColumnIndex(MediaStore.Audio.Media.BITRATE)
                 } else -1
 
-                while (cursor.moveToNext() && tracks.length() < 800) {
+                while (cursor.moveToNext() && tracks.length() < maxTracks) {
                     val dataPath = if (dataCol >= 0) cursor.getString(dataCol) ?: "" else ""
                     if (dataPath.isEmpty()) continue
                     val normData = dataPath.replace('\\', '/')
@@ -1062,47 +1631,54 @@ class MainActivity : FlutterActivity() {
                     var bitsPerSample = 0
                     var coverPath: String? = null
 
-                    val retriever = MediaMetadataRetriever()
-                    try {
-                        if (contentUri != null) {
-                            retriever.setDataSource(applicationContext, contentUri)
-                        } else {
-                            retriever.setDataSource(normData)
+                    val needDeepProbe =
+                        tracks.length() < deepProbeLimit ||
+                            durationMs <= 0L ||
+                            title.isBlank() ||
+                            title.equals("<unknown>", true)
+                    if (needDeepProbe) {
+                        val retriever = MediaMetadataRetriever()
+                        try {
+                            if (contentUri != null) {
+                                retriever.setDataSource(applicationContext, contentUri)
+                            } else {
+                                retriever.setDataSource(normData)
+                            }
+                            if (durationMs <= 0L) {
+                                durationMs = retriever.extractMetadata(
+                                    MediaMetadataRetriever.METADATA_KEY_DURATION
+                                )?.toLongOrNull() ?: 0L
+                            }
+                            if (bitrate <= 0) {
+                                bitrate = retriever.extractMetadata(
+                                    MediaMetadataRetriever.METADATA_KEY_BITRATE
+                                )?.toIntOrNull() ?: 0
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                sampleRate = retriever.extractMetadata(
+                                    MediaMetadataRetriever.METADATA_KEY_SAMPLERATE
+                                )?.toIntOrNull() ?: 0
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                bitsPerSample = retriever.extractMetadata(
+                                    MediaMetadataRetriever.METADATA_KEY_BITS_PER_SAMPLE
+                                )?.toIntOrNull() ?: 0
+                            }
+                            if (title.isBlank() || title.equals("<unknown>", true)) {
+                                title = retriever.extractMetadata(
+                                    MediaMetadataRetriever.METADATA_KEY_TITLE
+                                ) ?: ""
+                            }
+                            if (artist.isBlank() || artist.equals("<unknown>", true)) {
+                                artist = retriever.extractMetadata(
+                                    MediaMetadataRetriever.METADATA_KEY_ARTIST
+                                ) ?: ""
+                            }
+                            coverPath = extractAndCacheCover(retriever, albumId, normData)
+                        } catch (_: Throwable) {
+                        } finally {
+                            try { retriever.release() } catch (_: Throwable) {}
                         }
-                        if (durationMs <= 0L) {
-                            durationMs = retriever.extractMetadata(
-                                MediaMetadataRetriever.METADATA_KEY_DURATION
-                            )?.toLongOrNull() ?: 0L
-                        }
-                        if (bitrate <= 0) {
-                            bitrate = retriever.extractMetadata(
-                                MediaMetadataRetriever.METADATA_KEY_BITRATE
-                            )?.toIntOrNull() ?: 0
-                        }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                            sampleRate = retriever.extractMetadata(
-                                MediaMetadataRetriever.METADATA_KEY_SAMPLERATE
-                            )?.toIntOrNull() ?: 0
-                        }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                            bitsPerSample = retriever.extractMetadata(
-                                MediaMetadataRetriever.METADATA_KEY_BITS_PER_SAMPLE
-                            )?.toIntOrNull() ?: 0
-                        }
-                        if (title.isBlank() || title.equals("<unknown>", true)) {
-                            title = retriever.extractMetadata(
-                                MediaMetadataRetriever.METADATA_KEY_TITLE
-                            ) ?: ""
-                        }
-                        if (artist.isBlank() || artist.equals("<unknown>", true)) {
-                            artist = retriever.extractMetadata(
-                                MediaMetadataRetriever.METADATA_KEY_ARTIST
-                            ) ?: ""
-                        }
-                        coverPath = extractAndCacheCover(retriever, albumId, normData)
-                    } catch (_: Throwable) {
-                    } finally {
-                        try { retriever.release() } catch (_: Throwable) {}
                     }
 
                     val item = JSONObject()
@@ -1131,7 +1707,7 @@ class MainActivity : FlutterActivity() {
             if (rootDir.exists() && rootDir.isDirectory) {
                 val seq = if (recursive) rootDir.walkTopDown().maxDepth(5) else rootDir.walkTopDown().maxDepth(1)
                 for (f in seq) {
-                    if (tracks.length() >= 800) break
+                    if (tracks.length() >= maxTracks) break
                     if (!f.isFile || !isSupportedAudioFile(f.name)) continue
                     val normData = f.absolutePath.replace('\\', '/')
                     if (!seenPaths.add(normData.lowercase())) continue
@@ -1143,31 +1719,33 @@ class MainActivity : FlutterActivity() {
                     var title = ""
                     var artist = ""
                     var coverPath: String? = null
-                    val retriever = MediaMetadataRetriever()
-                    try {
-                        retriever.setDataSource(normData)
-                        durationMs = retriever.extractMetadata(
-                            MediaMetadataRetriever.METADATA_KEY_DURATION
-                        )?.toLongOrNull() ?: 0L
-                        bitrate = retriever.extractMetadata(
-                            MediaMetadataRetriever.METADATA_KEY_BITRATE
-                        )?.toIntOrNull() ?: 0
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                            sampleRate = retriever.extractMetadata(
-                                MediaMetadataRetriever.METADATA_KEY_SAMPLERATE
+                    if (tracks.length() < deepProbeLimit) {
+                        val retriever = MediaMetadataRetriever()
+                        try {
+                            retriever.setDataSource(normData)
+                            durationMs = retriever.extractMetadata(
+                                MediaMetadataRetriever.METADATA_KEY_DURATION
+                            )?.toLongOrNull() ?: 0L
+                            bitrate = retriever.extractMetadata(
+                                MediaMetadataRetriever.METADATA_KEY_BITRATE
                             )?.toIntOrNull() ?: 0
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                sampleRate = retriever.extractMetadata(
+                                    MediaMetadataRetriever.METADATA_KEY_SAMPLERATE
+                                )?.toIntOrNull() ?: 0
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                bitsPerSample = retriever.extractMetadata(
+                                    MediaMetadataRetriever.METADATA_KEY_BITS_PER_SAMPLE
+                                )?.toIntOrNull() ?: 0
+                            }
+                            title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE) ?: ""
+                            artist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST) ?: ""
+                            coverPath = extractAndCacheCover(retriever, -1L, normData)
+                        } catch (_: Throwable) {
+                        } finally {
+                            try { retriever.release() } catch (_: Throwable) {}
                         }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                            bitsPerSample = retriever.extractMetadata(
-                                MediaMetadataRetriever.METADATA_KEY_BITS_PER_SAMPLE
-                            )?.toIntOrNull() ?: 0
-                        }
-                        title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE) ?: ""
-                        artist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST) ?: ""
-                        coverPath = extractAndCacheCover(retriever, -1L, normData)
-                    } catch (_: Throwable) {
-                    } finally {
-                        try { retriever.release() } catch (_: Throwable) {}
                     }
                     if (ignoreShort && durationMs in 1..4999) continue
 
@@ -1273,8 +1851,7 @@ class MainActivity : FlutterActivity() {
                 onReady()
                 return@post
             }
-            queuedJsCalls.add("")
-            val action = Runnable { onReady() }
+            queuedWebViewActions.add(Runnable { onReady() })
             if (jsWebView == null) {
                 val wv = WebView(applicationContext)
                 wv.settings.javaScriptEnabled = true
@@ -1283,13 +1860,15 @@ class MainActivity : FlutterActivity() {
                 wv.webViewClient = object : WebViewClient() {
                     override fun onPageFinished(view: WebView?, url: String?) {
                         webViewReady = true
-                        action.run()
+                        val actions = queuedWebViewActions.toList()
+                        queuedWebViewActions.clear()
+                        for (act in actions) {
+                            runCatching { act.run() }
+                        }
                     }
                 }
                 jsWebView = wv
                 wv.loadDataWithBaseURL("https://xiangyue.local/", bootstrapHtml(), "text/html", "UTF-8", null)
-            } else {
-                mainHandler.postDelayed(action, 150)
             }
         }
     }
@@ -1316,6 +1895,7 @@ class MainActivity : FlutterActivity() {
     override fun onResume() {
         super.onResume()
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        enableHighRefreshRate()
         qishuiWebAuthManager.onHostResume()
     }
 
@@ -1329,6 +1909,9 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        if (usbDacOutputManagerLazy.isInitialized()) {
+            runCatching { usbDacOutputManager.release() }
+        }
         runCatching { audioFxManager.release() }
         runCatching { qishuiWebAuthManager.destroy() }
         jsWebView?.destroy()
@@ -1599,12 +2182,31 @@ class MainActivity : FlutterActivity() {
         }));
       } else {
         var qMap = { '128k': 'low', '320k': 'standard', 'flac': 'high', 'flac24bit': 'super' };
-        p = Promise.resolve(entry.plugin.getMediaSource(payload.musicInfo || {}, qMap[payload.quality] || 'high'))
-          .then(function(res) { return (res && res.url) ? res.url : (typeof res === 'string' ? res : ''); });
+        p = Promise.resolve(entry.plugin.getMediaSource(payload.musicInfo || {}, qMap[payload.quality] || 'high'));
       }
-      p.then(function(url) {
-        if (typeof url === 'string' && url.indexOf('http') === 0) {
-          _post({ event: 'resolveResult', reqId: reqId, ok: true, url: url });
+      p.then(function(res) {
+        var finalUrl = '';
+        var finalHeaders = null;
+        if (typeof res === 'string') {
+          finalUrl = res;
+        } else if (res && typeof res === 'object') {
+          if (typeof res.url === 'string') finalUrl = res.url;
+          if (res.headers && typeof res.headers === 'object') {
+            var cleanH = {};
+            var hasH = false;
+            for (var hk in res.headers) {
+              if (Object.prototype.hasOwnProperty.call(res.headers, hk) && res.headers[hk] != null) {
+                cleanH[String(hk)] = String(res.headers[hk]);
+                hasH = true;
+              }
+            }
+            if (hasH) finalHeaders = cleanH;
+          }
+        }
+        if (typeof finalUrl === 'string' && finalUrl.indexOf('http') === 0) {
+          var out = { event: 'resolveResult', reqId: reqId, ok: true, url: finalUrl };
+          if (finalHeaders) out.headers = finalHeaders;
+          _post(out);
         } else {
           _post({ event: 'resolveResult', reqId: reqId, ok: false, error: '音源未返回有效播放直链' });
         }
@@ -1662,12 +2264,49 @@ class MainActivity : FlutterActivity() {
 
         try {
             val pid = android.os.Process.myPid().toString()
-            val proc = ProcessBuilder("logcat", "-d", "-v", "time", "-t", "80", "--pid=$pid")
+            val proc = ProcessBuilder("logcat", "-d", "-v", "time", "-t", "360", "--pid=$pid")
                 .redirectErrorStream(true)
                 .start()
-            val text = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val rawText = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             proc.waitFor(2, TimeUnit.SECONDS)
-            val trimmed = if (text.length > 6000) text.takeLast(6000) else text
+            val noisePatterns = listOf(
+                "MIUIInput",
+                "ViewRootImplStubImpl",
+                "ViewRootImpl",
+                "InsetsController",
+                "InsetsAnimationCtrlImpl",
+                "RenderInspector",
+                "VRI[",
+                "ImeTracker",
+                "HandWritingStubImpl",
+                "Choreographer",
+                "InteractionJankMonitor",
+                "InputMethodManager",
+                "AutofillManager",
+                "AssetManager2",
+                "DynamicFramerate",
+                "OplusViewDragTouchViewHelper",
+                "OplusWindowManager",
+                "PowerHalMgrImpl",
+                "ScrollIdentify",
+                "PipelineWatcher",
+                "AidlBufferPool",
+                "VelocityTracker",
+                "WindowOnBackDispatcher"
+            )
+            val filteredLines = rawText
+                .lineSequence()
+                .filter { line ->
+                    line.isNotBlank() && noisePatterns.none { noise -> line.contains(noise) }
+                }
+                .toList()
+            val recentLines = if (filteredLines.size > 90) {
+                filteredLines.takeLast(90)
+            } else {
+                filteredLines
+            }
+            val joined = recentLines.joinToString("\n")
+            val trimmed = if (joined.length > 6000) joined.takeLast(6000) else joined
             obj.put("recentLogcat", trimmed)
         } catch (_: Exception) {
             obj.put("recentLogcat", "")
@@ -2873,6 +3512,145 @@ class MainActivity : FlutterActivity() {
             .put("recentTracks", recentArr)
             .put("openErrors", openErrors)
             .toString()
+    }
+
+    private fun setAppLauncherIconInternal(rawPresetId: String): String {
+        val aliasMap = linkedMapOf(
+            "default" to "$packageName.LauncherIconDefault",
+            "emerald" to "$packageName.LauncherIconEmerald",
+            "obsidian" to "$packageName.LauncherIconObsidian",
+            "sunset" to "$packageName.LauncherIconSunset",
+            "pure_white" to "$packageName.LauncherIconPureWhite"
+        )
+        val targetId = if (aliasMap.containsKey(rawPresetId)) rawPresetId else "default"
+        return try {
+            val pm = applicationContext.packageManager
+            val targetClass = aliasMap[targetId]!!
+            pm.setComponentEnabledSetting(
+                ComponentName(applicationContext, targetClass),
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                PackageManager.DONT_KILL_APP
+            )
+            for ((id, clsName) in aliasMap) {
+                if (id == targetId) continue
+                pm.setComponentEnabledSetting(
+                    ComponentName(applicationContext, clsName),
+                    PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                    PackageManager.DONT_KILL_APP
+                )
+            }
+            JSONObject()
+                .put("ok", true)
+                .put("presetId", targetId)
+                .put("message", "桌面图标已切换，返回桌面后稍候 1~3 秒自动刷新")
+                .toString()
+        } catch (e: Throwable) {
+            JSONObject()
+                .put("ok", false)
+                .put("presetId", targetId)
+                .put("message", "切换桌面图标失败：${e.message ?: e.javaClass.simpleName}")
+                .toString()
+        }
+    }
+
+    private fun pinCustomAppIconShortcutInternal(imagePath: String, rawLabel: String): String {
+        val trimmedPath = imagePath.trim()
+        if (trimmedPath.isEmpty()) {
+            return JSONObject().put("ok", false).put("message", "请先选择一张自定义图标图片").toString()
+        }
+        val file = File(trimmedPath)
+        if (!file.exists() || !file.isFile) {
+            return JSONObject().put("ok", false).put("message", "所选图片文件不存在，请重新选择").toString()
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return JSONObject().put("ok", false).put("message", "当前系统版本低于 Android 8.0，暂不支持固定自定义图片桌面图标").toString()
+        }
+        return try {
+            val shortcutManager = getSystemService(ShortcutManager::class.java)
+            if (shortcutManager == null || !shortcutManager.isRequestPinShortcutSupported) {
+                return JSONObject().put("ok", false).put("message", "当前系统桌面不支持固定自定义图标，请改用上方内置桌面图标切换").toString()
+            }
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+            val maxDim = maxOf(opts.outWidth, opts.outHeight)
+            val sample = if (maxDim > 512) maxOf(1, maxDim / 512) else 1
+            val decoded = BitmapFactory.decodeFile(
+                file.absolutePath,
+                BitmapFactory.Options().apply { inSampleSize = sample }
+            ) ?: return JSONObject().put("ok", false).put("message", "无法解码该图片，请换一张 PNG/JPG 图片重试").toString()
+
+            val size = minOf(decoded.width, decoded.height)
+            val left = (decoded.width - size) / 2
+            val top = (decoded.height - size) / 2
+            val square = Bitmap.createBitmap(decoded, left, top, size, size)
+            val scaled = Bitmap.createScaledBitmap(square, 256, 256, true)
+            if (square !== decoded && square !== scaled) square.recycle()
+            if (decoded !== scaled) decoded.recycle()
+
+            val label = rawLabel.trim().ifEmpty { "享乐" }.take(12)
+            val launchIntent = Intent(applicationContext, MainActivity::class.java).apply {
+                action = Intent.ACTION_MAIN
+                addCategory(Intent.CATEGORY_LAUNCHER)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            val icon = Icon.createWithAdaptiveBitmap(scaled)
+            val shortcutId = "xiangyue_custom_icon_${System.currentTimeMillis()}"
+            val info = ShortcutInfo.Builder(applicationContext, shortcutId)
+                .setShortLabel(label)
+                .setLongLabel(label)
+                .setIcon(icon)
+                .setIntent(launchIntent)
+                .build()
+            val requested = shortcutManager.requestPinShortcut(info, null)
+            scaled.recycle()
+            if (requested) {
+                JSONObject()
+                    .put("ok", true)
+                    .put("message", "已向系统桌面发起创建「$label」快捷方式请求，请在弹窗中确认添加（若无弹窗请点「权限设置」开启桌面快捷方式权限）")
+                    .toString()
+            } else {
+                JSONObject()
+                    .put("ok", false)
+                    .put("message", "系统桌面拒绝了创建快捷方式请求，请点击「权限设置」开启「桌面快捷方式」权限")
+                    .toString()
+            }
+        } catch (e: Throwable) {
+            JSONObject()
+                .put("ok", false)
+                .put("message", "创建桌面快捷方式失败：${e.message ?: e.javaClass.simpleName}")
+                .toString()
+        }
+    }
+
+    private fun openAppPermissionSettingsInternal(): String {
+        return try {
+            val miuiIntent = Intent("miui.intent.action.APP_PERM_EDITOR").apply {
+                putExtra("extra_pkgname", packageName)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val openedMiui = runCatching {
+                startActivity(miuiIntent)
+                true
+            }.getOrDefault(false)
+            if (!openedMiui) {
+                val fallbackIntent = Intent(
+                    android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", packageName, null)
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(fallbackIntent)
+            }
+            JSONObject()
+                .put("ok", true)
+                .put("message", "已打开系统权限设置页，请在权限管理中允许「桌面快捷方式」")
+                .toString()
+        } catch (e: Throwable) {
+            JSONObject()
+                .put("ok", false)
+                .put("message", "无法打开系统权限设置页：${e.message ?: e.javaClass.simpleName}")
+                .toString()
+        }
     }
 
 }

@@ -896,8 +896,8 @@ void main() {
           'OIlwieks28dk2k092lksi2UIkpappid=1005page=1pagesize=300OIlwieks28dk2k092lksi2UIkp',
         ),
       );
-      expect(AppVersionMeta.currentVersion, '1.2.0');
-      expect(AppVersionMeta.currentBuildNumber, 4);
+      expect(AppVersionMeta.currentVersion, '1.4.6');
+      expect(AppVersionMeta.currentBuildNumber, 11);
 
       // 验证酷狗多字段 hash 提取、无 hash 变灰曲目全量保留及导入差值统计格式
       expect(
@@ -1510,8 +1510,13 @@ void main() {
       );
       expect(find.text('智能播放模式'), findsOneWidget);
 
-      await tester.ensureVisible(
+      await tester.scrollUntilVisible(
         find.byKey(const ValueKey('side_cat_mood_healing')),
+        220,
+        scrollable: find.descendant(
+          of: find.byKey(const ValueKey('side_drawer_explore_view')),
+          matching: find.byType(Scrollable),
+        ).first,
       );
       await tester.pump(const Duration(milliseconds: 100));
       await tester.tap(find.byKey(const ValueKey('side_cat_mood_healing')));
@@ -1619,7 +1624,14 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('side_drawer_tab_1')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));
-      await tester.ensureVisible(find.byKey(const ValueKey('side_cat_mood_healing')));
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('side_cat_mood_healing')),
+        220,
+        scrollable: find.descendant(
+          of: find.byKey(const ValueKey('side_drawer_explore_view')),
+          matching: find.byType(Scrollable),
+        ).first,
+      );
       await tester.pump(const Duration(milliseconds: 100));
       await tester.tap(find.byKey(const ValueKey('side_cat_mood_healing')));
       await tester.pump();
@@ -2625,7 +2637,7 @@ void main() {
   );
 
   testWidgets(
-    'FullScreenLyricsPage opens from lyrics settings, supports fish pond mode, double-tap opens lyrics settings',
+    'FullScreenLyricsPage opens from lyrics settings, supports fish pond mode, single-tap toggles UI, double-tap returns to player',
     (WidgetTester tester) async {
       final song = SongInfo(
         id: 'fs_lyric_song_1',
@@ -2687,12 +2699,27 @@ void main() {
       expect(find.text('右下角下一句歌词'), findsOneWidget);
 
       final tapArea = find.byKey(const ValueKey('fullscreen_lyrics_tap_area'));
+      final controlsBar = find.byKey(const ValueKey('fs_controls_bar'));
+      expect(tester.widget<AnimatedOpacity>(controlsBar).opacity, 1.0);
+
+      // 单击隐藏底部功能按钮 UI，再单击恢复显示
+      await tester.tap(tapArea);
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(tester.widget<AnimatedOpacity>(controlsBar).opacity, 0.0);
+
+      await tester.tap(tapArea);
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(tester.widget<AnimatedOpacity>(controlsBar).opacity, 1.0);
+
+      // 点击底部「设置」胶囊直达歌词适配设置，或双击直接返回播放页
       await tester.tap(tapArea);
       await tester.pump(const Duration(milliseconds: 80));
       await tester.tap(tapArea);
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump(const Duration(milliseconds: 500));
 
-      expect(find.text('完全桌面歌词模式'), findsOneWidget);
+      expect(find.byKey(const ValueKey('fullscreen_lyrics_tap_area')), findsNothing);
   });
 }

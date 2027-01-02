@@ -27,6 +27,9 @@ class CustomSourceSearchSheet extends StatefulWidget {
     required this.onDownloadSong,
     required this.onOpenSettings,
     this.initialPlayingSongId,
+    this.initialQuery,
+    this.onOpenSongRecognition,
+    this.searchOverride,
   });
 
   final PlayerSettings settings;
@@ -46,6 +49,13 @@ class CustomSourceSearchSheet extends StatefulWidget {
   final Future<void> Function(SongInfo song, BuildContext dialogContext) onDownloadSong;
   final VoidCallback onOpenSettings;
   final String? initialPlayingSongId;
+  final String? initialQuery;
+  final VoidCallback? onOpenSongRecognition;
+  final Future<List<SongInfo>> Function({
+    required String keyword,
+    required String platformCode,
+    required AudioQuality defaultQuality,
+  })? searchOverride;
 
   @override
   State<CustomSourceSearchSheet> createState() => _CustomSourceSearchSheetState();
@@ -62,6 +72,7 @@ class _CustomSourceSearchSheetState extends State<CustomSourceSearchSheet> {
   final TextEditingController _keywordCtrl = TextEditingController();
   String _platformCode = 'tx';
   bool _searching = false;
+  int _searchSeq = 0;
   String? _statusBanner;
   bool _statusOk = true;
   List<SongInfo> _results = const [];
@@ -71,7 +82,9 @@ class _CustomSourceSearchSheetState extends State<CustomSourceSearchSheet> {
   void initState() {
     super.initState();
     _playingSongId = widget.initialPlayingSongId;
-    final activeJs = widget.settings.customSources.where((s) => s.enabled).firstOrNull;
+    final activeJs = widget.settings.customSources
+        .where((s) => s.enabled && !s.isInvalid)
+        .firstOrNull;
     if (activeJs != null && activeJs.supportedPlatforms.isNotEmpty) {
       for (final code in ['tx', 'wy', 'kg', 'kw']) {
         if (activeJs.supportedPlatforms.contains(code)) {
@@ -80,10 +93,18 @@ class _CustomSourceSearchSheetState extends State<CustomSourceSearchSheet> {
         }
       }
     }
+    final q = widget.initialQuery?.trim() ?? '';
+    if (q.isNotEmpty) {
+      _keywordCtrl.text = q;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _doSearch();
+      });
+    }
   }
 
   @override
   void dispose() {
+    _searchSeq++;
     _keywordCtrl.dispose();
     super.dispose();
   }
@@ -91,18 +112,26 @@ class _CustomSourceSearchSheetState extends State<CustomSourceSearchSheet> {
   Future<void> _doSearch() async {
     final kw = _keywordCtrl.text.trim();
     if (kw.isEmpty) return;
+    final seq = ++_searchSeq;
+    final platform = _platformCode;
     FocusScope.of(context).unfocus();
     setState(() {
       _searching = true;
       _statusBanner = null;
     });
     try {
-      final list = await CustomAudioSourceService.searchOnlineSongs(
-        keyword: kw,
-        platformCode: _platformCode,
-        defaultQuality: widget.settings.audio.defaultQuality,
-      );
-      if (!mounted) return;
+      final list = widget.searchOverride != null
+          ? await widget.searchOverride!(
+              keyword: kw,
+              platformCode: platform,
+              defaultQuality: widget.settings.audio.defaultQuality,
+            )
+          : await CustomAudioSourceService.searchOnlineSongs(
+              keyword: kw,
+              platformCode: platform,
+              defaultQuality: widget.settings.audio.defaultQuality,
+            );
+      if (!mounted || seq != _searchSeq) return;
       setState(() {
         _searching = false;
         _results = list;
@@ -112,7 +141,7 @@ class _CustomSourceSearchSheetState extends State<CustomSourceSearchSheet> {
         }
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _searchSeq) return;
       setState(() {
         _searching = false;
         _statusBanner = '搜索失败：$e';
@@ -392,7 +421,9 @@ class _CustomSourceSearchSheetState extends State<CustomSourceSearchSheet> {
   @override
   Widget build(BuildContext context) {
     final sheetHeight = (MediaQuery.sizeOf(context).height * 0.86).clamp(420.0, 820.0);
-    final activeJs = widget.settings.customSources.where((s) => s.enabled).firstOrNull;
+    final activeJs = widget.settings.customSources
+        .where((s) => s.enabled && !s.isInvalid)
+        .firstOrNull;
 
     return Theme(
       data: buildLightSheetTheme(seedColor: _accentGreen),
@@ -456,6 +487,38 @@ class _CustomSourceSearchSheetState extends State<CustomSourceSearchSheet> {
                         ],
                       ),
                     ),
+                    if (widget.onOpenSongRecognition != null)
+                      InkWell(
+                        key: const ValueKey('search_open_song_recognition_btn'),
+                        borderRadius: BorderRadius.circular(999),
+                        onTap: () {
+                          Navigator.of(context).pop();
+                          widget.onOpenSongRecognition!();
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                          decoration: BoxDecoration(
+                            color: _accentGreen.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(color: _accentGreen.withValues(alpha: 0.45)),
+                          ),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.graphic_eq_rounded, size: 14, color: _accentGreen),
+                              SizedBox(width: 4),
+                              Text(
+                                '听歌识曲',
+                                style: TextStyle(
+                                  color: _accentGreen,
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                     if (activeJs == null)
                       TextButton(
                         onPressed: () {
@@ -468,6 +531,12 @@ class _CustomSourceSearchSheetState extends State<CustomSourceSearchSheet> {
                         ),
                       ),
                     IconButton(
+                      style: IconButton.styleFrom(
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        minimumSize: const Size(34, 34),
+                        padding: EdgeInsets.zero,
+                      ),
+                      constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
                       tooltip: '关闭搜索',
                       onPressed: () => Navigator.of(context).pop(),
                       icon: const Icon(Icons.close_rounded, color: _inkSecondary),
@@ -492,6 +561,7 @@ class _CustomSourceSearchSheetState extends State<CustomSourceSearchSheet> {
                       ].map((pair) {
                         final active = _platformCode == pair.$1;
                         return ChoiceChip(
+                          key: ValueKey('search_platform_chip_${pair.$1}'),
                           label: Text(pair.$2),
                           selected: active,
                           backgroundColor: const Color(0xFFF0F5FA),
@@ -651,7 +721,12 @@ class _CustomSourceSearchSheetState extends State<CustomSourceSearchSheet> {
                         ),
                       )
                     : ListView.builder(
-                        padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+                        padding: EdgeInsets.fromLTRB(
+                          MediaQuery.sizeOf(context).width < 360 ? 10 : 16,
+                          4,
+                          MediaQuery.sizeOf(context).width < 360 ? 10 : 16,
+                          20,
+                        ),
                         physics: const BouncingScrollPhysics(),
                         itemExtent: 68,
                         itemCount: _results.length,
@@ -659,6 +734,14 @@ class _CustomSourceSearchSheetState extends State<CustomSourceSearchSheet> {
                           final song = _results[i];
                           final playing = _playingSongId == song.id;
                           final fav = widget.favoriteSongIds.contains(song.id);
+                          final bool isNarrow = MediaQuery.sizeOf(context).width < 360;
+                          final double actionBtnWidth = isNarrow ? 30.0 : 34.0;
+                          final actionBtnStyle = IconButton.styleFrom(
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            minimumSize: Size(actionBtnWidth, 34),
+                            padding: EdgeInsets.zero,
+                            visualDensity: VisualDensity.compact,
+                          );
                           return Container(
                             margin: const EdgeInsets.only(bottom: 8),
                             decoration: BoxDecoration(
@@ -682,7 +765,9 @@ class _CustomSourceSearchSheetState extends State<CustomSourceSearchSheet> {
                                 widget.onPlayEphemeralSong(song);
                               },
                               child: Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 10),
+                                padding: EdgeInsets.symmetric(
+                                  horizontal: isNarrow ? 8 : 10,
+                                ),
                                 child: Row(
                                   children: [
                                     Icon(
@@ -690,9 +775,9 @@ class _CustomSourceSearchSheetState extends State<CustomSourceSearchSheet> {
                                           ? Icons.equalizer_rounded
                                           : Icons.play_circle_fill_rounded,
                                       color: _accentGreen,
-                                      size: 26,
+                                      size: isNarrow ? 22 : 26,
                                     ),
-                                    const SizedBox(width: 10),
+                                    SizedBox(width: isNarrow ? 8 : 10),
                                     Expanded(
                                       child: Column(
                                         mainAxisAlignment: MainAxisAlignment.center,
@@ -700,6 +785,7 @@ class _CustomSourceSearchSheetState extends State<CustomSourceSearchSheet> {
                                         children: [
                                           Text(
                                             song.title,
+                                            key: ValueKey('custom_search_title_${song.id}'),
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
                                             style: TextStyle(
@@ -720,9 +806,16 @@ class _CustomSourceSearchSheetState extends State<CustomSourceSearchSheet> {
                                         ],
                                       ),
                                     ),
+                                    const SizedBox(width: 4),
                                     IconButton(
+                                      key: ValueKey('custom_search_fav_${song.id}'),
+                                      style: actionBtnStyle,
+                                      constraints: BoxConstraints(
+                                        minWidth: actionBtnWidth,
+                                        minHeight: 34,
+                                      ),
+                                      padding: EdgeInsets.zero,
                                       tooltip: '加入收藏夹',
-                                      visualDensity: VisualDensity.compact,
                                       onPressed: () {
                                         final msg = widget.onAddSongToTarget(song, 'fav');
                                         setState(() {
@@ -735,27 +828,37 @@ class _CustomSourceSearchSheetState extends State<CustomSourceSearchSheet> {
                                             ? Icons.favorite_rounded
                                             : Icons.favorite_border_rounded,
                                         color: fav ? const Color(0xFFFF4D6D) : _inkSecondary,
-                                        size: 20,
+                                        size: 19,
                                       ),
                                     ),
                                     IconButton(
+                                      style: actionBtnStyle,
+                                      constraints: BoxConstraints(
+                                        minWidth: actionBtnWidth,
+                                        minHeight: 34,
+                                      ),
+                                      padding: EdgeInsets.zero,
                                       tooltip: '放入歌单 / 收藏夹 / 曲库',
-                                      visualDensity: VisualDensity.compact,
                                       onPressed: () => _openAddTargetPicker(song),
                                       icon: const Icon(
                                         Icons.playlist_add_rounded,
                                         color: _accentGreen,
-                                        size: 22,
+                                        size: 21,
                                       ),
                                     ),
                                     IconButton(
+                                      style: actionBtnStyle,
+                                      constraints: BoxConstraints(
+                                        minWidth: actionBtnWidth,
+                                        minHeight: 34,
+                                      ),
+                                      padding: EdgeInsets.zero,
                                       tooltip: '下载此曲目',
-                                      visualDensity: VisualDensity.compact,
                                       onPressed: () => widget.onDownloadSong(song, context),
                                       icon: const Icon(
                                         Icons.download_rounded,
                                         color: _inkSecondary,
-                                        size: 19,
+                                        size: 18.5,
                                       ),
                                     ),
                                   ],

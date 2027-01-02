@@ -342,6 +342,14 @@ class _SongListPageState extends State<SongListPage> {
     final fmt = song.formatCode != null && !song.isSwitchableOnlineTrack
         ? song.formatCode!
         : song.quality.badgeLabel;
+    final bool isNarrow = MediaQuery.sizeOf(context).width < 360;
+    final double actionBtnWidth = isNarrow ? 30.0 : 34.0;
+    final actionBtnStyle = IconButton.styleFrom(
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      minimumSize: Size(actionBtnWidth, 34),
+      padding: EdgeInsets.zero,
+      visualDensity: VisualDensity.compact,
+    );
     return InkWell(
       borderRadius: BorderRadius.circular(12),
       onTap: () {
@@ -351,7 +359,7 @@ class _SongListPageState extends State<SongListPage> {
       child: Row(
         children: [
           SizedBox(
-            width: 38,
+            width: isNarrow ? 30 : 38,
             child: isPlayingHere
                 ? const Icon(Icons.equalizer_rounded, color: _green, size: 19)
                 : Text(
@@ -365,27 +373,26 @@ class _SongListPageState extends State<SongListPage> {
               mainAxisAlignment: MainAxisAlignment.center,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                Text(
+                  song.title,
+                  key: ValueKey('song_list_title_${song.id}'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: isPlayingHere ? _green : _ink,
+                    fontSize: 14,
+                    fontWeight: isPlayingHere ? FontWeight.w700 : FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
                 Row(
                   children: [
-                    Flexible(
-                      child: Text(
-                        song.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: isPlayingHere ? _green : _ink,
-                          fontSize: 14,
-                          fontWeight: isPlayingHere ? FontWeight.w700 : FontWeight.w600,
-                        ),
-                      ),
-                    ),
                     if (showUndownloaded) ...[
-                      const SizedBox(width: 6),
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
                         decoration: BoxDecoration(
                           color: const Color(0xFFF59E0B).withValues(alpha: 0.14),
-                          borderRadius: BorderRadius.circular(6),
+                          borderRadius: BorderRadius.circular(5),
                           border: Border.all(
                             color: const Color(0xFFF59E0B).withValues(alpha: 0.45),
                           ),
@@ -394,27 +401,33 @@ class _SongListPageState extends State<SongListPage> {
                           '未下载到本地',
                           style: TextStyle(
                             color: Color(0xFFD97706),
-                            fontSize: 10,
+                            fontSize: 9.5,
                             fontWeight: FontWeight.w700,
                           ),
                         ),
                       ),
+                      const SizedBox(width: 5),
                     ],
+                    Expanded(
+                      child: Text(
+                        '${song.artist} · $fmt · ${MockMusicData.formatTrackDuration(song)}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: _inkSub, fontSize: 11),
+                      ),
+                    ),
                   ],
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  '${song.artist} · $fmt · ${MockMusicData.formatTrackDuration(song)}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: _inkSub, fontSize: 11),
                 ),
               ],
             ),
           ),
+          const SizedBox(width: 4),
           IconButton(
+            key: ValueKey('song_list_fav_${song.id}'),
+            style: actionBtnStyle,
+            constraints: BoxConstraints(minWidth: actionBtnWidth, minHeight: 34),
+            padding: EdgeInsets.zero,
             tooltip: fav ? '取消收藏' : '收藏',
-            visualDensity: VisualDensity.compact,
             onPressed: () {
               widget.onToggleFavoriteById(song.id);
               setState(() {});
@@ -422,23 +435,27 @@ class _SongListPageState extends State<SongListPage> {
             icon: Icon(
               fav ? Icons.favorite_rounded : Icons.favorite_border_rounded,
               color: fav ? const Color(0xFFFF4D6D) : _inkSub,
-              size: 20,
+              size: 19,
             ),
           ),
           IconButton(
+            style: actionBtnStyle,
+            constraints: BoxConstraints(minWidth: actionBtnWidth, minHeight: 34),
+            padding: EdgeInsets.zero,
             tooltip: '添加到歌单',
-            visualDensity: VisualDensity.compact,
             onPressed: () => _addToPlaylist(song),
-            icon: const Icon(Icons.playlist_add_rounded, color: _green, size: 22),
+            icon: const Icon(Icons.playlist_add_rounded, color: _green, size: 21),
           ),
           IconButton(
+            style: actionBtnStyle,
+            constraints: BoxConstraints(minWidth: actionBtnWidth, minHeight: 34),
+            padding: EdgeInsets.zero,
             tooltip: '下载',
-            visualDensity: VisualDensity.compact,
             onPressed: () async {
               await widget.onDownloadSong(song, context);
               if (mounted) setState(() {});
             },
-            icon: Icon(Icons.download_rounded, color: widget.brandColor, size: 20),
+            icon: Icon(Icons.download_rounded, color: widget.brandColor, size: 19),
           ),
         ],
       ),

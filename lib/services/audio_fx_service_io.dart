@@ -2,9 +2,131 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 import '../models/player_settings.dart';
+import 'audio_fx_file_codec.dart';
+import 'root_audio_tuner_models.dart';
+
+/// 实时音频引擎运行状态（替代静默吞错，向 UI 真实反馈会话、硬旁路与 12 声道空间音频保护状态）
+class AudioFxEngineStatus {
+  const AudioFxEngineStatus({
+    this.sessionAttached = false,
+    this.engineReady = false,
+    this.activeEffect = false,
+    this.bypassMode = 'hard_bypass',
+    this.spatializerActive = false,
+    this.configVersion = 0,
+    this.lastApplySuccess = true,
+    this.lastErrorCode = '',
+    this.lastErrorMessage = '',
+    this.eqBands = 0,
+  });
+
+  final bool sessionAttached;
+  final bool engineReady;
+  final bool activeEffect;
+  final String bypassMode;
+  final bool spatializerActive;
+  final int configVersion;
+  final bool lastApplySuccess;
+  final String lastErrorCode;
+  final String lastErrorMessage;
+  final int eqBands;
+
+  factory AudioFxEngineStatus.fromMap(Map<dynamic, dynamic> map) {
+    return AudioFxEngineStatus(
+      sessionAttached: map['sessionAttached'] == true,
+      engineReady: map['engineReady'] == true,
+      activeEffect: map['activeEffect'] == true,
+      bypassMode: map['bypassMode']?.toString() ?? 'hard_bypass',
+      spatializerActive: map['spatializerActive'] == true,
+      configVersion: (map['configVersion'] as num?)?.toInt() ?? 0,
+      lastApplySuccess: map['ok'] != false,
+      lastErrorCode: map['errorCode']?.toString() ?? '',
+      lastErrorMessage: map['errorMessage']?.toString() ?? '',
+      eqBands: (map['eqBands'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+/// 本机硬件空间音频 / 杜比 / 哈曼 / 音效引擎探测快照
+class AudioFxHardwareCapabilities {
+  const AudioFxHardwareCapabilities({
+    this.apiLevel = 0,
+    this.hasSpatializer = false,
+    this.spatializerEnabled = false,
+    this.headTrackerAvailable = false,
+    this.hasNativeDolby = false,
+    this.hasNativeHarman = false,
+    this.hasNativeDirac = false,
+    this.supportsDynamicsProcessing = false,
+    this.nativeEffectCount = 0,
+    this.nativeDspReady = false,
+    this.nativeIrLoaded = false,
+  });
+
+  final int apiLevel;
+  final bool hasSpatializer;
+  final bool spatializerEnabled;
+  final bool headTrackerAvailable;
+  final bool hasNativeDolby;
+  final bool hasNativeHarman;
+  final bool hasNativeDirac;
+  final bool supportsDynamicsProcessing;
+  final int nativeEffectCount;
+  final bool nativeDspReady;
+  final bool nativeIrLoaded;
+}
+
+/// C++20 NativeDspEngine 实时计量快照（True Peak / L-R Peak / 短时 LUFS / 立体声相位相关性 / Limiter GR）
+class NativeDspMetersSnapshot {
+  const NativeDspMetersSnapshot({
+    this.libraryLoaded = false,
+    this.engineReady = false,
+    this.irLoaded = false,
+    this.irTaps = 0,
+    this.peakLDb = -96.0,
+    this.peakRDb = -96.0,
+    this.truePeakDbtp = -96.0,
+    this.shortTermLufs = -70.0,
+    this.stereoCorrelation = 1.0,
+    this.limiterGrDb = 0.0,
+  });
+
+  final bool libraryLoaded;
+  final bool engineReady;
+  final bool irLoaded;
+  final int irTaps;
+  final double peakLDb;
+  final double peakRDb;
+  final double truePeakDbtp;
+  final double shortTermLufs;
+  final double stereoCorrelation;
+  final double limiterGrDb;
+
+  factory NativeDspMetersSnapshot.fromMap(Map<dynamic, dynamic> map) {
+    double numOr(String key, double fallback, double minV, double maxV) {
+      final v = (map[key] as num?)?.toDouble();
+      if (v == null || v.isNaN || v.isInfinite) return fallback;
+      return v.clamp(minV, maxV);
+    }
+
+    return NativeDspMetersSnapshot(
+      libraryLoaded: map['libraryLoaded'] == true,
+      engineReady: map['engineReady'] == true,
+      irLoaded: map['irLoaded'] == true,
+      irTaps: (map['irTaps'] as num?)?.toInt() ?? 0,
+      peakLDb: numOr('peakLDb', -96.0, -96.0, 6.0),
+      peakRDb: numOr('peakRDb', -96.0, -96.0, 6.0),
+      truePeakDbtp: numOr('truePeakDbtp', -96.0, -96.0, 6.0),
+      shortTermLufs: numOr('shortTermLufs', -70.0, -70.0, 0.0),
+      stereoCorrelation: numOr('stereoCorrelation', 1.0, -1.0, 1.0),
+      limiterGrDb: numOr('limiterGrDb', 0.0, -36.0, 0.0),
+    );
+  }
+}
 
 /// 用于无断流原位交叉渐变（Morph）的实时 DSP 参数快照
 class _FxMorphSnapshot {
@@ -199,6 +321,50 @@ class AudioFxService {
 
   static final AudioFxService instance = AudioFxService._();
   static const MethodChannel _channel = MethodChannel('com.xiangyue.music/audio_fx');
+  static const MethodChannel _localMediaChannel = MethodChannel('com.xiangyue.music/local_media');
+
+  /// 实时引擎状态通知器（供调音台显示真实旁路/空间音频保护/错误回执）
+  final ValueNotifier<AudioFxEngineStatus> engineStatus =
+      ValueNotifier<AudioFxEngineStatus>(const AudioFxEngineStatus());
+
+  /// C++20 NativeDspEngine 实时计量通知器（True Peak / L-R Peak / LUFS / 相位相关性）
+  final ValueNotifier<NativeDspMetersSnapshot> nativeMeters =
+      ValueNotifier<NativeDspMetersSnapshot>(const NativeDspMetersSnapshot());
+
+  int _metersSubscriberCount = 0;
+
+  /// 当前是否有已展开的调音台面板正在消费实时 True Peak 计量数据
+  bool get isNativeMetersActive => _metersSubscriberCount > 0;
+
+  bool get canPollNativeMeters =>
+      Platform.isAndroid && !Platform.environment.containsKey('FLUTTER_TEST');
+
+  /// 调音台侧滑展开时按需开启底层 C++20 实时 True Peak / 相位计量
+  Future<void> acquireNativeMeters() async {
+    _metersSubscriberCount++;
+    if (_metersSubscriberCount != 1) return;
+    if (!canPollNativeMeters) return;
+    try {
+      await _channel.invokeMethod<dynamic>('setNativeMetersEnabled', {
+        'enabled': true,
+      });
+    } catch (_) {}
+  }
+
+  /// 调音台收起或关闭时自动停止底层 C++20 计量并重置缓存快照，零后台 CPU/动画开销
+  Future<void> releaseNativeMeters() async {
+    if (_metersSubscriberCount > 0) {
+      _metersSubscriberCount--;
+    }
+    if (_metersSubscriberCount > 0) return;
+    nativeMeters.value = const NativeDspMetersSnapshot();
+    if (!canPollNativeMeters) return;
+    try {
+      await _channel.invokeMethod<dynamic>('setNativeMetersEnabled', {
+        'enabled': false,
+      });
+    } catch (_) {}
+  }
 
   AudioPlayer? _boundPlayer;
   int _attachedSessionId = 0;
@@ -237,12 +403,12 @@ class AudioFxService {
     if (cfg == null || !cfg.enabled || bypass) return 1.0;
     if (!Platform.isAndroid) return 1.0;
 
-    double attenDb = cfg.limiterEnabled ? 0.35 : 0.0;
+    double attenDb = cfg.limiterEnabled ? 0.45 : 0.0;
     if (cfg.virtualizer > 0) {
-      attenDb += (cfg.virtualizer / 1000.0).clamp(0.0, 1.0) * 1.15;
+      attenDb += (cfg.virtualizer / 1000.0).clamp(0.0, 1.0) * 1.45;
     }
     if (cfg.reverbPreset != ReverbRoomPreset.off) {
-      attenDb += 1.35;
+      attenDb += 1.65;
     }
     if (!_supportsDynamicsProcessing) {
       double maxBand = 0.0;
@@ -439,35 +605,23 @@ class AudioFxService {
       if (epoch != _fadeEpoch) return;
 
       final bool activeFlip = _currentSnapshot.active != targetSnapshot.active;
-      if (_supportsDynamicsProcessing && !activeFlip) {
-        // 音效持续开启中切换预设：直接从当前实时快照分 4 步平滑插值过渡到目标快照
+      final bool involvesReverb =
+          _currentSnapshot.reverbPreset != 0 || targetSnapshot.reverbPreset != 0;
+      if (_supportsDynamicsProcessing && !activeFlip && !involvesReverb) {
+        // 同为开启态的预设切换：分 4 步平滑插值过渡（不强行抬高低于 0.70 的场景音量，兼容睡眠渐弱）
         final fromSnapshot = _currentSnapshot;
-        final double startVol = player.volume.clamp(0.70, 1.0);
+        final double currentVol = player.volume.clamp(0.0, 1.0);
+        final double startVol = currentVol;
+        final double endVol = currentVol < 0.68 ? currentVol : targetVol;
         for (final t in const [0.28, 0.56, 0.82]) {
           if (epoch != _fadeEpoch) return;
           final stepSnap = _FxMorphSnapshot.lerp(fromSnapshot, targetSnapshot, t);
           await _invokePayloadImmediate(stepSnap.toPayload());
           _currentSnapshot = stepSnap;
-          final stepVol = (startVol + (targetVol - startVol) * t).clamp(0.70, 1.0);
+          final stepVol = (startVol + (endVol - startVol) * t).clamp(0.0, 1.0);
           if ((player.volume - stepVol).abs() > 0.008) {
             await player.setVolume(stepVol);
           }
-          await Future<void>.delayed(const Duration(milliseconds: 18));
-        }
-        if (epoch != _fadeEpoch) return;
-        await applyConfigImmediate(config, temporaryBypass: temporaryBypass);
-        _currentSnapshot = targetSnapshot;
-        _wasEffectivelyActive = targetSnapshot.active;
-        await applySpeedAndPitch(player, config, temporaryBypass: temporaryBypass);
-        if ((player.volume - targetVol).abs() > 0.005) {
-          await player.setVolume(targetVol);
-        }
-      } else {
-        // 开关翻转（开启/关闭音效或进入纯净直通）：短促平滑压低音量 -> 挂载/卸载原生效果器 -> 平滑恢复，彻底无爆音且关闭后 100% 纯净原声
-        final double startVol = player.volume.clamp(0.08, 1.0);
-        for (final factor in const [0.60, 0.28, 0.08]) {
-          if (epoch != _fadeEpoch) return;
-          await player.setVolume((startVol * factor).clamp(0.06, 1.0));
           await Future<void>.delayed(const Duration(milliseconds: 16));
         }
         if (epoch != _fadeEpoch) return;
@@ -475,11 +629,33 @@ class AudioFxService {
         _currentSnapshot = targetSnapshot;
         _wasEffectivelyActive = targetSnapshot.active;
         await applySpeedAndPitch(player, config, temporaryBypass: temporaryBypass);
-        await Future<void>.delayed(const Duration(milliseconds: 36));
-        for (final ratio in const [0.32, 0.66, 1.0]) {
-          if (epoch != _fadeEpoch) return;
-          await player.setVolume((targetVol * ratio).clamp(0.08, 1.0));
-          await Future<void>.delayed(const Duration(milliseconds: 18));
+        if ((player.volume - endVol).abs() > 0.005) {
+          await player.setVolume(endVol);
+        }
+      } else {
+        // P0 真硬旁路切换（总开关翻转 / A/B 对比 / 混响挂载卸载）：
+        // 短促平滑微淡出 (~45ms) -> 真正启用/停用原生效果器 -> 平滑恢复，绝不强行抬高睡眠渐弱低音量
+        final double currentVol = player.volume.clamp(0.0, 1.0);
+        final double restoreVol = currentVol < 0.68 ? currentVol : targetVol;
+        if (currentVol > 0.04) {
+          for (final factor in const [0.55, 0.22, 0.05]) {
+            if (epoch != _fadeEpoch) return;
+            await player.setVolume((currentVol * factor).clamp(0.0, 1.0));
+            await Future<void>.delayed(const Duration(milliseconds: 15));
+          }
+        }
+        if (epoch != _fadeEpoch) return;
+        await applyConfigImmediate(config, temporaryBypass: temporaryBypass);
+        _currentSnapshot = targetSnapshot;
+        _wasEffectivelyActive = targetSnapshot.active;
+        await applySpeedAndPitch(player, config, temporaryBypass: temporaryBypass);
+        await Future<void>.delayed(const Duration(milliseconds: 24));
+        if (restoreVol > 0.04) {
+          for (final ratio in const [0.35, 0.70, 1.0]) {
+            if (epoch != _fadeEpoch) return;
+            await player.setVolume((restoreVol * ratio).clamp(0.0, 1.0));
+            await Future<void>.delayed(const Duration(milliseconds: 15));
+          }
         }
       }
     } catch (_) {
@@ -505,10 +681,23 @@ class AudioFxService {
       return;
     }
     try {
-      await _channel.invokeMethod('applyConfig', {
+      final res = await _channel.invokeMethod<dynamic>('applyConfig', {
         'configJson': jsonEncode(payload),
       });
-    } catch (_) {}
+      if (res is Map && res['coalesced'] != true) {
+        engineStatus.value = AudioFxEngineStatus.fromMap(res);
+      }
+    } catch (e) {
+      engineStatus.value = AudioFxEngineStatus(
+        sessionAttached: _attachedSessionId > 0,
+        engineReady: false,
+        activeEffect: false,
+        bypassMode: 'error',
+        lastApplySuccess: false,
+        lastErrorCode: 'CHANNEL_EXCEPTION',
+        lastErrorMessage: e.toString(),
+      );
+    }
   }
 
   Future<void> applyConfigImmediate(
@@ -546,6 +735,167 @@ class AudioFxService {
         _lastPitch = targetPitch;
       } catch (_) {}
     }
+  }
+
+  Future<AudioFxHardwareCapabilities> getHardwareCapabilities() async {
+    if (!Platform.isAndroid || Platform.environment.containsKey('FLUTTER_TEST')) {
+      return const AudioFxHardwareCapabilities();
+    }
+    try {
+      final res = await _channel.invokeMethod<dynamic>('getHardwareCapabilities');
+      if (res is Map) {
+        return AudioFxHardwareCapabilities(
+          apiLevel: (res['apiLevel'] as num?)?.toInt() ?? 0,
+          hasSpatializer: res['hasSpatializer'] == true,
+          spatializerEnabled: res['spatializerEnabled'] == true,
+          headTrackerAvailable: res['headTrackerAvailable'] == true,
+          hasNativeDolby: res['hasNativeDolby'] == true,
+          hasNativeHarman: res['hasNativeHarman'] == true,
+          hasNativeDirac: res['hasNativeDirac'] == true,
+          supportsDynamicsProcessing: res['supportsDynamicsProcessing'] == true,
+          nativeEffectCount: (res['nativeEffectCount'] as num?)?.toInt() ?? 0,
+          nativeDspReady: res['nativeDspReady'] == true,
+          nativeIrLoaded: res['nativeIrLoaded'] == true,
+        );
+      }
+    } catch (_) {}
+    return const AudioFxHardwareCapabilities();
+  }
+
+  /// 轮询 C++20 NativeDspEngine 实时 True Peak、LUFS 与立体声相位相关性（仅在面板展开激活时读取）
+  Future<NativeDspMetersSnapshot> pollNativeDspMeters() async {
+    if (!canPollNativeMeters || !isNativeMetersActive) {
+      return nativeMeters.value;
+    }
+    try {
+      final res = await _channel.invokeMethod<dynamic>('getNativeDspStatus');
+      if (res is Map) {
+        final snap = NativeDspMetersSnapshot.fromMap(res);
+        nativeMeters.value = snap;
+        return snap;
+      }
+    } catch (_) {}
+    return nativeMeters.value;
+  }
+
+  /// 调用 Android 系统文件选择器（SAF）选取 .irs / .wav / .vdc / .txt / .xyfx 效果文件并解析
+  Future<({bool cancelled, AudioFxFileImportResult? result, String? error})>
+  pickAndParseEffectFile() async {
+    if (!Platform.isAndroid) {
+      return (
+        cancelled: false,
+        result: null,
+        error: '系统文件选择器仅在 Android 端可用，请在下方文本框直接粘贴 AutoEQ / .vdc / .xyfx 内容导入',
+      );
+    }
+    try {
+      final raw = await _localMediaChannel.invokeMethod<String>('pickAudioFxFile');
+      if (raw == null || raw.isEmpty) {
+        return (cancelled: true, result: null, error: null);
+      }
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      if (map['cancelled'] == true) {
+        return (cancelled: true, result: null, error: null);
+      }
+      if (map['ok'] != true) {
+        return (
+          cancelled: false,
+          result: null,
+          error: map['error']?.toString() ?? '读取效果文件失败',
+        );
+      }
+      final fileName = map['fileName']?.toString() ?? 'effect.txt';
+      final savedPath = map['savedPath']?.toString() ?? '';
+      final b64 = map['base64']?.toString() ?? '';
+      final bytes = Uint8List.fromList(base64Decode(b64));
+      final parsed = AudioFxFileCodec.importFromBytes(bytes, fileName: fileName);
+      if (parsed.ok &&
+          parsed.format == AudioFxFileFormat.impulseResponseWav &&
+          savedPath.isNotEmpty) {
+        try {
+          await _channel.invokeMethod<dynamic>('loadNativeIrKernel', {
+            'path': savedPath,
+            'wetMix': 0.55,
+          });
+        } catch (_) {}
+      }
+      return (cancelled: false, result: parsed, error: parsed.ok ? null : parsed.error);
+    } catch (e) {
+      return (cancelled: false, result: null, error: '导入效果文件失败：$e');
+    }
+  }
+
+  /// 将当前音效配置导出为 .xyfx 效果文件
+  Future<({bool ok, bool cancelled, String? error})> exportEffectFile(
+    AudioFxConfig fx,
+  ) async {
+    if (!Platform.isAndroid) {
+      return (ok: false, cancelled: false, error: '文件导出仅在 Android 端可用');
+    }
+    try {
+      final safeName = fx.presetName
+          .trim()
+          .replaceAll(RegExp(r'[^\w\u4e00-\u9fa5\-]+'), '_');
+      final fileName = '${safeName.isEmpty ? 'XiangYue_Preset' : safeName}.xyfx';
+      final content = AudioFxFileCodec.exportXyfxJson(fx);
+      final raw = await _localMediaChannel.invokeMethod<String>(
+        'exportAudioFxFile',
+        <String, dynamic>{'fileName': fileName, 'content': content},
+      );
+      if (raw == null || raw.isEmpty) {
+        return (ok: false, cancelled: true, error: null);
+      }
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      if (map['cancelled'] == true) {
+        return (ok: false, cancelled: true, error: null);
+      }
+      return (
+        ok: map['ok'] == true,
+        cancelled: false,
+        error: map['error']?.toString(),
+      );
+    } catch (e) {
+      return (ok: false, cancelled: false, error: '导出失败：$e');
+    }
+  }
+
+  /// 探测本机 Root 状态、AudioFlinger 实时采样率/线程、原厂音效冲突及蓝牙 LDAC 码率
+  Future<RootAudioDiagnosticSnapshot> probeRootAudioState() async {
+    if (!Platform.isAndroid || Platform.environment.containsKey('FLUTTER_TEST')) {
+      return const RootAudioDiagnosticSnapshot();
+    }
+    try {
+      final res = await _channel.invokeMethod<dynamic>('probeRootAudioState');
+      if (res is Map) {
+        return RootAudioDiagnosticSnapshot.fromMap(res);
+      }
+    } catch (_) {}
+    return const RootAudioDiagnosticSnapshot();
+  }
+
+  /// 执行 Root 系统级声学调教指令（LDAC 990k 锁定 / 原厂音效旁路 / 音频线程加速 / Systemless 模块）
+  Future<RootAudioActionResult> executeRootAudioAction(String action) async {
+    if (!Platform.isAndroid || Platform.environment.containsKey('FLUTTER_TEST')) {
+      return const RootAudioActionResult(
+        ok: false,
+        message: 'Root 系统级调教仅在已授权 Root 的 Android 真机可用',
+      );
+    }
+    try {
+      final res = await _channel.invokeMethod<dynamic>(
+        'executeRootAudioAction',
+        <String, dynamic>{'action': action},
+      );
+      if (res is Map) {
+        return RootAudioActionResult(
+          ok: res['ok'] == true,
+          message: res['message']?.toString() ?? '执行完成',
+        );
+      }
+    } catch (e) {
+      return RootAudioActionResult(ok: false, message: '执行失败：$e');
+    }
+    return const RootAudioActionResult(ok: false, message: '未收到原生通道响应');
   }
 
   Future<void> release() async {

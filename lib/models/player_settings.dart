@@ -447,7 +447,7 @@ enum OutputSampleRateMode {
   final String subtitle;
 }
 
-/// 3 段多段动态压缩（MBC）专业模式
+/// 4 段多段动态压缩（MBC）专业模式
 enum MbcMode {
   off('关闭', '无压缩'),
   studioPunch('录音室弹性', '弹性'),
@@ -721,6 +721,89 @@ class AudioFxPresets {
       airExciter: 0.52,
     ),
     AudioFxPreset(
+      id: 'burmester_3d',
+      name: '柏林之声 · 3D 高阶环绕',
+      subtitle: '德系精密透明厅堂声底 · 极高频空气光泽与立体纵深包围',
+      category: AudioFxPresetCategory.flagshipGear,
+      isSignature: true,
+      bandGains: [2.2, 2.0, 0.6, -0.8, -0.2, 0.8, 1.8, 2.4, 3.0, 3.4],
+      fineBandGains20: [
+        2.0, 2.3, 2.0, 1.2, 0.2, -0.9, -0.6, 0.0, 0.8, 1.4,
+        1.9, 2.2, 2.0, -0.6, 2.2, 2.8, 3.4, 3.3, 3.0, 2.4,
+      ],
+      bassBoost: 180,
+      virtualizer: 480,
+      reverbPreset: ReverbRoomPreset.mediumRoom,
+      mbcMode: MbcMode.studioPunch,
+      mbcStrength: 0.26,
+      tubeWarmth: 0.18,
+      vocalEnhance: 0.22,
+      toneTilt: 0.12,
+      deEsser: 0.36,
+      airExciter: 0.56,
+    ),
+    AudioFxPreset(
+      id: 'viper_clarity',
+      name: '蝰蛇 V4A · 经典毒声',
+      subtitle: '复刻蝰蛇动态低频下潜 + 偶次电子管暖声 + 凌厉清晰解析',
+      category: AudioFxPresetCategory.flagshipGear,
+      isSignature: true,
+      bandGains: [4.6, 3.8, 1.8, -1.2, 0.2, 1.6, 2.6, 2.4, 2.2, 2.8],
+      fineBandGains20: [
+        4.8, 4.4, 3.6, 2.2, 0.6, -1.3, -0.7, 0.4, 1.5, 2.2,
+        2.7, 2.5, 1.8, -1.0, 1.8, 2.4, 2.9, 2.8, 2.5, 2.0,
+      ],
+      bassBoost: 360,
+      virtualizer: 340,
+      mbcMode: MbcMode.studioPunch,
+      mbcStrength: 0.44,
+      tubeWarmth: 0.48,
+      vocalEnhance: 0.28,
+      deEsser: 0.48,
+      airExciter: 0.44,
+    ),
+    AudioFxPreset(
+      id: 'dolby_atmos',
+      name: '杜比全景声 · 360° 空间沉浸',
+      subtitle: '影院级宽阔三维声场 + 对白人声精准凝聚 + 均衡全景动态',
+      category: AudioFxPresetCategory.spatialStage,
+      isSignature: true,
+      bandGains: [3.6, 2.8, 1.2, -0.6, 0.4, 1.8, 2.4, 2.6, 2.8, 2.6],
+      fineBandGains20: [
+        3.8, 3.4, 2.6, 1.5, 0.3, -0.7, -0.2, 0.6, 1.7, 2.2,
+        2.5, 2.6, 2.2, -0.4, 2.4, 2.8, 2.9, 2.7, 2.4, 1.8,
+      ],
+      bassBoost: 320,
+      virtualizer: 680,
+      reverbPreset: ReverbRoomPreset.mediumHall,
+      mbcMode: MbcMode.broadcast,
+      mbcStrength: 0.38,
+      vocalEnhance: 0.30,
+      toneTilt: 0.08,
+      deEsser: 0.34,
+      airExciter: 0.40,
+    ),
+    AudioFxPreset(
+      id: 'harman_kardon',
+      name: '哈曼卡顿 · 澎湃包围',
+      subtitle: '温润厚实中低频弹性包围 + 顺滑耐听高频延展 · 车载/音箱皆宜',
+      category: AudioFxPresetCategory.rhythmBass,
+      isSignature: true,
+      bandGains: [4.8, 4.2, 2.2, -0.8, 0.2, 1.2, 2.2, 2.0, 1.8, 2.2],
+      fineBandGains20: [
+        5.0, 4.6, 3.9, 2.6, 1.0, -0.9, -0.4, 0.4, 1.2, 1.8,
+        2.3, 2.1, 1.5, -0.8, 1.5, 2.0, 2.3, 2.2, 2.0, 1.4,
+      ],
+      bassBoost: 340,
+      virtualizer: 280,
+      mbcMode: MbcMode.studioPunch,
+      mbcStrength: 0.40,
+      tubeWarmth: 0.36,
+      vocalEnhance: 0.18,
+      deEsser: 0.40,
+      airExciter: 0.34,
+    ),
+    AudioFxPreset(
       id: 'asmr_velvet',
       name: 'ASMR 绒毛耳语 · 深夜微醺',
       subtitle: '极近场微动态呼吸与琴弦摩擦托举 · 72%深度柔齿音久听零疲劳',
@@ -979,6 +1062,11 @@ class CustomEqPreset {
     this.acousticProfile = HeadphoneAcousticProfile.referenceFlat,
     this.loudnessGainMb = 0,
     this.preAmpDb = 0.0,
+    this.limiterEnabled = true,
+    this.limiterThresholdDb = -2.0,
+    this.channelBalance = 0.0,
+    this.playbackSpeed = 1.0,
+    this.pitchSemitones = 0.0,
   }) : bandGains = List<double>.generate(
          10,
          (i) => i < bandGains.length ? bandGains[i].clamp(-12.0, 12.0) : 0.0,
@@ -1008,6 +1096,13 @@ class CustomEqPreset {
   final HeadphoneAcousticProfile acousticProfile;
   final int loudnessGainMb;
   final double preAmpDb;
+  final bool limiterEnabled;
+  final double limiterThresholdDb;
+  final double channelBalance;
+  final double playbackSpeed;
+  final double pitchSemitones;
+
+  static double _round2(double v) => (v * 100.0).round() / 100.0;
 
   Map<String, dynamic> toJson() => {
     'id': id,
@@ -1028,6 +1123,11 @@ class CustomEqPreset {
     'acousticProfile': acousticProfile.name,
     'loudnessGainMb': loudnessGainMb,
     'preAmpDb': preAmpDb,
+    'limiterEnabled': limiterEnabled,
+    'limiterThresholdDb': _round2(limiterThresholdDb),
+    'channelBalance': _round2(channelBalance),
+    'playbackSpeed': _round2(playbackSpeed),
+    'pitchSemitones': _round2(pitchSemitones),
   };
 
   factory CustomEqPreset.fromJson(Map<String, dynamic> json) => CustomEqPreset(
@@ -1055,6 +1155,11 @@ class CustomEqPreset {
     ),
     loudnessGainMb: (json['loudnessGainMb'] as num?)?.toInt() ?? 0,
     preAmpDb: (json['preAmpDb'] as num?)?.toDouble() ?? 0.0,
+    limiterEnabled: (json['limiterEnabled'] as bool?) ?? true,
+    limiterThresholdDb: ((json['limiterThresholdDb'] as num?)?.toDouble() ?? -2.0).clamp(-6.0, -0.5),
+    channelBalance: ((json['channelBalance'] as num?)?.toDouble() ?? 0.0).clamp(-1.0, 1.0),
+    playbackSpeed: ((json['playbackSpeed'] as num?)?.toDouble() ?? 1.0).clamp(0.5, 2.0),
+    pitchSemitones: ((json['pitchSemitones'] as num?)?.toDouble() ?? 0.0).clamp(-6.0, 6.0),
   );
 }
 
@@ -1319,6 +1424,27 @@ class AudioFxConfig {
     preAmpDb = preset.preAmpDb;
   }
 
+  String get correspondingSpatialPresetName => switch (presetId) {
+    'flat' => !enabled ? '纯净直通' : '',
+    'devialet_abyss' => enabled ? '汽水律动低音' : '',
+    'euphoric_female' => enabled ? '清澈人声' : '',
+    'western_300b' => enabled ? '复古黑胶' : '',
+    _ => !enabled ? '纯净直通' : '',
+  };
+
+  /// 根据当前歌曲情绪（SongMood）智能推荐最匹配的内置大师声学预设 ID
+  static String recommendedPresetIdForMood(String moodName) => switch (moodName) {
+    'healing' => 'euphoric_female',
+    'joyful' => 'sony_wm1zm2',
+    'energetic' => 'devialet_abyss',
+    'melancholic' => 'cello_baritone',
+    'romantic' => 'western_300b',
+    'ethereal' => 'asmr_velvet',
+    'serene' => 'asmr_velvet',
+    'epic' => 'dolby_atmos',
+    _ => 'sony_wm1zm2',
+  };
+
   void applySpatialPresetByName(String spatialName) {
     final targetId = switch (spatialName) {
       '纯净直通' => 'flat',
@@ -1366,6 +1492,11 @@ class AudioFxConfig {
         'ap': acousticProfile.name,
       if (loudnessGainMb != 0) 'ld': loudnessGainMb,
       if (preAmpDb.abs() > 0.05) 'pa': r1(preAmpDb),
+      if (!limiterEnabled) 'le': false,
+      if ((limiterThresholdDb - (-2.0)).abs() > 0.05) 'lt': r1(limiterThresholdDb),
+      if (channelBalance.abs() > 0.02) 'cb': r2(channelBalance),
+      if ((playbackSpeed - 1.0).abs() > 0.02) 'sp': r2(playbackSpeed),
+      if (pitchSemitones.abs() > 0.05) 'pt': r1(pitchSemitones),
     };
     final encoded = base64Url.encode(utf8.encode(jsonEncode(map))).replaceAll('=', '');
     return 'XYEQ://v2.$encoded';
@@ -1421,6 +1552,11 @@ class AudioFxConfig {
       acousticProfile = HeadphoneAcousticProfile.fromName(obj['ap'] as String?);
       loudnessGainMb = ((obj['ld'] as num?)?.toInt() ?? 0).clamp(0, 1000);
       preAmpDb = ((obj['pa'] as num?)?.toDouble() ?? 0.0).clamp(-12.0, 6.0);
+      limiterEnabled = (obj['le'] as bool?) ?? true;
+      limiterThresholdDb = ((obj['lt'] as num?)?.toDouble() ?? -2.0).clamp(-6.0, -0.5);
+      channelBalance = ((obj['cb'] as num?)?.toDouble() ?? 0.0).clamp(-1.0, 1.0);
+      playbackSpeed = ((obj['sp'] as num?)?.toDouble() ?? 1.0).clamp(0.5, 2.0);
+      pitchSemitones = ((obj['pt'] as num?)?.toDouble() ?? 0.0).clamp(-6.0, 6.0);
       enabled = true;
 
       if (saveToCustomPresets) {
@@ -1444,6 +1580,11 @@ class AudioFxConfig {
           acousticProfile: acousticProfile,
           loudnessGainMb: loudnessGainMb,
           preAmpDb: preAmpDb,
+          limiterEnabled: limiterEnabled,
+          limiterThresholdDb: limiterThresholdDb,
+          channelBalance: channelBalance,
+          playbackSpeed: playbackSpeed,
+          pitchSemitones: pitchSemitones,
         );
         customPresets.removeWhere((e) => e.name == safeName);
         customPresets.insert(0, cp);
@@ -1557,18 +1698,48 @@ class AudioEngineConfig {
     this.defaultQuality = AudioQuality.standard,
     this.wifiOnlyLossless = false,
     this.usbDacDirectMode = true,
+    this.usbDacBypassDsp = true,
+    this.usbDacAutoPauseOnUnplug = true,
+    this.preferredUsbDacId,
     this.gaplessPlayback = true,
-    this.replayGainEnabled = false,
+    this.replayGainEnabled = true,
+    this.allowMixWithOthers = true,
+    this.skipSilenceEnabled = true,
+    double silenceGapSeconds = 1.5,
+    int silenceThresholdDb = -45,
     this.sampleRateMode = OutputSampleRateMode.adaptive,
     this.standardDefaultMigrated = true,
     AudioFxConfig? fx,
-  }) : fx = fx ?? AudioFxConfig();
+  }) : silenceGapSeconds = silenceGapSeconds.clamp(0.5, 3.0).toDouble(),
+       silenceThresholdDb = silenceThresholdDb.clamp(-60, -25),
+       fx = fx ?? AudioFxConfig();
 
   AudioQuality defaultQuality;
   bool wifiOnlyLossless;
   bool usbDacDirectMode;
+
+  /// USB 独占直通时旁路内置音效与 16-bit 处理器，保证 Bit-Perfect 位完美输出
+  bool usbDacBypassDsp;
+
+  /// 拔出外置 USB DAC 时自动暂停播放，防止外放突然出声
+  bool usbDacAutoPauseOnUnplug;
+
+  /// 首选外置 USB DAC 设备 ID（为空时自动匹配支持 Bit-Perfect 的设备）
+  String? preferredUsbDacId;
   bool gaplessPlayback;
   bool replayGainEnabled;
+
+  /// 允许与其他应用同时播放（不抢占系统音频焦点，也不因其他应用发声而自动暂停）
+  bool allowMixWithOthers;
+
+  /// 智能跳过片头片尾静音开关（类似剧集跳过片头片尾，自动裁剪超长静音并保留自然呼吸间隔）
+  bool skipSilenceEnabled;
+
+  /// 片头/片尾有效音频与静音之间保留的呼吸间隔（0.5 ~ 3.0 秒，默认 1.5 秒）
+  double silenceGapSeconds;
+
+  /// 静音判定灵敏度阈值（dBFS：-52 柔和 / -45 标准 / -38 激进）
+  int silenceThresholdDb;
   OutputSampleRateMode sampleRateMode;
   bool standardDefaultMigrated;
   final AudioFxConfig fx;
@@ -1577,8 +1748,15 @@ class AudioEngineConfig {
     'defaultQuality': defaultQuality.name,
     'wifiOnlyLossless': wifiOnlyLossless,
     'usbDacDirectMode': usbDacDirectMode,
+    'usbDacBypassDsp': usbDacBypassDsp,
+    'usbDacAutoPauseOnUnplug': usbDacAutoPauseOnUnplug,
+    'preferredUsbDacId': preferredUsbDacId,
     'gaplessPlayback': gaplessPlayback,
     'replayGainEnabled': replayGainEnabled,
+    'allowMixWithOthers': allowMixWithOthers,
+    'skipSilenceEnabled': skipSilenceEnabled,
+    'silenceGapSeconds': silenceGapSeconds,
+    'silenceThresholdDb': silenceThresholdDb,
     'sampleRateMode': sampleRateMode.name,
     'standardDefaultMigrated': true,
     'fx': fx.toJson(),
@@ -1597,8 +1775,24 @@ class AudioEngineConfig {
       defaultQuality: effectiveQuality,
       wifiOnlyLossless: (json['wifiOnlyLossless'] as bool?) ?? false,
       usbDacDirectMode: (json['usbDacDirectMode'] as bool?) ?? true,
+      usbDacBypassDsp: (json['usbDacBypassDsp'] as bool?) ?? true,
+      usbDacAutoPauseOnUnplug:
+          (json['usbDacAutoPauseOnUnplug'] as bool?) ?? true,
+      preferredUsbDacId: json['preferredUsbDacId'] as String?,
       gaplessPlayback: (json['gaplessPlayback'] as bool?) ?? true,
-      replayGainEnabled: (json['replayGainEnabled'] as bool?) ?? false,
+      replayGainEnabled: (json['replayGainEnabled'] as bool?) ?? true,
+      allowMixWithOthers: (json['allowMixWithOthers'] as bool?) ?? true,
+      skipSilenceEnabled: (json['skipSilenceEnabled'] as bool?) ?? true,
+      silenceGapSeconds:
+          ((json['silenceGapSeconds'] as num?)?.toDouble() ?? 1.5).clamp(
+            0.5,
+            3.0,
+          ),
+      silenceThresholdDb:
+          ((json['silenceThresholdDb'] as num?)?.toInt() ?? -45).clamp(
+            -60,
+            -25,
+          ),
       sampleRateMode: OutputSampleRateMode.values.firstWhere(
         (e) => e.name == json['sampleRateMode'],
         orElse: () => OutputSampleRateMode.adaptive,
@@ -1673,6 +1867,10 @@ class DownloadConfig {
     this.wifiOnlyDownload = true,
     this.embedCoverAndLyrics = true,
     this.alwaysAskDownloadPath = true,
+    this.playbackCacheEnabled = true,
+    this.nextTrackPreloadEnabled = true,
+    this.preloadTriggerPercent = 50,
+    this.preloadCachePercent = 50,
     List<DownloadTask>? tasks,
   }) : tasks = tasks ?? [];
 
@@ -1684,6 +1882,18 @@ class DownloadConfig {
 
   /// 是否在每次点击下载时弹窗提醒选择目录与音质（设为永久生效后关闭，可在设置中重新开启）
   bool alwaysAskDownloadPath;
+
+  /// 主开关：是否永久缓存所有播放过的网络/NAS 曲目到本地（开启时播完不清理；关闭时仅保留已缓存旧歌，子开关临时预缓冲播完自动清空）
+  bool playbackCacheEnabled;
+
+  /// 子开关：是否开启切歌预加载缓存（独立于主开关，播放到触发阈值后自动预缓存下一首，实现无缝切歌）
+  bool nextTrackPreloadEnabled;
+
+  /// 触发预加载下一首的当前歌曲播放进度阈值（30~80%，默认 50%）
+  int preloadTriggerPercent;
+
+  /// 下一首预先缓存的音频字节比例阈值（30~100%，默认 50%，切歌后边播边续传剩余部分）
+  int preloadCachePercent;
   final List<DownloadTask> tasks;
 
   Map<String, dynamic> toJson() => {
@@ -1693,6 +1903,10 @@ class DownloadConfig {
     'wifiOnlyDownload': wifiOnlyDownload,
     'embedCoverAndLyrics': embedCoverAndLyrics,
     'alwaysAskDownloadPath': alwaysAskDownloadPath,
+    'playbackCacheEnabled': playbackCacheEnabled,
+    'nextTrackPreloadEnabled': nextTrackPreloadEnabled,
+    'preloadTriggerPercent': preloadTriggerPercent,
+    'preloadCachePercent': preloadCachePercent,
     'tasks': tasks.map((t) => t.toJson()).toList(),
   };
 
@@ -1705,6 +1919,12 @@ class DownloadConfig {
     wifiOnlyDownload: (json['wifiOnlyDownload'] as bool?) ?? true,
     embedCoverAndLyrics: (json['embedCoverAndLyrics'] as bool?) ?? true,
     alwaysAskDownloadPath: (json['alwaysAskDownloadPath'] as bool?) ?? true,
+    playbackCacheEnabled: (json['playbackCacheEnabled'] as bool?) ?? true,
+    nextTrackPreloadEnabled: (json['nextTrackPreloadEnabled'] as bool?) ?? true,
+    preloadTriggerPercent:
+        ((json['preloadTriggerPercent'] as num?)?.toInt() ?? 50).clamp(30, 80),
+    preloadCachePercent:
+        ((json['preloadCachePercent'] as num?)?.toInt() ?? 50).clamp(30, 100),
     tasks: (json['tasks'] as List<dynamic>? ?? const [])
         .whereType<Map<String, dynamic>>()
         .map(DownloadTask.fromJson)
@@ -1805,10 +2025,15 @@ class CustomAudioSource {
     this.isInvalid = false,
     this.avgLatencyMs,
     this.isBuiltInRepoOrigin = false,
+    this.isPinned = false,
+    Map<String, String>? platformHealthBadges,
   }) : supportedPlatforms =
            supportedPlatforms ?? const ['wy', 'tx', 'kg', 'kw'],
        supportedQualities =
-           supportedQualities ?? const ['128k', '320k', 'flac', 'flac24bit'];
+           supportedQualities ?? const ['128k', '320k', 'flac', 'flac24bit'],
+       platformHealthBadges = Map<String, String>.from(
+         platformHealthBadges ?? const {},
+       );
 
   final String id;
   final String name;
@@ -1828,6 +2053,12 @@ class CustomAudioSource {
   int? avgLatencyMs;
   bool isBuiltInRepoOrigin;
 
+  /// 是否置顶优先调度（置顶源在未熔断时优先进入并发竞速梯队并展示在列表最上方）
+  bool isPinned;
+
+  /// 最近一次全平台体检结果徽章（key: tx/wy/kg/kw, value: 例如 'SQ · 180ms' 或 '×'）
+  final Map<String, String> platformHealthBadges;
+
   Map<String, dynamic> toJson() => {
     'id': id,
     'name': name,
@@ -1844,6 +2075,9 @@ class CustomAudioSource {
     'isInvalid': isInvalid,
     if (avgLatencyMs != null) 'avgLatencyMs': avgLatencyMs,
     'isBuiltInRepoOrigin': isBuiltInRepoOrigin,
+    if (isPinned) 'isPinned': isPinned,
+    if (platformHealthBadges.isNotEmpty)
+      'platformHealthBadges': platformHealthBadges,
   };
 
   factory CustomAudioSource.fromJson(Map<String, dynamic> json) =>
@@ -1869,7 +2103,638 @@ class CustomAudioSource {
         isInvalid: (json['isInvalid'] as bool?) ?? false,
         avgLatencyMs: (json['avgLatencyMs'] as num?)?.toInt(),
         isBuiltInRepoOrigin: (json['isBuiltInRepoOrigin'] as bool?) ?? false,
+        isPinned: (json['isPinned'] as bool?) ?? false,
+        platformHealthBadges: (json['platformHealthBadges'] as Map?)?.map(
+          (k, v) => MapEntry(k.toString(), v.toString()),
+        ),
       );
+}
+
+/// 律动空间与全站智能推荐个性化画像记忆配置（全链路持久化 + 备份恢复）
+class DiscoveryTastePreferenceConfig {
+  DiscoveryTastePreferenceConfig({
+    double exploreBalance = 0.42,
+    this.lastVibeModeId = 'familiar',
+    this.lastSpatialEqPreset = '纯净直通',
+    this.lastDiscoveryPlatformId = 'xiangyue',
+    this.onlyUnheardInDiscovery = false,
+    int trackCooldownHours = 24,
+    this.quickSkipBlacklistEnabled = true,
+    int quickSkipBlacklistSeconds = quickSkipBlacklistThresholdSeconds,
+    this.totalCompletedCount = 0,
+    this.totalQuickSkipCount = 0,
+    List<String>? dislikedSongIds,
+    List<String>? dislikedTrackKeys,
+    Map<String, int>? dislikedArtistCounts,
+    Map<String, double>? artistAffinityBoosts,
+    Map<String, double>? categoryAffinityScores,
+    List<String>? recentCategoryIds,
+    Map<String, int>? trackLastPlayedAtMs,
+    List<Map<String, dynamic>>? recentBehaviorEvents,
+  }) : exploreBalance = exploreBalance.clamp(0.0, 1.0).toDouble(),
+       trackCooldownHours = trackCooldownHours.clamp(0, 168),
+       quickSkipBlacklistSeconds = quickSkipBlacklistSeconds.clamp(5, 120),
+       dislikedSongIds = List<String>.from(dislikedSongIds ?? const []),
+       dislikedTrackKeys = List<String>.from(dislikedTrackKeys ?? const []),
+       dislikedArtistCounts = Map<String, int>.from(
+         dislikedArtistCounts ?? const {},
+       ),
+       artistAffinityBoosts = Map<String, double>.from(
+         artistAffinityBoosts ?? const {},
+       ),
+       categoryAffinityScores = Map<String, double>.from(
+         categoryAffinityScores ?? const {},
+       ),
+       recentCategoryIds = List<String>.from(recentCategoryIds ?? const []),
+       trackLastPlayedAtMs = Map<String, int>.from(
+         trackLastPlayedAtMs ?? const {},
+       ),
+       recentBehaviorEvents = [
+         for (final e in recentBehaviorEvents ?? const <Map<String, dynamic>>[])
+           Map<String, dynamic>.from(e),
+       ];
+
+  /// 0.0 = 极度熟悉（100% 熟悉舒适区），1.0 = 极度探索（100% 探索新声）
+  double exploreBalance;
+
+  /// 上次选中的享乐沉浸播放模式 ID（如 familiar / explore / resonance / trending / audiophile / deepNight）
+  String lastVibeModeId;
+
+  /// 上次选中的空间听感 EQ 预设名称
+  String lastSpatialEqPreset;
+
+  /// 上次在双击《享乐 · 发现推荐》广场中主动选中的音乐平台 ID
+  String lastDiscoveryPlatformId;
+
+  /// 在发现推荐广场「猜你喜欢」中是否优先只展示尚未收藏/常听的未听新声
+  bool onlyUnheardInDiscovery;
+
+  /// 单曲听完后的防复推冷却时长（小时）：0=关闭，默认 24 小时内不再重复推荐同一首歌
+  int trackCooldownHours;
+
+  /// 是否开启「快切自动加入不推荐黑名单」（默认开启）
+  bool quickSkipBlacklistEnabled;
+
+  /// 快切自动拉黑的时长阈值（秒）：默认 30 秒，允许范围 5–120 秒
+  int quickSkipBlacklistSeconds;
+
+  /// 单曲上次完播/深度聆听的毫秒时间戳（key 为 `title_lower|artist_lower`）
+  final Map<String, int> trackLastPlayedAtMs;
+
+  /// 累计完整播放次数（用于真实完播率/跳过率算法指标）
+  int totalCompletedCount;
+
+  /// 累计 20 秒内快切跳过次数（隐式弱负反馈指标）
+  int totalQuickSkipCount;
+
+  /// 三时间窗口（短期24h / 中期7d / 长期90d）动态兴趣行为事件流（最多保留 300 条）
+  /// 每条结构: `{'ts': int, 'artist': String, 'mood': String, 'type': String, 'w': double}`
+  final List<Map<String, dynamic>> recentBehaviorEvents;
+
+  int get completionRatePercent {
+    final total = totalCompletedCount + totalQuickSkipCount;
+    if (total <= 0) return 0;
+    return ((totalCompletedCount / total) * 100).round().clamp(0, 100);
+  }
+
+  int get quickSkipRatePercent {
+    final total = totalCompletedCount + totalQuickSkipCount;
+    if (total <= 0) return 0;
+    return ((totalQuickSkipCount / total) * 100).round().clamp(0, 100);
+  }
+
+  /// 用户左滑丢弃 / 标记不喜欢的歌曲 ID 黑名单（永久不再推荐）
+  final List<String> dislikedSongIds;
+
+  /// 用户左滑丢弃 / 标记不喜欢的规范化曲目键（`title_lower|artist_lower`），跨平台防复推
+  final List<String> dislikedTrackKeys;
+
+  /// 歌手被标记不喜欢/快切的累计负反馈次数（用于同歌手降权与屏蔽）
+  final Map<String, int> dislikedArtistCounts;
+
+  /// 用户完播、收藏、主动点播积累的歌手正向亲和加分（key 为小写主歌手名）
+  final Map<String, double> artistAffinityBoosts;
+
+  /// 用户点击与聆听分类卡片积累的分类偏好权重（key 为 MusicCategoryTile.id）
+  final Map<String, double> categoryAffinityScores;
+
+  /// 最近探索过的分类 ID 列表（最新在前，最多保留 12 个）
+  final List<String> recentCategoryIds;
+
+  static String normalizeTrackKey(String title, String artist) =>
+      '${title.trim().toLowerCase()}|${artist.trim().toLowerCase()}';
+
+  static List<String> splitArtistKeys(String rawArtist) {
+    final parts = rawArtist.split(
+      RegExp(r'\s*/\s*|、|,|，|&|\s+feat\.?\s+', caseSensitive: false),
+    );
+    final out = <String>[];
+    for (final p in parts) {
+      final clean = p.trim().toLowerCase();
+      if (clean.isEmpty || clean == '未知歌手' || clean == 'unknown') continue;
+      if (!out.contains(clean)) out.add(clean);
+    }
+    return out;
+  }
+
+  /// 已屏蔽不喜欢的唯一歌曲总数
+  int get dislikedTrackCount =>
+      math.max(dislikedTrackKeys.length, dislikedSongIds.length);
+
+  /// 判断某首歌曲是否已被用户左滑丢弃拉黑（支持 ID 或 歌名+歌手 跨平台双重拦截）
+  bool isTrackDisliked({String? id, required String title, required String artist}) {
+    if (id != null && id.isNotEmpty && dislikedSongIds.contains(id)) {
+      return true;
+    }
+    final key = normalizeTrackKey(title, artist);
+    if (key != '|' && dislikedTrackKeys.contains(key)) {
+      return true;
+    }
+    return false;
+  }
+
+  /// 记录用户左滑丢弃不喜欢某首歌曲（永久黑名单 + 歌手负反馈降权）
+  void recordDislikedTrack({
+    required String id,
+    required String title,
+    required String artist,
+  }) {
+    if (id.trim().isNotEmpty && !dislikedSongIds.contains(id.trim())) {
+      dislikedSongIds.insert(0, id.trim());
+      if (dislikedSongIds.length > 1500) {
+        dislikedSongIds.removeRange(1500, dislikedSongIds.length);
+      }
+    }
+    final key = normalizeTrackKey(title, artist);
+    if (key != '|' && !dislikedTrackKeys.contains(key)) {
+      dislikedTrackKeys.insert(0, key);
+      if (dislikedTrackKeys.length > 1500) {
+        dislikedTrackKeys.removeRange(1500, dislikedTrackKeys.length);
+      }
+    }
+    for (final ak in splitArtistKeys(artist)) {
+      dislikedArtistCounts[ak] = (dislikedArtistCounts[ak] ?? 0) + 1;
+      if (artistAffinityBoosts.containsKey(ak)) {
+        final next = (artistAffinityBoosts[ak]! - 1.5);
+        if (next <= 0.1) {
+          artistAffinityBoosts.remove(ak);
+        } else {
+          artistAffinityBoosts[ak] = next;
+        }
+      }
+    }
+  }
+
+  /// 撤销刚丢弃的不喜欢歌曲（支持用户误滑后悔恢复）
+  void undoDislikedTrack({
+    required String id,
+    required String title,
+    required String artist,
+  }) {
+    dislikedSongIds.remove(id.trim());
+    dislikedTrackKeys.remove(normalizeTrackKey(title, artist));
+    for (final ak in splitArtistKeys(artist)) {
+      final cur = dislikedArtistCounts[ak] ?? 0;
+      if (cur <= 1) {
+        dislikedArtistCounts.remove(ak);
+      } else {
+        dislikedArtistCounts[ak] = cur - 1;
+      }
+    }
+  }
+
+  /// 记录单曲完播或深度聆听时间，用于「听完后 N 小时内不再重复推荐」冷却保护
+  void recordTrackPlayed({
+    required String title,
+    required String artist,
+    DateTime? now,
+  }) {
+    final key = normalizeTrackKey(title, artist);
+    if (key == '|') return;
+    final ts = (now ?? DateTime.now()).millisecondsSinceEpoch;
+    trackLastPlayedAtMs[key] = ts;
+    if (trackLastPlayedAtMs.length > 800) {
+      final entries = trackLastPlayedAtMs.entries.toList()
+        ..sort((a, b) => b.value.compareTo(a.value));
+      trackLastPlayedAtMs
+        ..clear()
+        ..addEntries(entries.take(640));
+    }
+  }
+
+  /// 判断单曲当前是否处于「听完冷却期」内（默认 24 小时内不再重复推荐）
+  bool isTrackInCooldown({
+    required String title,
+    required String artist,
+    DateTime? now,
+  }) {
+    if (trackCooldownHours <= 0) return false;
+    final key = normalizeTrackKey(title, artist);
+    final lastMs = trackLastPlayedAtMs[key];
+    if (lastMs == null) return false;
+    final nowMs = (now ?? DateTime.now()).millisecondsSinceEpoch;
+    final cooldownMs = trackCooldownHours * 3600 * 1000;
+    return nowMs >= lastMs && (nowMs - lastMs) < cooldownMs;
+  }
+
+  /// 返回单曲上次播放时间戳（毫秒，未记录返回 0）
+  int lastPlayedTimestampMs({required String title, required String artist}) {
+    return trackLastPlayedAtMs[normalizeTrackKey(title, artist)] ?? 0;
+  }
+
+  /// 当前仍处于冷却保护期内的歌曲总数
+  int activeCooldownCount({DateTime? now}) {
+    if (trackCooldownHours <= 0 || trackLastPlayedAtMs.isEmpty) return 0;
+    final nowMs = (now ?? DateTime.now()).millisecondsSinceEpoch;
+    final cooldownMs = trackCooldownHours * 3600 * 1000;
+    int count = 0;
+    for (final ts in trackLastPlayedAtMs.values) {
+      if (nowMs >= ts && (nowMs - ts) < cooldownMs) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  /// 清空所有听歌冷却记录（立即恢复全部曲目可被推荐）
+  void clearCooldownHistory() {
+    trackLastPlayedAtMs.clear();
+  }
+
+  void _appendBehaviorEvent({
+    required String artist,
+    required String type,
+    required double weight,
+    String? mood,
+    DateTime? now,
+  }) {
+    final primary = splitArtistKeys(artist);
+    final artistKey = primary.isNotEmpty ? primary.first : artist.trim().toLowerCase();
+    final moodKey = (mood ?? '').trim().toLowerCase();
+    if (artistKey.isEmpty && moodKey.isEmpty) return;
+    recentBehaviorEvents.insert(0, <String, dynamic>{
+      'ts': (now ?? DateTime.now()).millisecondsSinceEpoch,
+      'artist': artistKey,
+      'mood': moodKey,
+      'type': type,
+      'w': weight,
+    });
+    if (recentBehaviorEvents.length > 300) {
+      recentBehaviorEvents.removeRange(300, recentBehaviorEvents.length);
+    }
+  }
+
+  /// 三时间窗口（短期 ≤24h ×1.8 / 中期 1~7d ×1.0 / 长期 7~90d ×0.55）动态兴趣亲和度
+  /// 短期连续听同类风格时快速响应提权，同时受上限约束绝不冲垮长期收藏画像
+  double dynamicWindowAffinity({
+    required String artist,
+    String? mood,
+    DateTime? now,
+  }) {
+    if (recentBehaviorEvents.isEmpty) return 0.0;
+    final nowMs = (now ?? DateTime.now()).millisecondsSinceEpoch;
+    const h24 = 24 * 3600 * 1000;
+    const d7 = 7 * h24;
+    const d90 = 90 * h24;
+    final artistKeys = splitArtistKeys(artist).toSet();
+    final moodKey = (mood ?? '').trim().toLowerCase();
+
+    double shortTerm = 0.0;
+    double midTerm = 0.0;
+    double longTerm = 0.0;
+
+    for (final ev in recentBehaviorEvents) {
+      final ts = (ev['ts'] as num?)?.toInt() ?? 0;
+      if (ts <= 0 || nowMs < ts) continue;
+      final age = nowMs - ts;
+      if (age > d90) continue;
+
+      final evArtist = (ev['artist'] as String?) ?? '';
+      final evMood = (ev['mood'] as String?) ?? '';
+      final w = (ev['w'] as num?)?.toDouble() ?? 0.0;
+
+      double match = 0.0;
+      if (evArtist.isNotEmpty && artistKeys.contains(evArtist)) {
+        match += 1.0;
+      }
+      if (moodKey.isNotEmpty && evMood.isNotEmpty && evMood == moodKey) {
+        match += 0.45;
+      }
+      if (match == 0.0) continue;
+
+      final delta = w * match;
+      if (age <= h24) {
+        shortTerm += delta * 1.8;
+      } else if (age <= d7) {
+        midTerm += delta * 1.0;
+      } else {
+        longTerm += delta * 0.55;
+      }
+    }
+
+    return shortTerm.clamp(-14.0, 18.0) +
+        midTerm.clamp(-12.0, 14.0) +
+        longTerm.clamp(-10.0, 12.0);
+  }
+
+  /// 最近 24 小时短期兴趣升温摘要（用于算法分析面板实时呈现）
+  String shortTermDriftSummary({DateTime? now}) {
+    if (recentBehaviorEvents.isEmpty) return '暂无短期漂移';
+    final nowMs = (now ?? DateTime.now()).millisecondsSinceEpoch;
+    const h24 = 24 * 3600 * 1000;
+    final moodScores = <String, double>{};
+    final artistScores = <String, double>{};
+    for (final ev in recentBehaviorEvents) {
+      final ts = (ev['ts'] as num?)?.toInt() ?? 0;
+      if (ts <= 0 || nowMs < ts || (nowMs - ts) > h24) continue;
+      final w = (ev['w'] as num?)?.toDouble() ?? 0.0;
+      if (w <= 0) continue;
+      final m = (ev['mood'] as String?) ?? '';
+      final a = (ev['artist'] as String?) ?? '';
+      if (m.isNotEmpty) moodScores[m] = (moodScores[m] ?? 0.0) + w;
+      if (a.isNotEmpty) artistScores[a] = (artistScores[a] ?? 0.0) + w;
+    }
+    if (artistScores.isEmpty && moodScores.isEmpty) return '24h 平稳聆听';
+    final topA = artistScores.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    if (topA.isNotEmpty) {
+      return '24h 升温 · ${topA.first.key}';
+    }
+    final topM = moodScores.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    return '24h 情绪偏爱 · ${topM.first.key}';
+  }
+
+  /// 记录用户完播 / 深度聆听 / 收藏带来的正向歌手亲和度成长
+  void recordPositiveListen({
+    required String artist,
+    double boost = 1.0,
+    String? activeCategoryId,
+    String? mood,
+    bool isCompletion = false,
+    DateTime? now,
+  }) {
+    if (isCompletion) {
+      totalCompletedCount++;
+    }
+    for (final ak in splitArtistKeys(artist)) {
+      final next = ((artistAffinityBoosts[ak] ?? 0.0) + boost).clamp(0.0, 60.0);
+      artistAffinityBoosts[ak] = next.toDouble();
+    }
+    if (artistAffinityBoosts.length > 300) {
+      final entries = artistAffinityBoosts.entries.toList()
+        ..sort((a, b) => b.value.compareTo(a.value));
+      artistAffinityBoosts
+        ..clear()
+        ..addEntries(entries.take(240));
+    }
+    if (activeCategoryId != null && activeCategoryId.isNotEmpty) {
+      recordCategoryEngagement(activeCategoryId, delta: boost * 0.6);
+    }
+    _appendBehaviorEvent(
+      artist: artist,
+      type: isCompletion ? 'complete' : 'positive',
+      weight: boost * 2.2,
+      mood: mood,
+      now: now,
+    );
+  }
+
+  /// 30 秒内手动切歌即视为不喜欢并计入不推荐黑名单的默认时长阈值（秒）
+  static const int quickSkipBlacklistThresholdSeconds = 30;
+
+  /// 判断本次手动切歌是否应将当前曲目计入不推荐黑名单：
+  /// - 仅在 [enabled] 为 true 且播放进度小于 [thresholdSeconds] 时命中；
+  /// - 非推荐歌单可开启 [requireMinPlaySeconds] 防止 0–1 秒连续连点找歌误伤；
+  /// - 短音频若已听满 65% 则视为完听不误拉黑。
+  static bool shouldBlacklistOnQuickSkip({
+    required Duration position,
+    Duration totalDuration = Duration.zero,
+    bool enabled = true,
+    int thresholdSeconds = quickSkipBlacklistThresholdSeconds,
+    bool requireMinPlaySeconds = false,
+  }) {
+    if (!enabled || thresholdSeconds <= 0) return false;
+    final posSec = position.inSeconds;
+    if (posSec >= thresholdSeconds) return false;
+    if (requireMinPlaySeconds && posSec < 2) return false;
+    final totalSec = totalDuration.inSeconds;
+    if (totalSec > 0 &&
+        totalSec <= thresholdSeconds + 15 &&
+        posSec / totalSec >= 0.65) {
+      return false;
+    }
+    return true;
+  }
+
+  /// 按当前用户配置的开关与秒数阈值判断本次快切是否应自动拉黑
+  bool shouldBlacklistQuickSkipFor({
+    required Duration position,
+    Duration totalDuration = Duration.zero,
+    bool requireMinPlaySeconds = false,
+  }) {
+    return shouldBlacklistOnQuickSkip(
+      position: position,
+      totalDuration: totalDuration,
+      enabled: quickSkipBlacklistEnabled,
+      thresholdSeconds: quickSkipBlacklistSeconds,
+      requireMinPlaySeconds: requireMinPlaySeconds,
+    );
+  }
+
+  /// 记录用户快切跳过（支持将 30 秒内切歌同步计入不推荐黑名单，并收敛歌手过热权重、计入跳过率）
+  void recordQuickSkip({
+    required String artist,
+    String? mood,
+    DateTime? now,
+    String? trackId,
+    String? title,
+    bool blacklistTrack = false,
+  }) {
+    totalQuickSkipCount++;
+    if (blacklistTrack &&
+        ((trackId != null && trackId.trim().isNotEmpty) ||
+            (title != null && title.trim().isNotEmpty))) {
+      recordDislikedTrack(
+        id: trackId ?? '',
+        title: title ?? '',
+        artist: artist,
+      );
+    }
+    for (final ak in splitArtistKeys(artist)) {
+      if (artistAffinityBoosts.containsKey(ak)) {
+        final next = artistAffinityBoosts[ak]! - 0.35;
+        if (next <= 0.1) {
+          artistAffinityBoosts.remove(ak);
+        } else {
+          artistAffinityBoosts[ak] = next;
+        }
+      }
+    }
+    _appendBehaviorEvent(
+      artist: artist,
+      type: 'skip',
+      weight: -1.8,
+      mood: mood,
+      now: now,
+    );
+  }
+
+  /// 记录分类卡片点击与深度探索偏好
+  void recordCategoryEngagement(String categoryId, {double delta = 1.5}) {
+    final cid = categoryId.trim();
+    if (cid.isEmpty) return;
+    categoryAffinityScores[cid] =
+        ((categoryAffinityScores[cid] ?? 0.0) + delta).clamp(0.0, 100.0).toDouble();
+    recentCategoryIds.remove(cid);
+    recentCategoryIds.insert(0, cid);
+    if (recentCategoryIds.length > 12) {
+      recentCategoryIds.removeRange(12, recentCategoryIds.length);
+    }
+  }
+
+  /// 计算指定歌手的综合隐式反馈修正分（正反馈加分 - 负反馈扣分）
+  double artistFeedbackScore(String artist) {
+    double score = 0.0;
+    for (final ak in splitArtistKeys(artist)) {
+      score += (artistAffinityBoosts[ak] ?? 0.0) * 3.2;
+      final dislikes = dislikedArtistCounts[ak] ?? 0;
+      if (dislikes > 0) {
+        score -= dislikes >= 3 ? 36.0 + dislikes * 6.0 : dislikes * 11.0;
+      }
+    }
+    return score;
+  }
+
+  /// 返回按偏好得分降序排列的 Top 分类 ID
+  List<String> topCategoryIds({int limit = 4}) {
+    final entries = categoryAffinityScores.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    final out = <String>[
+      for (final e in entries)
+        if (e.value > 0) e.key,
+    ];
+    for (final r in recentCategoryIds) {
+      if (!out.contains(r)) out.add(r);
+    }
+    return out.take(limit).toList(growable: false);
+  }
+
+  Map<String, dynamic> toJson() => {
+    'exploreBalance': exploreBalance,
+    'lastVibeModeId': lastVibeModeId,
+    'lastSpatialEqPreset': lastSpatialEqPreset,
+    'lastDiscoveryPlatformId': lastDiscoveryPlatformId,
+    'onlyUnheardInDiscovery': onlyUnheardInDiscovery,
+    'trackCooldownHours': trackCooldownHours,
+    'quickSkipBlacklistEnabled': quickSkipBlacklistEnabled,
+    'quickSkipBlacklistSeconds': quickSkipBlacklistSeconds,
+    'totalCompletedCount': totalCompletedCount,
+    'totalQuickSkipCount': totalQuickSkipCount,
+    'dislikedSongIds': dislikedSongIds,
+    'dislikedTrackKeys': dislikedTrackKeys,
+    'dislikedArtistCounts': dislikedArtistCounts,
+    'artistAffinityBoosts': artistAffinityBoosts,
+    'categoryAffinityScores': categoryAffinityScores,
+    'recentCategoryIds': recentCategoryIds,
+    'trackLastPlayedAtMs': trackLastPlayedAtMs,
+    'recentBehaviorEvents': recentBehaviorEvents,
+  };
+
+  factory DiscoveryTastePreferenceConfig.fromJson(Map<String, dynamic> json) {
+    final rawDislikedArtists = <String, int>{};
+    if (json['dislikedArtistCounts'] is Map) {
+      (json['dislikedArtistCounts'] as Map).forEach((k, v) {
+        final c = (v as num?)?.toInt() ?? 0;
+        if (c > 0) rawDislikedArtists[k.toString()] = c;
+      });
+    }
+    final rawBoosts = <String, double>{};
+    if (json['artistAffinityBoosts'] is Map) {
+      (json['artistAffinityBoosts'] as Map).forEach((k, v) {
+        final d = (v as num?)?.toDouble() ?? 0.0;
+        if (d > 0) rawBoosts[k.toString()] = d;
+      });
+    }
+    final rawCatScores = <String, double>{};
+    if (json['categoryAffinityScores'] is Map) {
+      (json['categoryAffinityScores'] as Map).forEach((k, v) {
+        final d = (v as num?)?.toDouble() ?? 0.0;
+        if (d > 0) rawCatScores[k.toString()] = d;
+      });
+    }
+    final rawLastPlayed = <String, int>{};
+    if (json['trackLastPlayedAtMs'] is Map) {
+      (json['trackLastPlayedAtMs'] as Map).forEach((k, v) {
+        final ts = (v as num?)?.toInt() ?? 0;
+        if (ts > 0) rawLastPlayed[k.toString()] = ts;
+      });
+    }
+    return DiscoveryTastePreferenceConfig(
+      exploreBalance: ((json['exploreBalance'] as num?)?.toDouble() ?? 0.42)
+          .clamp(0.0, 1.0),
+      lastVibeModeId: (json['lastVibeModeId'] as String?) ?? 'familiar',
+      lastSpatialEqPreset:
+          (json['lastSpatialEqPreset'] as String?) ?? '纯净直通',
+      lastDiscoveryPlatformId:
+          (json['lastDiscoveryPlatformId'] as String?) ?? 'xiangyue',
+      onlyUnheardInDiscovery:
+          (json['onlyUnheardInDiscovery'] as bool?) ?? false,
+      trackCooldownHours:
+          ((json['trackCooldownHours'] as num?)?.toInt() ?? 24).clamp(0, 168),
+      quickSkipBlacklistEnabled:
+          (json['quickSkipBlacklistEnabled'] as bool?) ?? true,
+      quickSkipBlacklistSeconds:
+          ((json['quickSkipBlacklistSeconds'] as num?)?.toInt() ??
+                  quickSkipBlacklistThresholdSeconds)
+              .clamp(5, 120),
+      totalCompletedCount:
+          ((json['totalCompletedCount'] as num?)?.toInt() ?? 0).clamp(0, 999999),
+      totalQuickSkipCount:
+          ((json['totalQuickSkipCount'] as num?)?.toInt() ?? 0).clamp(0, 999999),
+      dislikedSongIds: (json['dislikedSongIds'] as List<dynamic>? ?? const [])
+          .map((e) => e.toString())
+          .where((e) => e.isNotEmpty)
+          .toList(),
+      dislikedTrackKeys:
+          (json['dislikedTrackKeys'] as List<dynamic>? ?? const [])
+              .map((e) => e.toString())
+              .where((e) => e.isNotEmpty)
+              .toList(),
+      dislikedArtistCounts: rawDislikedArtists,
+      artistAffinityBoosts: rawBoosts,
+      categoryAffinityScores: rawCatScores,
+      recentCategoryIds:
+          (json['recentCategoryIds'] as List<dynamic>? ?? const [])
+              .map((e) => e.toString())
+              .where((e) => e.isNotEmpty)
+              .toList(),
+      trackLastPlayedAtMs: rawLastPlayed,
+      recentBehaviorEvents: (json['recentBehaviorEvents'] as List<dynamic>? ?? const [])
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .take(300)
+          .toList(),
+    );
+  }
+}
+
+/// 长时间未播放自动触发的后台策略
+enum IdleAutoAction {
+  releaseBackground,
+  exitApp;
+
+  String get label => switch (this) {
+    IdleAutoAction.releaseBackground => '仅释放后台（推荐）',
+    IdleAutoAction.exitApp => '释放后台并退出 App',
+  };
+
+  static IdleAutoAction fromName(String? raw) {
+    if (raw == IdleAutoAction.exitApp.name) {
+      return IdleAutoAction.exitApp;
+    }
+    return IdleAutoAction.releaseBackground;
+  }
 }
 
 /// 《享乐》全局专业设置总模型
@@ -1892,6 +2757,8 @@ class PlayerSettings {
     this.themePreset = AppThemePreset.freshGreen,
     this.globalFixedThemeEnabled = false,
     this.hasRunInitialSourceAutoSetup = false,
+    this.lastFullSourceCheckupAtMs = 0,
+    this.lastOnlineRepoProbeAtMs = 0,
     this.enableBubbleAnimation = true,
     this.customFontFilePath = '',
     this.customFontDisplayName = '',
@@ -1902,17 +2769,28 @@ class PlayerSettings {
     this.customComponentBgOpacity = 0.34,
     this.customSettingsBgImagePath = '',
     this.customSettingsBgOpacity = 0.22,
+    this.sideDrawerPlayPromptEnabled = true,
+    this.idleAutoReleaseEnabled = false,
+    int idleAutoReleaseMinutes = 30,
+    this.idleAutoAction = IdleAutoAction.releaseBackground,
+    this.appIconPresetId = 'default',
+    this.customAppIconImagePath = '',
+    this.customAppIconLabel = '享乐',
     String activeLibraryKey = 'src:src_local_default',
     List<String>? activeLibraryKeys,
     this.playlistMultiCombineMode = true,
     List<String>? playlistHiddenLabelKeys,
     List<String>? playlistShownLabelKeys,
-  }) : librarySources = librarySources ?? _defaultSources(),
+    DiscoveryTastePreferenceConfig? discoveryPreference,
+  }) : idleAutoReleaseMinutes = idleAutoReleaseMinutes.clamp(5, 240),
+       librarySources = librarySources ?? _defaultSources(),
        platforms = platforms ?? _defaultPlatforms(),
        lyrics = lyrics ?? LyricsAdaptConfig(),
        audio = audio ?? AudioEngineConfig(),
        download = download ?? DownloadConfig(),
        gitee = gitee ?? GiteeConfig(),
+       discoveryPreference =
+           discoveryPreference ?? DiscoveryTastePreferenceConfig(),
        customPlaylists = customPlaylists ?? [],
        customSources = customSources ?? [],
        sourceRepos = sourceRepos ?? _defaultSourceRepos(),
@@ -1935,6 +2813,7 @@ class PlayerSettings {
   final AudioEngineConfig audio;
   final DownloadConfig download;
   final GiteeConfig gitee;
+  final DiscoveryTastePreferenceConfig discoveryPreference;
   final List<CustomPlaylist> customPlaylists;
   final List<CustomAudioSource> customSources;
   final List<AudioSourceRepoConfig> sourceRepos;
@@ -1950,6 +2829,12 @@ class PlayerSettings {
 
   /// 是否已执行过首次启动最优多平台音源自动检测下载
   bool hasRunInitialSourceAutoSetup;
+
+  /// 上次全量音源（内置 + 自定义）全平台有效性自动巡检的毫秒时间戳（用于每 24 小时自动巡检与最优置顶）
+  int lastFullSourceCheckupAtMs;
+
+  /// 上次在线音源仓库只读探测的毫秒时间戳（用于每 24 小时后台发现未安装优质源并展示提示）
+  int lastOnlineRepoProbeAtMs;
   bool enableBubbleAnimation;
 
   /// 全局自定义本地字体文件路径与显示名（空字符串代表使用系统默认字体）
@@ -1968,6 +2853,23 @@ class PlayerSettings {
   /// 设置中心与弹窗面板自定义背景图片路径与不透明度（0.06~0.55）
   String customSettingsBgImagePath;
   double customSettingsBgOpacity;
+
+  /// 展开侧滑「律动空间」且当前播放非律动空间曲目时，是否弹窗询问切换播放（默认 true；勾选不再提示后置 false，可在设置中重新开启）
+  bool sideDrawerPlayPromptEnabled;
+
+  /// 是否开启「长时间未播放自动释放后台 / 退出 App」（默认关闭）
+  bool idleAutoReleaseEnabled;
+
+  /// 长时间未播放自动触发时长（分钟）：默认 30 分钟，范围 5–240 分钟
+  int idleAutoReleaseMinutes;
+
+  /// 长时间未播放到期后的动作：仅释放后台前台服务 或 直接退出 App
+  IdleAutoAction idleAutoAction;
+
+  /// 自定义本 App 桌面图标预设 ID（default / emerald / obsidian / sunset / pure_white）及相册自定义快捷图标配置
+  String appIconPresetId;
+  String customAppIconImagePath;
+  String customAppIconLabel;
 
   /// 当前正在组合/显示的一个或多个曲库/歌单标识列表（支持单选或多库组合）：
   /// - `fav`：收藏夹（我喜欢的音乐）
@@ -2095,7 +2997,7 @@ class PlayerSettings {
     AudioSourceRepoConfig(
       id: 'repo_lx_77f77',
       name: '洛雪优质无损源 (77f77)',
-      url: 'https://77f77.48364836.xyz/lx/?dir=V120609-%E5%AE%89%E5%8D%936%E5%85%BC%E5%AE%B9%2F%E4%BC%98%E8%B4%A8%2F',
+      url: 'https://77f77.48364836.xyz/lx/?dir=V270101%2F%E4%BC%98%E8%B4%A8%2F',
       isDefault: true,
     ),
     AudioSourceRepoConfig(
@@ -2133,6 +3035,7 @@ class PlayerSettings {
     'audio': audio.toJson(),
     'download': download.toJson(),
     'gitee': gitee.toJson(),
+    'discoveryPreference': discoveryPreference.toJson(),
     'customPlaylists': customPlaylists.map((p) => p.toJson()).toList(),
     'customSources': customSources.map((c) => c.toJson()).toList(),
     'sourceRepos': sourceRepos.map((r) => r.toJson()).toList(),
@@ -2144,6 +3047,8 @@ class PlayerSettings {
     'themePreset': themePreset.name,
     'globalFixedThemeEnabled': globalFixedThemeEnabled,
     'hasRunInitialSourceAutoSetup': hasRunInitialSourceAutoSetup,
+    'lastFullSourceCheckupAtMs': lastFullSourceCheckupAtMs,
+    'lastOnlineRepoProbeAtMs': lastOnlineRepoProbeAtMs,
     'enableBubbleAnimation': enableBubbleAnimation,
     'customFontFilePath': customFontFilePath,
     'customFontDisplayName': customFontDisplayName,
@@ -2154,6 +3059,13 @@ class PlayerSettings {
     'customComponentBgOpacity': customComponentBgOpacity,
     'customSettingsBgImagePath': customSettingsBgImagePath,
     'customSettingsBgOpacity': customSettingsBgOpacity,
+    'sideDrawerPlayPromptEnabled': sideDrawerPlayPromptEnabled,
+    'idleAutoReleaseEnabled': idleAutoReleaseEnabled,
+    'idleAutoReleaseMinutes': idleAutoReleaseMinutes,
+    'idleAutoAction': idleAutoAction.name,
+    'appIconPresetId': appIconPresetId,
+    'customAppIconImagePath': customAppIconImagePath,
+    'customAppIconLabel': customAppIconLabel,
     'activeLibraryKey': activeLibraryKey,
     'activeLibraryKeys': activeLibraryKeys,
     'playlistMultiCombineMode': playlistMultiCombineMode,
@@ -2242,6 +3154,11 @@ class PlayerSettings {
       gitee: json['gitee'] is Map<String, dynamic>
           ? GiteeConfig.fromJson(json['gitee'] as Map<String, dynamic>)
           : null,
+      discoveryPreference: json['discoveryPreference'] is Map<String, dynamic>
+          ? DiscoveryTastePreferenceConfig.fromJson(
+              json['discoveryPreference'] as Map<String, dynamic>,
+            )
+          : null,
       customPlaylists: rawPlaylists,
       customSources: rawCustomSources,
       sourceRepos: mergedRepos,
@@ -2256,6 +3173,12 @@ class PlayerSettings {
           (json['globalFixedThemeEnabled'] as bool?) ?? false,
       hasRunInitialSourceAutoSetup:
           (json['hasRunInitialSourceAutoSetup'] as bool?) ?? false,
+      lastFullSourceCheckupAtMs:
+          ((json['lastFullSourceCheckupAtMs'] as num?)?.toInt() ?? 0)
+              .clamp(0, 1 << 62),
+      lastOnlineRepoProbeAtMs:
+          ((json['lastOnlineRepoProbeAtMs'] as num?)?.toInt() ?? 0)
+              .clamp(0, 1 << 62),
       enableBubbleAnimation: (json['enableBubbleAnimation'] as bool?) ?? true,
       customFontFilePath: (json['customFontFilePath'] as String?) ?? '',
       customFontDisplayName: (json['customFontDisplayName'] as String?) ?? '',
@@ -2277,6 +3200,23 @@ class PlayerSettings {
       customSettingsBgOpacity:
           ((json['customSettingsBgOpacity'] as num?)?.toDouble() ?? 0.22)
               .clamp(0.06, 0.55),
+      sideDrawerPlayPromptEnabled:
+          (json['sideDrawerPlayPromptEnabled'] as bool?) ?? true,
+      idleAutoReleaseEnabled:
+          (json['idleAutoReleaseEnabled'] as bool?) ?? false,
+      idleAutoReleaseMinutes:
+          ((json['idleAutoReleaseMinutes'] as num?)?.toInt() ?? 30)
+              .clamp(5, 240),
+      idleAutoAction: IdleAutoAction.fromName(json['idleAutoAction'] as String?),
+      appIconPresetId: (json['appIconPresetId'] as String?)?.isNotEmpty == true
+          ? (json['appIconPresetId'] as String)
+          : 'default',
+      customAppIconImagePath:
+          (json['customAppIconImagePath'] as String?) ?? '',
+      customAppIconLabel:
+          (json['customAppIconLabel'] as String?)?.trim().isNotEmpty == true
+          ? (json['customAppIconLabel'] as String).trim()
+          : '享乐',
       activeLibraryKey:
           (json['activeLibraryKey'] as String?)?.isNotEmpty == true
           ? (json['activeLibraryKey'] as String)

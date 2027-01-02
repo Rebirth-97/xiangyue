@@ -14,7 +14,11 @@ import '../models/player_settings.dart';
 import '../services/app_storage_service.dart';
 import '../services/audio_cache_service_web.dart'
     if (dart.library.io) '../services/audio_cache_service_io.dart';
+import '../services/preload_stream_proxy_web.dart'
+    if (dart.library.io) '../services/preload_stream_proxy_io.dart';
+import '../services/silence_trim_service.dart';
 import '../services/media_notification_service.dart';
+import '../services/usb_dac_service.dart';
 import '../services/config_backup_service_web.dart'
     if (dart.library.io) '../services/config_backup_service_io.dart';
 import '../services/custom_audio_source_service_web.dart'
@@ -51,6 +55,7 @@ class SettingsSheet extends StatefulWidget {
     required this.settings,
     this.currentSong,
     required this.onSettingsChanged,
+    this.onAccountSessionChanged,
     required this.onPlatformSongsImported,
     this.onAccountBatchImported,
     this.onSourceSongsScanned,
@@ -68,11 +73,13 @@ class SettingsSheet extends StatefulWidget {
     this.onAudioFxDiscreteChanged,
     this.onAudioFxBypassChanged,
     this.onOpenFullScreenLyrics,
+    this.onReplayPlayerGuide,
   });
 
   final PlayerSettings settings;
   final SongInfo? currentSong;
   final VoidCallback onSettingsChanged;
+  final VoidCallback? onAccountSessionChanged;
   final int Function(List<SongInfo> songs, ThirdPartyPlatform platform)
   onPlatformSongsImported;
   final void Function(
@@ -102,6 +109,7 @@ class SettingsSheet extends StatefulWidget {
   final VoidCallback? onAudioFxDiscreteChanged;
   final ValueChanged<bool>? onAudioFxBypassChanged;
   final VoidCallback? onOpenFullScreenLyrics;
+  final VoidCallback? onReplayPlayerGuide;
 
   @override
   State<SettingsSheet> createState() => _SettingsSheetState();
@@ -134,6 +142,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
   String? _jsBannerText;
   bool _jsBannerSuccess = true;
   bool _isTestingJsSource = false;
+  Map<String, RepoSourceProbeResult> _repoProbeCache = const {};
   String? _downloadBannerText;
   bool _isDownloadingCurrent = false;
   List<CachedAudioEntry> _cachedAudioEntries = const [];
@@ -141,6 +150,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
   String _cachedAudioDir = '';
   bool _loadingAudioCache = false;
   bool _audioCacheLoadedOnce = false;
+  late final TextEditingController _customShortcutLabelCtrl;
 
   PlayerSettings get _settings => widget.settings;
 
@@ -150,15 +160,38 @@ class _SettingsSheetState extends State<SettingsSheet> {
     _selectedTab = widget.initialTab.clamp(0, _tabs.length - 1);
     _sourceSubTab = widget.initialSourceSubTab.clamp(0, 2);
     _audioLyricsSubTab = widget.initialAudioLyricsSubTab.clamp(0, 2);
+    final initialLabel = _settings.customAppIconLabel.trim();
+    _customShortcutLabelCtrl = TextEditingController(
+      text: initialLabel.isEmpty ? '享乐' : initialLabel,
+    );
+    unawaited(_refreshRepoProbeCache());
+    unawaited(UsbDacService.instance.refreshStatus());
+  }
+
+  Future<void> _refreshRepoProbeCache() async {
+    final cached = await CustomAudioSourceService.loadCachedRepoProbeResults();
+    if (!mounted) return;
+    setState(() => _repoProbeCache = cached);
   }
 
   @override
   void dispose() {
+    _customShortcutLabelCtrl.dispose();
     super.dispose();
   }
 
   void _notifyChanged() {
     widget.onSettingsChanged();
+    if (mounted) setState(() {});
+  }
+
+  /// 仅刷新设置页中的第三方账号卡片状态并持久化，不联动音频引擎与歌词适配。
+  void _notifyAccountSessionChanged() {
+    if (widget.onAccountSessionChanged != null) {
+      widget.onAccountSessionChanged!();
+    } else {
+      widget.onSettingsChanged();
+    }
     if (mounted) setState(() {});
   }
 
@@ -645,12 +678,93 @@ class _SettingsSheetState extends State<SettingsSheet> {
 
   /// 模块 5：配置备份与恢复中心（由顶栏独立归位至核心六大模块）
   Widget _buildBackupRestoreTab() {
+    final accent = _themeAccent;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _sectionHeader(title: '配置备份与恢复', subtitle: '导出或导入全部配置与歌单'),
         const SizedBox(height: 10),
         _buildConfigBackupRestoreCard(),
+        if (widget.onReplayPlayerGuide != null) ...[
+          const SizedBox(height: 18),
+          _sectionHeader(title: '交互式新手引导', subtitle: '随时重温播放主界面的手势与核心功能'),
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: _cardBg,
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(color: _borderSoft),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                    color: accent.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Icon(
+                    Icons.explore_rounded,
+                    color: accent,
+                    size: 22,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                const Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '重放播放界面引导',
+                        style: TextStyle(
+                          color: _inkPrimary,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      SizedBox(height: 2),
+                      Text(
+                        '演示环形进度条、侧滑调音台、沉浸抽屉与镜像翻转',
+                        style: TextStyle(
+                          color: _inkSecondary,
+                          fontSize: 11.5,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton(
+                  key: const ValueKey('settings_replay_player_guide_btn'),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: accent,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 10,
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                  ),
+                  onPressed: () {
+                    Navigator.of(context).pop();
+                    widget.onReplayPlayerGuide?.call();
+                  },
+                  child: const Text(
+                    '重新体验',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
       ],
     );
   }
@@ -1033,6 +1147,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
         _buildCustomVisualSkinsCard(accent),
         const SizedBox(height: 12),
 
+        // 自定义本 App 桌面图标（内置多款桌面图标热切换 + 相册自定义桌面图标）
+        _buildCustomAppIconCard(accent),
+        const SizedBox(height: 12),
+
         // 听歌陪伴 IP 角色切换（全设置中心唯一归位入口）
         _buildIpCharacterSwitchCard(),
         const SizedBox(height: 12),
@@ -1070,9 +1188,186 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   _notifyChanged();
                 },
               ),
+              const Divider(height: 1, color: _borderSoft),
+              _switchRow(
+                title: '展开律动空间时弹窗询问切换播放',
+                subtitle: '关闭后不再弹窗：律动空间歌曲自动续播，其他歌曲需手动点播并同步播放列表',
+                value: _settings.sideDrawerPlayPromptEnabled,
+                onChanged: (v) {
+                  _settings.sideDrawerPlayPromptEnabled = v;
+                  _notifyChanged();
+                },
+              ),
+              const Divider(height: 1, color: _borderSoft),
+              _buildIdleAutoReleaseControls(),
             ],
           ),
         ),
+      ],
+    );
+  }
+
+  Widget _buildIdleAutoReleaseControls() {
+    final enabled = _settings.idleAutoReleaseEnabled;
+    final minutes = _settings.idleAutoReleaseMinutes.clamp(5, 240);
+    final action = _settings.idleAutoAction;
+    final accent = _themeAccent;
+    const durationOptions = <int>[10, 15, 30, 60, 120];
+    final subtitle = enabled
+        ? (action == IdleAutoAction.exitApp
+              ? '已开启：停止播放 $minutes 分钟后自动释放后台并退出 App'
+              : '已开启：停止播放 $minutes 分钟后自动移除通知并释放后台服务（省电不丢进度）')
+        : '关闭时暂停后媒体通知与后台服务保持常驻；开启后可按设定时长自动释放';
+    return Column(
+      key: const ValueKey('settings_idle_auto_release_section'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      '长时间未播放自动退出 / 释放后台',
+                      style: TextStyle(
+                        color: _inkPrimary,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      style: const TextStyle(
+                        color: _inkSecondary,
+                        fontSize: 11.5,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Switch.adaptive(
+                key: const ValueKey('settings_idle_auto_release_switch'),
+                value: enabled,
+                activeThumbColor: accent,
+                activeTrackColor: accent.withValues(alpha: 0.35),
+                onChanged: (v) {
+                  HapticFeedback.selectionClick();
+                  _settings.idleAutoReleaseEnabled = v;
+                  _notifyChanged();
+                },
+              ),
+            ],
+          ),
+        ),
+        if (enabled) ...[
+          const SizedBox(height: 8),
+          const Text(
+            '触发动作',
+            style: TextStyle(
+              color: _inkSecondary,
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final opt in IdleAutoAction.values)
+                GestureDetector(
+                  key: ValueKey('settings_idle_action_${opt.name}'),
+                  onTap: () {
+                    if (_settings.idleAutoAction == opt) return;
+                    HapticFeedback.selectionClick();
+                    _settings.idleAutoAction = opt;
+                    _notifyChanged();
+                  },
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 160),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: action == opt
+                          ? accent.withValues(alpha: 0.14)
+                          : _bgSurface,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: action == opt ? accent : _borderSoft,
+                      ),
+                    ),
+                    child: Text(
+                      opt.label,
+                      style: TextStyle(
+                        color: action == opt ? accent : _inkSecondary,
+                        fontSize: 12,
+                        fontWeight: action == opt
+                            ? FontWeight.w700
+                            : FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          const Text(
+            '空闲等待时长',
+            style: TextStyle(
+              color: _inkSecondary,
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final m in durationOptions)
+                GestureDetector(
+                  key: ValueKey('settings_idle_minutes_$m'),
+                  onTap: () {
+                    if (_settings.idleAutoReleaseMinutes == m) return;
+                    HapticFeedback.selectionClick();
+                    _settings.idleAutoReleaseMinutes = m;
+                    _notifyChanged();
+                  },
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 160),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: minutes == m ? accent : _bgSurface,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: minutes == m ? accent : _borderSoft,
+                      ),
+                    ),
+                    child: Text(
+                      m >= 60 ? '${m ~/ 60}小时' : '$m分钟',
+                      style: TextStyle(
+                        color: minutes == m ? Colors.white : _inkSecondary,
+                        fontSize: 12,
+                        fontWeight: minutes == m
+                            ? FontWeight.w700
+                            : FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+        ],
       ],
     );
   }
@@ -2024,6 +2319,421 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 ),
               ],
             ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCustomAppIconCard(Color accent) {
+    final activePresetId = _settings.appIconPresetId;
+    final hasCustomIcon = _settings.customAppIconImagePath.trim().isNotEmpty;
+    final customFileName = hasCustomIcon
+        ? _settings.customAppIconImagePath.replaceAll('\\', '/').split('/').last
+        : '未选择自定义图片';
+
+    return _cardWrapper(
+      key: const ValueKey('settings_custom_app_icon_card'),
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.apps_rounded, color: accent, size: 19),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text(
+                  '自定义本 App 桌面图标',
+                  style: TextStyle(
+                    color: _inkPrimary,
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              if (activePresetId != 'default')
+                TextButton(
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: () async {
+                    final res = await VisualCustomizationService.setAppLauncherIcon(
+                      'default',
+                    );
+                    if (!mounted) return;
+                    if (res.ok) {
+                      _settings.appIconPresetId = 'default';
+                      _notifyChanged();
+                    }
+                    setState(() => _visualFeedbackBanner = res.message);
+                  },
+                  child: const Text(
+                    '恢复默认',
+                    style: TextStyle(fontSize: 11.5, color: _inkSecondary),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          const Text(
+            '点击内置风格可直接原地替换桌面主图标；下方也可从相册选图创建桌面快捷方式。',
+            style: TextStyle(color: _inkSecondary, fontSize: 11.5, height: 1.35),
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: VisualCustomizationService.appIconPresets.map((preset) {
+              final selected = activePresetId == preset.id;
+              return InkWell(
+                key: ValueKey('app_icon_preset_${preset.id}'),
+                borderRadius: BorderRadius.circular(14),
+                onTap: () async {
+                  HapticFeedback.selectionClick();
+                  final res = await VisualCustomizationService.setAppLauncherIcon(
+                    preset.id,
+                  );
+                  if (!mounted) return;
+                  if (res.ok) {
+                    _settings.appIconPresetId = preset.id;
+                    _notifyChanged();
+                  }
+                  setState(() => _visualFeedbackBanner = res.message);
+                },
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 180),
+                  width: 96,
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
+                  decoration: BoxDecoration(
+                    color: selected
+                        ? accent.withValues(alpha: 0.10)
+                        : const Color(0xFFF6FAFD),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: selected ? accent : _borderSoft,
+                      width: selected ? 1.6 : 1.0,
+                    ),
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 46,
+                        height: 46,
+                        clipBehavior: Clip.antiAlias,
+                        decoration: BoxDecoration(
+                          color: preset.bgColor,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: selected
+                                ? accent
+                                : preset.accentColor.withValues(alpha: 0.40),
+                            width: selected ? 1.5 : 1.0,
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.12),
+                              blurRadius: 6,
+                              offset: const Offset(0, 2),
+                            ),
+                          ],
+                        ),
+                        child: Image.asset(
+                          preset.previewAssetPath,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, _, _) => Icon(
+                            Icons.music_note_rounded,
+                            color: preset.accentColor,
+                            size: 22,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              preset.label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: selected ? accent : _inkPrimary,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                          if (selected) ...[
+                            const SizedBox(width: 2),
+                            Icon(Icons.check_circle_rounded, size: 12, color: accent),
+                          ],
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }).toList(),
+          ),
+          const SizedBox(height: 10),
+          const Divider(height: 10, color: _borderSoft),
+          Row(
+            children: [
+              Container(
+                key: const ValueKey('app_icon_custom_thumbnail'),
+                width: 44,
+                height: 44,
+                clipBehavior: Clip.antiAlias,
+                decoration: BoxDecoration(
+                  color: accent.withValues(alpha: 0.10),
+                  borderRadius: BorderRadius.circular(11),
+                  border: Border.all(
+                    color: hasCustomIcon
+                        ? accent.withValues(alpha: 0.55)
+                        : _borderSoft,
+                    width: hasCustomIcon ? 1.4 : 1.0,
+                  ),
+                ),
+                child: hasCustomIcon && !kIsWeb
+                    ? Image.file(
+                        File(_settings.customAppIconImagePath.trim()),
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, _, _) => Icon(
+                          Icons.broken_image_outlined,
+                          color: accent,
+                          size: 20,
+                        ),
+                      )
+                    : Icon(
+                        Icons.add_photo_alternate_rounded,
+                        color: accent,
+                        size: 20,
+                      ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      '相册图片创建桌面快捷方式',
+                      style: TextStyle(
+                        color: _inkPrimary,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      hasCustomIcon
+                          ? customFileName
+                          : '在桌面新增自定义图片入口（需系统开启快捷方式权限）',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: hasCustomIcon ? accent : _inkSecondary,
+                        fontSize: 11,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (hasCustomIcon)
+                IconButton(
+                  tooltip: '清除已选快捷方式图片',
+                  visualDensity: VisualDensity.compact,
+                  style: IconButton.styleFrom(
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    minimumSize: const Size(30, 30),
+                    padding: EdgeInsets.zero,
+                  ),
+                  onPressed: () {
+                    _settings.customAppIconImagePath = '';
+                    _notifyChanged();
+                  },
+                  icon: const Icon(
+                    Icons.close_rounded,
+                    size: 17,
+                    color: _inkSecondary,
+                  ),
+                ),
+              OutlinedButton(
+                key: const ValueKey('app_icon_pick_custom_image_btn'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: accent,
+                  side: BorderSide(color: accent.withValues(alpha: 0.45)),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                onPressed: () async {
+                  final picked = await _showVisualFilePickerDialog(
+                    title: '选择桌面快捷方式图片',
+                    kind: 'image',
+                    initialDir: '/storage/emulated/0/Pictures',
+                    extensions:
+                        VisualCustomizationService.supportedImageExtensions,
+                  );
+                  if (picked != null && mounted) {
+                    _settings.customAppIconImagePath = picked.path;
+                    _notifyChanged();
+                  }
+                },
+                child: Text(
+                  hasCustomIcon ? '换图' : '选图',
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: SizedBox(
+                  height: 36,
+                  child: TextField(
+                    key: const ValueKey('app_icon_custom_label_input'),
+                    controller: _customShortcutLabelCtrl,
+                    maxLength: 12,
+                    style: const TextStyle(
+                      color: _inkPrimary,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    decoration: InputDecoration(
+                      counterText: '',
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      prefixIcon: const Icon(
+                        Icons.edit_outlined,
+                        size: 15,
+                        color: _inkSecondary,
+                      ),
+                      prefixIconConstraints: const BoxConstraints(
+                        minWidth: 32,
+                        minHeight: 32,
+                      ),
+                      hintText: '快捷方式名称（默认：享乐）',
+                      hintStyle: const TextStyle(
+                        color: _inkSecondary,
+                        fontSize: 11.5,
+                      ),
+                      filled: true,
+                      fillColor: const Color(0xFFF6FAFD),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: const BorderSide(color: _borderSoft),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: BorderSide(color: accent, width: 1.2),
+                      ),
+                    ),
+                    onChanged: (value) {
+                      final trimmed = value.trim();
+                      _settings.customAppIconLabel =
+                          trimmed.isEmpty ? '享乐' : trimmed;
+                      widget.onSettingsChanged();
+                    },
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                key: const ValueKey('app_icon_open_permission_btn'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: _inkPrimary,
+                  side: const BorderSide(color: _borderSoft),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  minimumSize: const Size(0, 36),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                onPressed: () async {
+                  final res = await VisualCustomizationService
+                      .openAppPermissionSettings();
+                  if (!mounted) return;
+                  setState(() => _visualFeedbackBanner = res.message);
+                },
+                icon: Icon(
+                  Icons.admin_panel_settings_outlined,
+                  size: 15,
+                  color: accent,
+                ),
+                label: const Text(
+                  '权限设置',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (hasCustomIcon) ...[
+            const SizedBox(height: 8),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                key: const ValueKey('app_icon_pin_custom_btn'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: accent,
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 9),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(11),
+                  ),
+                ),
+                onPressed: () async {
+                  final inputLabel = _customShortcutLabelCtrl.text.trim();
+                  final finalLabel = inputLabel.isEmpty ? '享乐' : inputLabel;
+                  _settings.customAppIconLabel = finalLabel;
+                  widget.onSettingsChanged();
+                  final res =
+                      await VisualCustomizationService.pinCustomAppIconShortcut(
+                        imagePath: _settings.customAppIconImagePath,
+                        label: finalLabel,
+                      );
+                  if (!mounted) return;
+                  setState(() => _visualFeedbackBanner = res.message);
+                },
+                icon: const Icon(Icons.add_to_home_screen_rounded, size: 16),
+                label: const Text(
+                  '创建桌面快捷方式',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                ),
+              ),
+            ),
+          ],
+          if (_visualFeedbackBanner != null) ...[
+            const SizedBox(height: 6),
+            Text(
+              _visualFeedbackBanner!,
+              style: TextStyle(
+                color: accent,
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -2989,6 +3699,80 @@ class _SettingsSheetState extends State<SettingsSheet> {
           ),
         ],
         const SizedBox(height: 10),
+        Builder(
+          builder: (_) {
+            final recommendedOnline = CustomAudioSourceService
+                .getRecommendedOnlineRepoSources(
+              _settings,
+              probesOverride: _repoProbeCache,
+            );
+            if (recommendedOnline.isEmpty) return const SizedBox.shrink();
+            final top = recommendedOnline.first;
+            final latTxt = top.avgLatencyMs != null ? ' · ${top.avgLatencyMs}ms' : '';
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: InkWell(
+                key: const ValueKey('online_repo_recommended_banner'),
+                borderRadius: BorderRadius.circular(14),
+                onTap: () => _openRepoBrowserDialog(
+                  initialRepoId: top.repoId.isNotEmpty ? top.repoId : null,
+                ),
+                child: Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: _themeAccent.withValues(alpha: 0.09),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: _themeAccent.withValues(alpha: 0.35),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.auto_awesome_rounded,
+                        size: 18,
+                        color: _themeAccent,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '发现 ${recommendedOnline.length} 个在线优质多平台音源（点击按需下载）',
+                              style: const TextStyle(
+                                color: _inkPrimary,
+                                fontSize: 12.2,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '推荐：${top.name}（${top.okPlatformCount}平台可用$latTxt · ${top.summaryLine}）',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: _inkSecondary,
+                                fontSize: 11,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        size: 18,
+                        color: _themeAccent,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
         if (_settings.customSources.isEmpty)
           _cardWrapper(
             padding: const EdgeInsets.all(16),
@@ -3016,58 +3800,107 @@ class _SettingsSheetState extends State<SettingsSheet> {
         else ...[
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
-            child: Row(
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 6,
+              runSpacing: 4,
               children: [
                 Text(
-                  '已安装有效音源（${_settings.customSources.where((s) => !s.isInvalid).length} 个，支持多开极速竞速）',
+                  '已安装有效音源（${_settings.customSources.where((s) => !s.isInvalid).length} 个，支持置顶与多开竞速）',
                   style: const TextStyle(color: _inkSecondary, fontSize: 11.5, fontWeight: FontWeight.w600),
                 ),
-                const Spacer(),
-                TextButton.icon(
-                  style: TextButton.styleFrom(
-                    foregroundColor: _themeAccent,
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                    minimumSize: Size.zero,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                  onPressed: _isTestingJsSource
-                      ? null
-                      : () async {
-                          final active = _settings.customSources.where((s) => !s.isInvalid).toList();
-                          if (active.isEmpty) return;
-                          setState(() {
-                            _isTestingJsSource = true;
-                            _jsBannerText = '正在一键检测全部 ${active.length} 个音源有效性...';
-                            _jsBannerSuccess = true;
-                          });
-                          int validCnt = 0;
-                          int invalidCnt = 0;
-                          for (final s in active) {
-                            final r = await CustomAudioSourceService.testCustomSource(s);
-                            s.lastTestStatus = r.message;
-                            s.avgLatencyMs = r.latencyMs;
-                            if (r.success) {
-                              validCnt++;
-                            } else {
-                              invalidCnt++;
-                              s.isInvalid = true;
-                              s.enabled = false;
-                              if (s.sourceUrl.isNotEmpty &&
-                                  !_settings.invalidSourceUrls.contains(s.sourceUrl)) {
-                                _settings.invalidSourceUrls.add(s.sourceUrl);
+                Wrap(
+                  spacing: 4,
+                  runSpacing: 2,
+                  children: [
+                    TextButton.icon(
+                      key: const ValueKey('check_custom_sources_update_btn'),
+                      style: TextButton.styleFrom(
+                        foregroundColor: const Color(0xFF2563EB),
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onPressed: _isTestingJsSource
+                          ? null
+                          : () async {
+                              setState(() {
+                                _isTestingJsSource = true;
+                                _jsBannerText = '正在检查全部远程自定义音源更新...';
+                                _jsBannerSuccess = true;
+                              });
+                              final summary = await CustomAudioSourceService
+                                  .checkAndUpdateAllSources(_settings.customSources);
+                              if (!mounted) return;
+                              setState(() {
+                                _isTestingJsSource = false;
+                                if (summary.checkedCount == 0) {
+                                  _jsBannerText = '当前没有可远程检查更新的音源（本地导入源无需远程更新）';
+                                  _jsBannerSuccess = true;
+                                } else if (summary.updatedCount > 0) {
+                                  _jsBannerText =
+                                      '检查完成：已热更新 ${summary.updatedCount} 个音源${summary.failedCount > 0 ? '，${summary.failedCount} 个拉取失败' : ''}';
+                                  _jsBannerSuccess = true;
+                                } else {
+                                  _jsBannerText =
+                                      '检查完成：全部 ${summary.checkedCount} 个远程音源均为最新版本${summary.failedCount > 0 ? '（${summary.failedCount} 个拉取失败）' : ''}';
+                                  _jsBannerSuccess = summary.failedCount == 0;
+                                }
+                              });
+                              if (summary.updatedCount > 0) {
+                                _notifyChanged();
                               }
-                            }
-                          }
-                          if (!mounted) return;
-                          setState(() {
-                            _isTestingJsSource = false;
-                            _jsBannerText = '一键检测完成：有效 $validCnt 个，已自动标记并隐藏失效 $invalidCnt 个';
-                            _jsBannerSuccess = validCnt > 0;
-                          });
-                          _notifyChanged();
-                        },
-                  icon: const Icon(Icons.verified_rounded, size: 15),
-                  label: const Text('一键检测有效性', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+                            },
+                      icon: const Icon(Icons.system_update_alt_rounded, size: 14),
+                      label: const Text('检查更新', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+                    ),
+                    TextButton.icon(
+                      key: const ValueKey('full_platform_checkup_all_btn'),
+                      style: TextButton.styleFrom(
+                        foregroundColor: _themeAccent,
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onPressed: _isTestingJsSource
+                          ? null
+                          : () async {
+                              final active = _settings.customSources.where((s) => !s.isInvalid).toList();
+                              if (active.isEmpty) return;
+                              setState(() {
+                                _isTestingJsSource = true;
+                                _jsBannerText = '正在对全部 ${active.length} 个音源执行全平台一键体检...';
+                                _jsBannerSuccess = true;
+                              });
+                              int validCnt = 0;
+                              int invalidCnt = 0;
+                              for (final s in active) {
+                                final r = await CustomAudioSourceService.testCustomSourceAllPlatforms(s);
+                                if (r.anySuccess) {
+                                  validCnt++;
+                                } else {
+                                  invalidCnt++;
+                                  s.isInvalid = true;
+                                  s.enabled = false;
+                                  if (s.sourceUrl.isNotEmpty &&
+                                      !_settings.invalidSourceUrls.contains(s.sourceUrl)) {
+                                    _settings.invalidSourceUrls.add(s.sourceUrl);
+                                  }
+                                }
+                              }
+                              if (!mounted) return;
+                              setState(() {
+                                _isTestingJsSource = false;
+                                _jsBannerText = '全平台体检完成：有效 $validCnt 个，已标记并隐藏失效 $invalidCnt 个';
+                                _jsBannerSuccess = validCnt > 0;
+                              });
+                              _notifyChanged();
+                            },
+                      icon: const Icon(Icons.monitor_heart_outlined, size: 15),
+                      label: const Text('全平台体检', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -3076,21 +3909,273 @@ class _SettingsSheetState extends State<SettingsSheet> {
               .where((s) => !s.isInvalid)
               .map(_buildCustomJsSourceCard),
         ],
+        if (_settings.customSources.any((s) => s.isInvalid) ||
+            _settings.invalidSourceUrls.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              key: const ValueKey('open_invalid_sources_manager_btn'),
+              style: TextButton.styleFrom(
+                foregroundColor: const Color(0xFFB45309),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                minimumSize: Size.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              onPressed: _showInvalidCustomSourcesDialog,
+              icon: const Icon(Icons.restore_from_trash_rounded, size: 15),
+              label: Text(
+                '查看/恢复已隐藏失效源 (${_settings.customSources.where((s) => s.isInvalid).length + _settings.invalidSourceUrls.length})',
+                style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+              ),
+            ),
+          ),
+        ],
       ],
     );
   }
 
+  String _platformShortDisplayName(String code) => switch (code.toLowerCase()) {
+    'tx' => 'QQ',
+    'wy' => '网易',
+    'kg' => '酷狗',
+    'kw' => '酷我',
+    'mg' => '咪咕',
+    _ => code.toUpperCase(),
+  };
+
+  Future<void> _showInvalidCustomSourcesDialog() async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final invalidInstalled = _settings.customSources
+              .where((s) => s.isInvalid)
+              .toList();
+          final hiddenUrls = List<String>.from(_settings.invalidSourceUrls);
+          return Theme(
+            data: kLightDialogTheme,
+            child: AlertDialog(
+              backgroundColor: Colors.white,
+              surfaceTintColor: Colors.transparent,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(22),
+              ),
+              title: const Text(
+                '已隐藏的失效音源',
+                style: TextStyle(
+                  color: _inkPrimary,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              content: SizedBox(
+                width: 350,
+                height: (MediaQuery.sizeOf(ctx).height * 0.52).clamp(240.0, 440.0),
+                child: (invalidInstalled.isEmpty && hiddenUrls.isEmpty)
+                    ? const Center(
+                        child: Text(
+                          '当前没有被隐藏的失效音源',
+                          style: TextStyle(color: _inkSecondary, fontSize: 12.5),
+                        ),
+                      )
+                    : ListView(
+                        children: [
+                          if (invalidInstalled.isNotEmpty) ...[
+                            const Padding(
+                              padding: EdgeInsets.only(bottom: 6),
+                              child: Text(
+                                '已安装的失效音源',
+                                style: TextStyle(
+                                  color: _inkPrimary,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                            for (final src in invalidInstalled)
+                              Container(
+                                margin: const EdgeInsets.only(bottom: 6),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 8,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFFFFFBEB),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(
+                                    color: const Color(0xFFFDE68A),
+                                  ),
+                                ),
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            src.name,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              color: _inkPrimary,
+                                              fontSize: 12.5,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                          Text(
+                                            src.lastTestStatus,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              color: _inkSecondary,
+                                              fontSize: 11,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    TextButton(
+                                      key: ValueKey('restore_invalid_source_${src.id}'),
+                                      onPressed: () {
+                                        CustomAudioSourceService
+                                            .restoreSingleInvalidSource(
+                                          _settings,
+                                          src.id,
+                                        );
+                                        setDialogState(() {});
+                                        _jsBannerText = '已恢复「${src.name}」，可重新测试或体检';
+                                        _jsBannerSuccess = true;
+                                        _notifyChanged();
+                                      },
+                                      child: const Text(
+                                        '恢复',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                          ],
+                          if (hiddenUrls.isNotEmpty) ...[
+                            const Padding(
+                              padding: EdgeInsets.only(top: 6, bottom: 6),
+                              child: Text(
+                                '音源库已自动隐藏的失效链接',
+                                style: TextStyle(
+                                  color: _inkPrimary,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                            for (final url in hiddenUrls)
+                              Container(
+                                margin: const EdgeInsets.only(bottom: 6),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 7,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFFF6FAFD),
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(color: _borderSoft),
+                                ),
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        url,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: _inkSecondary,
+                                          fontSize: 11,
+                                        ),
+                                      ),
+                                    ),
+                                    TextButton(
+                                      onPressed: () {
+                                        _settings.invalidSourceUrls.remove(url);
+                                        setDialogState(() {});
+                                        _notifyChanged();
+                                      },
+                                      child: const Text(
+                                        '移除隐藏',
+                                        style: TextStyle(fontSize: 11.5),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                          ],
+                        ],
+                      ),
+              ),
+              actions: [
+                if (invalidInstalled.isNotEmpty || hiddenUrls.isNotEmpty)
+                  TextButton(
+                    key: const ValueKey('restore_all_invalid_sources_btn'),
+                    onPressed: () {
+                      final res = CustomAudioSourceService
+                          .restoreAllInvalidSources(_settings);
+                      Navigator.of(ctx).pop();
+                      _jsBannerText =
+                          '已一键恢复 ${res.restoredSources} 个失效音源并清空 ${res.clearedUrls} 条隐藏记录';
+                      _jsBannerSuccess = true;
+                      _notifyChanged();
+                    },
+                    child: Text(
+                      '一键全部恢复',
+                      style: TextStyle(
+                        color: _themeAccent,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                TextButton(
+                  onPressed: () => Navigator.of(ctx).pop(),
+                  child: const Text(
+                    '关闭',
+                    style: TextStyle(color: _inkSecondary),
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   Widget _buildCustomJsSourceCard(CustomAudioSource src) {
+    final activeList = _settings.customSources
+        .where((s) => !s.isInvalid)
+        .toList();
+    final sameGroup = activeList
+        .where((s) => s.isPinned == src.isPinned)
+        .toList();
+    final posInGroup = sameGroup.indexWhere((s) => s.id == src.id);
+    final canMoveUp = posInGroup > 0;
+    final canMoveDown = posInGroup >= 0 && posInGroup < sameGroup.length - 1;
+
     return Container(
+      key: ValueKey('custom_source_card_${src.id}'),
       margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: _cardBg,
         borderRadius: BorderRadius.circular(18),
         border: Border.all(
-          color: src.enabled
-              ? _accentGreen.withValues(alpha: 0.5)
-              : _borderSoft,
+          color: src.isPinned
+              ? const Color(0xFFF59E0B).withValues(alpha: 0.65)
+              : (src.enabled
+                    ? _accentGreen.withValues(alpha: 0.5)
+                    : _borderSoft),
+          width: src.isPinned ? 1.4 : 1.0,
         ),
       ),
       child: Column(
@@ -3119,6 +4204,27 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   ),
                 ),
               ),
+              if (src.isPinned) ...[
+                const SizedBox(width: 6),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF59E0B).withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: const Text(
+                    '已置顶',
+                    style: TextStyle(
+                      color: Color(0xFFD97706),
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ],
               const SizedBox(width: 6),
               Text(
                 'v${src.version}',
@@ -3150,15 +4256,55 @@ class _SettingsSheetState extends State<SettingsSheet> {
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
           ),
+          if (src.platformHealthBadges.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              children: src.platformHealthBadges.entries.map((entry) {
+                final ok = entry.value != '×';
+                return Container(
+                  key: ValueKey('health_badge_${src.id}_${entry.key}'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2.5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: ok
+                        ? _accentGreen.withValues(alpha: 0.10)
+                        : const Color(0xFFEF4444).withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(7),
+                    border: Border.all(
+                      color: ok
+                          ? _accentGreen.withValues(alpha: 0.35)
+                          : const Color(0xFFEF4444).withValues(alpha: 0.25),
+                    ),
+                  ),
+                  child: Text(
+                    '${_platformShortDisplayName(entry.key)}:${entry.value}',
+                    style: TextStyle(
+                      color: ok ? _accentGreen : const Color(0xFFDC2626),
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                );
+              }).toList(),
+            ),
+          ],
           const SizedBox(height: 8),
-          Row(
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               OutlinedButton.icon(
+                key: ValueKey('checkup_custom_source_${src.id}'),
                 style: OutlinedButton.styleFrom(
                   foregroundColor: _accentGreen,
                   side: const BorderSide(color: _accentGreen),
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
+                    horizontal: 9,
                     vertical: 5,
                   ),
                   minimumSize: Size.zero,
@@ -3169,17 +4315,13 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     : () async {
                         setState(() {
                           _isTestingJsSource = true;
-                          _jsBannerText = '正在测试「${src.name}」实时取链...';
+                          _jsBannerText = '正在对「${src.name}」执行全平台体检...';
                           _jsBannerSuccess = true;
                         });
-                        final res =
-                            await CustomAudioSourceService.testCustomSource(
-                              src,
-                            );
+                        final res = await CustomAudioSourceService
+                            .testCustomSourceAllPlatforms(src);
                         if (!mounted) return;
-                        src.lastTestStatus = res.message;
-                        src.avgLatencyMs = res.latencyMs;
-                        if (!res.success) {
+                        if (!res.anySuccess) {
                           src.isInvalid = true;
                           src.enabled = false;
                           if (src.sourceUrl.isNotEmpty &&
@@ -3189,24 +4331,153 @@ class _SettingsSheetState extends State<SettingsSheet> {
                         }
                         setState(() {
                           _isTestingJsSource = false;
-                          _jsBannerText = res.success
-                              ? '${src.name}：${res.message}'
-                              : '${src.name} 已失效，已自动标记并隐藏';
-                          _jsBannerSuccess = res.success;
+                          _jsBannerText = res.anySuccess
+                              ? '${src.name}：${res.summaryLine}'
+                              : '${src.name} 全部平台暂不可用，已自动隐藏（可在下方恢复）';
+                          _jsBannerSuccess = res.anySuccess;
                         });
                         _notifyChanged();
                       },
-                icon: const Icon(Icons.bolt_rounded, size: 15),
+                icon: const Icon(Icons.monitor_heart_outlined, size: 14),
                 label: const Text(
-                  '测试取链',
-                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                  '全平台体检',
+                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
                 ),
               ),
-              const Spacer(),
+              OutlinedButton.icon(
+                key: ValueKey('pin_custom_source_${src.id}'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: src.isPinned
+                      ? const Color(0xFFD97706)
+                      : _inkSecondary,
+                  side: BorderSide(
+                    color: src.isPinned
+                        ? const Color(0xFFF59E0B)
+                        : _borderSoft,
+                  ),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 9,
+                    vertical: 5,
+                  ),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: () {
+                  HapticFeedback.selectionClick();
+                  final pinned = CustomAudioSourceService.togglePinAndReorder(
+                    _settings.customSources,
+                    src.id,
+                  );
+                  _jsBannerText = pinned
+                      ? '已置顶「${src.name}」，竞速时将优先调度'
+                      : '已取消「${src.name}」置顶';
+                  _jsBannerSuccess = true;
+                  _notifyChanged();
+                },
+                icon: Icon(
+                  src.isPinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
+                  size: 14,
+                ),
+                label: Text(
+                  src.isPinned ? '取消置顶' : '置顶',
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              if (src.sourceUrl.startsWith('http://') ||
+                  src.sourceUrl.startsWith('https://'))
+                OutlinedButton.icon(
+                  key: ValueKey('update_custom_source_${src.id}'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: const Color(0xFF2563EB),
+                    side: BorderSide(
+                      color: const Color(0xFF2563EB).withValues(alpha: 0.45),
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 9,
+                      vertical: 5,
+                    ),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: _isTestingJsSource
+                      ? null
+                      : () async {
+                          setState(() {
+                            _isTestingJsSource = true;
+                            _jsBannerText = '正在检查「${src.name}」远程更新...';
+                            _jsBannerSuccess = true;
+                          });
+                          final res = await CustomAudioSourceService
+                              .checkAndUpdateSource(src);
+                          if (!mounted) return;
+                          if (res.updated && res.updatedSource != null) {
+                            final idx = _settings.customSources
+                                .indexWhere((e) => e.id == src.id);
+                            if (idx >= 0) {
+                              _settings.customSources[idx] = res.updatedSource!;
+                            }
+                            _notifyChanged();
+                          }
+                          setState(() {
+                            _isTestingJsSource = false;
+                            _jsBannerText = res.message;
+                            _jsBannerSuccess =
+                                !res.message.startsWith('检查更新失败');
+                          });
+                        },
+                  icon: const Icon(Icons.system_update_alt_rounded, size: 14),
+                  label: const Text(
+                    '更新',
+                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
+                  ),
+                ),
+              if (canMoveUp)
+                IconButton(
+                  key: ValueKey('move_up_custom_source_${src.id}'),
+                  tooltip: '上移排序',
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  onPressed: () {
+                    CustomAudioSourceService.moveSourceOrder(
+                      _settings.customSources,
+                      src.id,
+                      moveUp: true,
+                    );
+                    _notifyChanged();
+                  },
+                  icon: const Icon(
+                    Icons.arrow_upward_rounded,
+                    size: 16,
+                    color: _inkSecondary,
+                  ),
+                ),
+              if (canMoveDown)
+                IconButton(
+                  key: ValueKey('move_down_custom_source_${src.id}'),
+                  tooltip: '下移排序',
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  onPressed: () {
+                    CustomAudioSourceService.moveSourceOrder(
+                      _settings.customSources,
+                      src.id,
+                      moveUp: false,
+                    );
+                    _notifyChanged();
+                  },
+                  icon: const Icon(
+                    Icons.arrow_downward_rounded,
+                    size: 16,
+                    color: _inkSecondary,
+                  ),
+                ),
               IconButton(
                 tooltip: '删除音源',
                 padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
                 onPressed: () {
                   _settings.customSources.removeWhere((e) => e.id == src.id);
                   _notifyChanged();
@@ -3224,12 +4495,18 @@ class _SettingsSheetState extends State<SettingsSheet> {
     );
   }
 
-  Future<void> _openRepoBrowserDialog() async {
+  Future<void> _openRepoBrowserDialog({String? initialRepoId}) async {
     int repoIdx = 0;
+    if (initialRepoId != null && initialRepoId.isNotEmpty) {
+      final foundIdx = _settings.sourceRepos.indexWhere((r) => r.id == initialRepoId);
+      if (foundIdx >= 0) repoIdx = foundIdx;
+    }
     bool loading = true;
     String? errorMsg;
     List<RepoAudioSourceItem> items = const [];
     String? importingUrl;
+    Map<String, RepoSourceProbeResult> dialogProbes =
+        Map<String, RepoSourceProbeResult>.from(_repoProbeCache);
 
     Future<void> loadRepo(
       int idx,
@@ -3246,14 +4523,27 @@ class _SettingsSheetState extends State<SettingsSheet> {
         if (forceRefresh) items = const [];
       });
       try {
-        final list = await CustomAudioSourceService.fetchRepository(
-          repo,
-          forceRefresh: forceRefresh,
+        final results = await Future.wait<dynamic>([
+          CustomAudioSourceService.fetchRepository(
+            repo,
+            forceRefresh: forceRefresh,
+          ),
+          CustomAudioSourceService.loadCachedRepoProbeResults(),
+        ]);
+        final list = results[0] as List<RepoAudioSourceItem>;
+        final probes = results[1] as Map<String, RepoSourceProbeResult>;
+        final sorted = CustomAudioSourceService.sortRepoItemsWithProbes(
+          list,
+          probes,
         );
+        if (mounted) {
+          _repoProbeCache = probes;
+        }
         setDialogState(() {
           loading = false;
-          items = list;
-          if (list.isEmpty) errorMsg = '当前连接未解析到 .js 音源，可点击「修改连接」更换音源库地址';
+          dialogProbes = probes;
+          items = sorted;
+          if (sorted.isEmpty) errorMsg = '当前连接未解析到 .js 音源，可点击「修改连接」更换音源库地址';
         });
       } catch (e) {
         setDialogState(() {
@@ -3359,7 +4649,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
           builder: (ctx, setDialogState) {
             if (!triggeredInitial) {
               triggeredInitial = true;
-              unawaited(loadRepo(0, setDialogState));
+              unawaited(loadRepo(repoIdx, setDialogState));
             }
             final activeRepo = _settings.sourceRepos.isNotEmpty
                 ? _settings.sourceRepos[repoIdx.clamp(
@@ -3489,21 +4779,22 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                           errorMsg = null;
                                         });
                                         int validCount = 0;
+                                        int qualityCount = 0;
                                         int hiddenCount = 0;
                                         for (final cand in List<RepoAudioSourceItem>.from(items)) {
                                           if (_settings.invalidSourceUrls.contains(cand.downloadUrl)) {
                                             continue;
                                           }
-                                          final r = await CustomAudioSourceService.validateAndImportRepoItem(
+                                          final r = await CustomAudioSourceService
+                                              .probeOnlineRepoItemReadOnly(
                                             cand,
-                                            isBuiltInRepo: activeRepo.isDefault,
+                                            repoId: activeRepo.id,
+                                            repoName: activeRepo.name,
                                           );
-                                          if (r.valid && r.imported != null) {
+                                          dialogProbes[r.downloadUrl] = r;
+                                          if (r.valid) {
                                             validCount++;
-                                            _settings.customSources
-                                                .removeWhere((s) => s.sourceUrl == cand.downloadUrl);
-                                            r.imported!.enabled = false;
-                                            _settings.customSources.insert(0, r.imported!);
+                                            if (r.isHighQuality) qualityCount++;
                                           } else {
                                             hiddenCount++;
                                             if (!_settings.invalidSourceUrls.contains(cand.downloadUrl)) {
@@ -3512,18 +4803,28 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                           }
                                         }
                                         if (!ctx.mounted) return;
+                                        final refreshedProbes =
+                                            Map<String, RepoSourceProbeResult>.from(dialogProbes);
+                                        if (mounted) {
+                                          _repoProbeCache = refreshedProbes;
+                                        }
                                         setDialogState(() {
                                           importingUrl = null;
-                                          items = items
-                                              .where((e) => !_settings.invalidSourceUrls.contains(e.downloadUrl))
-                                              .toList();
+                                          dialogProbes = refreshedProbes;
+                                          items = CustomAudioSourceService.sortRepoItemsWithProbes(
+                                            items
+                                                .where((e) => !_settings.invalidSourceUrls.contains(e.downloadUrl))
+                                                .toList(),
+                                            refreshedProbes,
+                                          );
                                         });
-                                        _jsBannerText = '一键检测完成：有效 $validCount 个，已自动隐藏失效 $hiddenCount 个';
+                                        _jsBannerText =
+                                            '只读探测完成：可用 $validCount 个（优质推荐 $qualityCount 个），隐藏失效 $hiddenCount 个；可按需下载启用';
                                         _jsBannerSuccess = validCount > 0;
                                         _notifyChanged();
                                       },
                                 icon: const Icon(Icons.verified_rounded, size: 14),
-                                label: const Text('一键检测', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700)),
+                                label: const Text('一键探测', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700)),
                               ),
                               if (!activeRepo.isDefault)
                                 IconButton(
@@ -3644,10 +4945,13 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                         final installed = _settings.customSources
                                             .where((s) => s.sourceUrl == item.downloadUrl && !s.isInvalid)
                                             .firstOrNull;
+                                        final probe = dialogProbes[item.downloadUrl];
                                         final isOn = installed?.enabled ?? false;
                                         final latLabel = installed?.avgLatencyMs != null
                                             ? ' · 有效 ${installed!.avgLatencyMs}ms'
-                                            : '';
+                                            : (probe?.valid == true && probe?.avgLatencyMs != null
+                                                ? ' · 实测 ${probe!.avgLatencyMs}ms'
+                                                : '');
                                         Future<void> toggleSource(bool v) async {
                                           if (importingUrl != null) return;
                                           if (installed != null) {
@@ -3716,23 +5020,62 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                                     crossAxisAlignment: CrossAxisAlignment.start,
                                                     mainAxisSize: MainAxisSize.min,
                                                     children: [
-                                                      Text(
-                                                        item.name,
-                                                        maxLines: 1,
-                                                        overflow: TextOverflow.ellipsis,
-                                                        style: const TextStyle(
-                                                          color: _inkPrimary,
-                                                          fontSize: 13,
-                                                          fontWeight: FontWeight.w600,
-                                                        ),
+                                                      Row(
+                                                        children: [
+                                                          Flexible(
+                                                            child: Text(
+                                                              item.name,
+                                                              maxLines: 1,
+                                                              overflow: TextOverflow.ellipsis,
+                                                              style: const TextStyle(
+                                                                color: _inkPrimary,
+                                                                fontSize: 13,
+                                                                fontWeight: FontWeight.w600,
+                                                              ),
+                                                            ),
+                                                          ),
+                                                          if (probe != null && probe.valid) ...[
+                                                            const SizedBox(width: 6),
+                                                            Container(
+                                                              padding: const EdgeInsets.symmetric(
+                                                                horizontal: 6,
+                                                                vertical: 1.5,
+                                                              ),
+                                                              decoration: BoxDecoration(
+                                                                color: probe.isHighQuality
+                                                                    ? _accentGreen.withValues(alpha: 0.14)
+                                                                    : _themeAccent.withValues(alpha: 0.12),
+                                                                borderRadius: BorderRadius.circular(999),
+                                                              ),
+                                                              child: Text(
+                                                                probe.isHighQuality
+                                                                    ? '推荐 ${probe.okPlatformCount}平台'
+                                                                    : '可用 ${probe.okPlatformCount}平台',
+                                                                style: TextStyle(
+                                                                  color: probe.isHighQuality
+                                                                      ? _accentGreen
+                                                                      : _themeAccent,
+                                                                  fontSize: 9.5,
+                                                                  fontWeight: FontWeight.w700,
+                                                                ),
+                                                              ),
+                                                            ),
+                                                          ],
+                                                        ],
                                                       ),
                                                       const SizedBox(height: 2),
                                                       Text(
-                                                        '${item.repoTag}$latLabel',
+                                                        (probe != null &&
+                                                                probe.valid &&
+                                                                probe.summaryLine.isNotEmpty)
+                                                            ? probe.summaryLine
+                                                            : '${item.repoTag}$latLabel',
                                                         maxLines: 1,
                                                         overflow: TextOverflow.ellipsis,
-                                                        style: const TextStyle(
-                                                          color: _inkSecondary,
+                                                        style: TextStyle(
+                                                          color: (probe != null && probe.valid)
+                                                              ? _inkPrimary.withValues(alpha: 0.72)
+                                                              : _inkSecondary,
                                                           fontSize: 11,
                                                         ),
                                                       ),
@@ -3772,6 +5115,30 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   ),
                 ),
                 actions: [
+                  if (_settings.invalidSourceUrls.isNotEmpty)
+                    TextButton.icon(
+                      key: const ValueKey('repo_restore_invalid_urls_btn'),
+                      onPressed: () {
+                        final res = CustomAudioSourceService
+                            .restoreAllInvalidSources(_settings);
+                        _jsBannerText =
+                            '已恢复 ${res.restoredSources} 个失效音源并清空 ${res.clearedUrls} 条隐藏链接';
+                        _jsBannerSuccess = true;
+                        _notifyChanged();
+                        unawaited(
+                          loadRepo(repoIdx, setDialogState, forceRefresh: false),
+                        );
+                      },
+                      icon: const Icon(Icons.restore_rounded, size: 15),
+                      label: Text(
+                        '恢复隐藏(${_settings.invalidSourceUrls.length})',
+                        style: TextStyle(
+                          color: _themeAccent,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
                   TextButton(
                     onPressed: () => Navigator.of(ctx).pop(),
                     child: const Text(
@@ -4479,7 +5846,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
                         _notifyChanged();
                         return pl;
                       },
-                      onAccountSessionChanged: _notifyChanged,
+                      onAccountSessionChanged: _notifyAccountSessionChanged,
                       onBatchImported: (p, res, sel) {
                         widget.onAccountBatchImported?.call(p, res, sel);
                         _notifyChanged();
@@ -5912,15 +7279,139 @@ class _SettingsSheetState extends State<SettingsSheet> {
         _cardWrapper(
           child: Column(
             children: [
-              _switchRow(
-                title: 'USB DAC 独占源码直通',
-                subtitle: '绕过系统 SRC 重采样，原生位深直出外置解码耳放',
-                value: audio.usbDacDirectMode,
-                onChanged: (v) {
-                  audio.usbDacDirectMode = v;
-                  _notifyChanged();
-                },
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            'USB DAC 独占源码直通',
+                            style: TextStyle(
+                              color: _inkPrimary,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            audio.usbDacDirectMode
+                                ? '自动定向路由外置解码耳放，Android 14+ 锁定 Bit-Perfect 绕过系统 SRC 重采样'
+                                : '已关闭：外置 USB DAC 将沿用系统默认混音链路输出',
+                            style: const TextStyle(
+                              color: _inkSecondary,
+                              fontSize: 11.5,
+                              height: 1.35,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Switch(
+                      key: const ValueKey('usb_dac_direct_mode_switch'),
+                      value: audio.usbDacDirectMode,
+                      activeThumbColor: _themeAccent,
+                      onChanged: (v) {
+                        HapticFeedback.selectionClick();
+                        audio.usbDacDirectMode = v;
+                        _notifyChanged();
+                      },
+                    ),
+                  ],
+                ),
               ),
+              _buildUsbDacStatusSection(audio),
+              if (audio.usbDacDirectMode) ...[
+                const Divider(height: 1, color: _borderSoft),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 8, 14, 8),
+                  child: Row(
+                    children: [
+                      const Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '直通时旁路内置音效 (Bit-Perfect)',
+                              style: TextStyle(
+                                color: _inkPrimary,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            SizedBox(height: 2),
+                            Text(
+                              '外置 DAC 接入时跳过 16-bit 处理器与系统音效，保留原始 24/32-bit 高解析直出',
+                              style: TextStyle(
+                                color: _inkSecondary,
+                                fontSize: 11,
+                                height: 1.35,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Switch(
+                        key: const ValueKey('usb_dac_bypass_dsp_switch'),
+                        value: audio.usbDacBypassDsp,
+                        activeThumbColor: _themeAccent,
+                        onChanged: (v) {
+                          HapticFeedback.selectionClick();
+                          audio.usbDacBypassDsp = v;
+                          _notifyChanged();
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1, color: _borderSoft),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 8, 14, 8),
+                  child: Row(
+                    children: [
+                      const Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '拔出 DAC 时自动暂停播放',
+                              style: TextStyle(
+                                color: _inkPrimary,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            SizedBox(height: 2),
+                            Text(
+                              '小尾巴或解码耳放断开连接时立即暂停，防止手机扬声器突然外放',
+                              style: TextStyle(
+                                color: _inkSecondary,
+                                fontSize: 11,
+                                height: 1.35,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Switch(
+                        key: const ValueKey('usb_dac_auto_pause_switch'),
+                        value: audio.usbDacAutoPauseOnUnplug,
+                        activeThumbColor: _themeAccent,
+                        onChanged: (v) {
+                          HapticFeedback.selectionClick();
+                          audio.usbDacAutoPauseOnUnplug = v;
+                          _notifyChanged();
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ],
               const Divider(height: 1, color: _borderSoft),
               _switchRow(
                 title: '无缝播放 (Gapless Playback)',
@@ -5930,6 +7421,241 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   audio.gaplessPlayback = v;
                   _notifyChanged();
                 },
+              ),
+              const Divider(height: 1, color: _borderSoft),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            '允许与其他应用同时播放',
+                            style: TextStyle(
+                              color: _inkPrimary,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            audio.allowMixWithOthers
+                                ? '已开启混音模式：不抢占系统音频焦点，与游戏/视频/语音同时发声且不自动暂停'
+                                : '开启后播放音乐不打断其他应用声音，其他应用发声时本应用也不会自动暂停',
+                            style: const TextStyle(
+                              color: _inkSecondary,
+                              fontSize: 11.5,
+                              height: 1.35,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Switch(
+                      key: const ValueKey('allow_mix_with_others_switch'),
+                      value: audio.allowMixWithOthers,
+                      activeThumbColor: _themeAccent,
+                      onChanged: (v) {
+                        HapticFeedback.selectionClick();
+                        audio.allowMixWithOthers = v;
+                        _notifyChanged();
+                      },
+                    ),
+                  ],
+                ),
+              ),
+              const Divider(height: 1, color: _borderSoft),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                '智能跳过片头片尾静音',
+                                style: TextStyle(
+                                  color: _inkPrimary,
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                audio.skipSilenceEnabled
+                                    ? '自动裁剪超长静音前奏/尾奏，仅保留 ${audio.silenceGapSeconds.toStringAsFixed(1)} 秒自然间隔并平滑淡出切歌'
+                                    : '自动检测歌曲开头与结尾无声段落，像跳过片头片尾一样直达音乐',
+                                style: const TextStyle(
+                                  color: _inkSecondary,
+                                  fontSize: 11.5,
+                                  height: 1.35,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Switch(
+                          key: const ValueKey('skip_silence_enabled_switch'),
+                          value: audio.skipSilenceEnabled,
+                          activeThumbColor: _themeAccent,
+                          onChanged: (v) {
+                            HapticFeedback.selectionClick();
+                            audio.skipSilenceEnabled = v;
+                            unawaited(
+                              SilenceTrimService.instance.configureNative(
+                                enabled: v,
+                                thresholdDb: audio.silenceThresholdDb,
+                              ),
+                            );
+                            _notifyChanged();
+                          },
+                        ),
+                      ],
+                    ),
+                    if (audio.skipSilenceEnabled) ...[
+                      const SizedBox(height: 8),
+                      Container(
+                        padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+                        decoration: BoxDecoration(
+                          color: _themeAccent.withValues(alpha: 0.05),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: _themeAccent.withValues(alpha: 0.16),
+                          ),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                const Expanded(
+                                  child: Text(
+                                    '有声到无声保留间隔',
+                                    style: TextStyle(
+                                      color: _inkPrimary,
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                                Text(
+                                  '${audio.silenceGapSeconds.toStringAsFixed(1)} 秒',
+                                  key: const ValueKey(
+                                    'silence_gap_seconds_value',
+                                  ),
+                                  style: TextStyle(
+                                    color: _themeAccent,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            SliderTheme(
+                              data: SliderTheme.of(context).copyWith(
+                                trackHeight: 3,
+                                thumbShape: const RoundSliderThumbShape(
+                                  enabledThumbRadius: 7,
+                                ),
+                                overlayShape: const RoundSliderOverlayShape(
+                                  overlayRadius: 14,
+                                ),
+                              ),
+                              child: Slider(
+                                key: const ValueKey(
+                                  'silence_gap_seconds_slider',
+                                ),
+                                value: audio.silenceGapSeconds.clamp(0.5, 3.0),
+                                min: 0.5,
+                                max: 3.0,
+                                divisions: 5,
+                                activeColor: _themeAccent,
+                                onChanged: (val) {
+                                  final snapped =
+                                      ((val * 2).round() / 2.0).clamp(0.5, 3.0);
+                                  if ((snapped - audio.silenceGapSeconds)
+                                          .abs() >
+                                      0.01) {
+                                    audio.silenceGapSeconds = snapped;
+                                    _notifyChanged();
+                                  }
+                                },
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            const Text(
+                              '静音判定灵敏度',
+                              style: TextStyle(
+                                color: _inkPrimary,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: const [
+                                (db: -52, label: '柔和 (-52dB)'),
+                                (db: -45, label: '标准 (-45dB)'),
+                                (db: -38, label: '激进 (-38dB)'),
+                              ].map((opt) {
+                                final active =
+                                    audio.silenceThresholdDb == opt.db;
+                                return ChoiceChip(
+                                  key: ValueKey(
+                                    'silence_threshold_chip_${opt.db}',
+                                  ),
+                                  label: Text(opt.label),
+                                  selected: active,
+                                  visualDensity: VisualDensity.compact,
+                                  materialTapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  backgroundColor: const Color(0xFFF0F5FA),
+                                  selectedColor: _accentGreen.withValues(
+                                    alpha: 0.15,
+                                  ),
+                                  checkmarkColor: _accentGreen,
+                                  side: BorderSide(
+                                    color: active
+                                        ? _accentGreen
+                                        : const Color(0xFFD5E3F0),
+                                  ),
+                                  labelStyle: TextStyle(
+                                    color: active ? _accentGreen : _inkPrimary,
+                                    fontSize: 11,
+                                    fontWeight: active
+                                        ? FontWeight.w700
+                                        : FontWeight.w500,
+                                  ),
+                                  onSelected: (_) {
+                                    audio.silenceThresholdDb = opt.db;
+                                    unawaited(
+                                      SilenceTrimService.instance
+                                          .configureNative(
+                                            enabled: audio.skipSilenceEnabled,
+                                            thresholdDb: opt.db,
+                                          ),
+                                    );
+                                    _notifyChanged();
+                                  },
+                                );
+                              }).toList(),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
               ),
               const Divider(height: 1, color: _borderSoft),
               _switchRow(
@@ -6139,6 +7865,228 @@ class _SettingsSheetState extends State<SettingsSheet> {
             children: [
               Row(
                 children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          '缓存所有音乐（永久保留）',
+                          style: TextStyle(
+                            color: _inkPrimary,
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          dl.playbackCacheEnabled
+                              ? '开启：听过的网络/NAS 歌曲永久缓存到本地，播完不清理，下次同音质秒开'
+                              : '已关闭：不永久保存听过的歌曲（已手动缓存的旧歌不受影响，切歌临时缓冲播完自动清空）',
+                          style: const TextStyle(
+                            color: _inkSecondary,
+                            fontSize: 11,
+                            height: 1.35,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Switch(
+                    key: const ValueKey('playback_cache_enabled_switch'),
+                    value: dl.playbackCacheEnabled,
+                    activeThumbColor: _themeAccent,
+                    onChanged: (v) {
+                      HapticFeedback.selectionClick();
+                      dl.playbackCacheEnabled = v;
+                      if (!v) {
+                        AudioCacheService.cancelBackgroundDownloads();
+                      }
+                      _downloadBannerText = v
+                          ? '已开启永久缓存：所有听过的歌曲与预缓存将永久保留不清理'
+                          : '已关闭永久缓存：切歌预加载临时文件将在播完后自动清空';
+                      _notifyChanged();
+                    },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              const Divider(height: 1, color: _borderSoft),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          '切歌预加载缓存（无缝切歌）',
+                          style: TextStyle(
+                            color: _inkPrimary,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          dl.nextTrackPreloadEnabled
+                              ? '当前歌播到 ${dl.preloadTriggerPercent}% 时自动预缓下一首前 ${dl.preloadCachePercent}%，切歌秒播并后台续传'
+                              : '已关闭：切歌时不提前预加载下一首网络曲目',
+                          style: const TextStyle(
+                            color: _inkSecondary,
+                            fontSize: 11,
+                            height: 1.35,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Switch(
+                    key: const ValueKey('next_track_preload_enabled_switch'),
+                    value: dl.nextTrackPreloadEnabled,
+                    activeThumbColor: _themeAccent,
+                    onChanged: (v) {
+                      HapticFeedback.selectionClick();
+                      dl.nextTrackPreloadEnabled = v;
+                      if (!v) {
+                        unawaited(PreloadStreamProxy.clearAllTemp());
+                      }
+                      _downloadBannerText = v
+                          ? '已开启切歌预加载（触发 ${dl.preloadTriggerPercent}% · 预缓 ${dl.preloadCachePercent}%）'
+                          : '已关闭切歌预加载缓存';
+                      _notifyChanged();
+                    },
+                  ),
+                ],
+              ),
+              if (dl.nextTrackPreloadEnabled) ...[
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.fromLTRB(10, 8, 10, 6),
+                  decoration: BoxDecoration(
+                    color: _themeAccent.withValues(alpha: 0.05),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: _themeAccent.withValues(alpha: 0.16),
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          const Expanded(
+                            child: Text(
+                              '触发预加载进度阈值',
+                              style: TextStyle(
+                                color: _inkPrimary,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            '${dl.preloadTriggerPercent}%',
+                            key: const ValueKey('preload_trigger_percent_value'),
+                            style: TextStyle(
+                              color: _themeAccent,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ],
+                      ),
+                      SliderTheme(
+                        data: SliderTheme.of(context).copyWith(
+                          trackHeight: 3,
+                          thumbShape: const RoundSliderThumbShape(
+                            enabledThumbRadius: 7,
+                          ),
+                          overlayShape: const RoundSliderOverlayShape(
+                            overlayRadius: 14,
+                          ),
+                        ),
+                        child: Slider(
+                          key: const ValueKey('preload_trigger_percent_slider'),
+                          value: dl.preloadTriggerPercent.toDouble().clamp(
+                            30.0,
+                            80.0,
+                          ),
+                          min: 30,
+                          max: 80,
+                          divisions: 10,
+                          activeColor: _themeAccent,
+                          onChanged: (val) {
+                            final next = ((val / 5).round() * 5).clamp(30, 80);
+                            if (next != dl.preloadTriggerPercent) {
+                              dl.preloadTriggerPercent = next;
+                              _notifyChanged();
+                            }
+                          },
+                        ),
+                      ),
+                      Row(
+                        children: [
+                          const Expanded(
+                            child: Text(
+                              '下一首预缓存比例阈值',
+                              style: TextStyle(
+                                color: _inkPrimary,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            '${dl.preloadCachePercent}%',
+                            key: const ValueKey('preload_cache_percent_value'),
+                            style: TextStyle(
+                              color: _themeAccent,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ],
+                      ),
+                      SliderTheme(
+                        data: SliderTheme.of(context).copyWith(
+                          trackHeight: 3,
+                          thumbShape: const RoundSliderThumbShape(
+                            enabledThumbRadius: 7,
+                          ),
+                          overlayShape: const RoundSliderOverlayShape(
+                            overlayRadius: 14,
+                          ),
+                        ),
+                        child: Slider(
+                          key: const ValueKey('preload_cache_percent_slider'),
+                          value: dl.preloadCachePercent.toDouble().clamp(
+                            30.0,
+                            100.0,
+                          ),
+                          min: 30,
+                          max: 100,
+                          divisions: 14,
+                          activeColor: _themeAccent,
+                          onChanged: (val) {
+                            final next = ((val / 5).round() * 5).clamp(30, 100);
+                            if (next != dl.preloadCachePercent) {
+                              dl.preloadCachePercent = next;
+                              _notifyChanged();
+                            }
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              const SizedBox(height: 10),
+              const Divider(height: 1, color: _borderSoft),
+              const SizedBox(height: 10),
+              Row(
+                children: [
                   Container(
                     width: 38,
                     height: 38,
@@ -6231,9 +8179,11 @@ class _SettingsSheetState extends State<SettingsSheet> {
               ),
               if (_cachedAudioEntries.isEmpty) ...[
                 const SizedBox(height: 10),
-                const Text(
-                  '暂无本地播放缓存；播放任意在线或 NAS 歌曲后，将按当前音质自动保存为标准音频文件。',
-                  style: TextStyle(color: _inkSecondary, fontSize: 11.5),
+                Text(
+                  dl.playbackCacheEnabled
+                      ? '暂无本地播放缓存；播放任意在线或 NAS 歌曲后，将按当前音质自动保存为标准音频文件。'
+                      : '暂无本地播放缓存；当前已关闭听歌自动缓存，如需缓存请开启上方开关。',
+                  style: const TextStyle(color: _inkSecondary, fontSize: 11.5),
                 ),
               ] else ...[
                 const SizedBox(height: 10),
@@ -6734,8 +8684,13 @@ class _SettingsSheetState extends State<SettingsSheet> {
     );
   }
 
-  Widget _cardWrapper({required Widget child, EdgeInsetsGeometry? padding}) {
+  Widget _cardWrapper({
+    Key? key,
+    required Widget child,
+    EdgeInsetsGeometry? padding,
+  }) {
     return Container(
+      key: key,
       width: double.infinity,
       padding: padding,
       decoration: BoxDecoration(
@@ -6744,6 +8699,231 @@ class _SettingsSheetState extends State<SettingsSheet> {
         border: Border.all(color: _borderSoft),
       ),
       child: Material(color: Colors.transparent, child: child),
+    );
+  }
+
+  Widget _buildUsbDacStatusSection(AudioEngineConfig audio) {
+    return ValueListenableBuilder<UsbDacStatus>(
+      valueListenable: UsbDacService.instance.status,
+      builder: (context, dac, _) {
+        final dev = dac.activeDevice;
+        final isActive = dac.isExclusiveOutputActive;
+        final badgeBg = dac.bitPerfectActive
+            ? _accentGreen.withValues(alpha: 0.14)
+            : isActive
+            ? const Color(0xFF0EA5E9).withValues(alpha: 0.14)
+            : const Color(0xFFEEF4FA);
+        final badgeFg = dac.bitPerfectActive
+            ? _accentGreen
+            : isActive
+            ? const Color(0xFF0284C7)
+            : _inkSecondary;
+
+        return Container(
+          margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+          padding: const EdgeInsets.all(11),
+          decoration: BoxDecoration(
+            color: const Color(0xFFF6FAFE),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: isActive
+                  ? badgeFg.withValues(alpha: 0.35)
+                  : _borderSoft,
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      color: isActive
+                          ? badgeFg
+                          : const Color(0xFF94A3B8),
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      dev?.productName ?? '未检测到外置 USB DAC',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: _inkPrimary,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 2.5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: badgeBg,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      dac.modeBadgeLabel,
+                      style: TextStyle(
+                        color: badgeFg,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 5),
+              Text(
+                dac.statusMessage,
+                style: const TextStyle(
+                  color: _inkSecondary,
+                  fontSize: 11,
+                  height: 1.35,
+                ),
+              ),
+              if (dev != null) ...[
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: [
+                    _usbDacSpecChip(dev.uacVersion),
+                    if (dev.vidPidHex.isNotEmpty)
+                      _usbDacSpecChip('USB ${dev.vidPidHex}'),
+                    if (dac.activeSampleRate > 0)
+                      _usbDacSpecChip(
+                        '${UsbDacFormatPlanner.formatSampleRate(dac.activeSampleRate)} / ${dac.activeBitDepth > 0 ? dac.activeBitDepth : dev.maxBitDepth}-bit',
+                      ),
+                    if (dev.maxSampleRate > 0)
+                      _usbDacSpecChip(
+                        '最高 ${UsbDacFormatPlanner.formatSampleRate(dev.maxSampleRate)}',
+                      ),
+                  ],
+                ),
+              ],
+              if (dac.devices.length > 1) ...[
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: dac.devices.map((item) {
+                    final selected = item.id == dev?.id;
+                    return ChoiceChip(
+                      label: Text(item.productName),
+                      selected: selected,
+                      backgroundColor: Colors.white,
+                      selectedColor: _accentGreen.withValues(alpha: 0.14),
+                      checkmarkColor: _accentGreen,
+                      side: BorderSide(
+                        color: selected
+                            ? _accentGreen
+                            : const Color(0xFFD5E3F0),
+                      ),
+                      labelStyle: TextStyle(
+                        color: selected ? _accentGreen : _inkPrimary,
+                        fontSize: 11,
+                        fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                      ),
+                      onSelected: (_) {
+                        audio.preferredUsbDacId = item.id;
+                        unawaited(UsbDacService.instance.selectDevice(item.id));
+                        _notifyChanged();
+                      },
+                    );
+                  }).toList(),
+                ),
+              ],
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  TextButton.icon(
+                    onPressed: () {
+                      HapticFeedback.selectionClick();
+                      unawaited(UsbDacService.instance.rescan());
+                    },
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      backgroundColor: Colors.white,
+                      foregroundColor: _inkPrimary,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(8),
+                        side: const BorderSide(color: _borderSoft),
+                      ),
+                    ),
+                    icon: const Icon(Icons.usb_rounded, size: 14),
+                    label: const Text(
+                      '重新扫描 DAC',
+                      style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  if (dev != null && dev.usbDeviceId > 0 && !dev.hasUsbPermission) ...[
+                    const SizedBox(width: 8),
+                    TextButton.icon(
+                      onPressed: () {
+                        HapticFeedback.selectionClick();
+                        unawaited(
+                          UsbDacService.instance.requestUsbPermission(
+                            usbDeviceId: dev.usbDeviceId,
+                          ),
+                        );
+                      },
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4,
+                        ),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        backgroundColor: _accentGreen.withValues(alpha: 0.12),
+                        foregroundColor: _accentGreen,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                      ),
+                      icon: const Icon(Icons.verified_user_outlined, size: 14),
+                      label: const Text(
+                        '授权读取 UAC 参数',
+                        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _usbDacSpecChip(String text) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: _borderSoft),
+      ),
+      child: Text(
+        text,
+        style: const TextStyle(
+          color: _inkSecondary,
+          fontSize: 10.5,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
     );
   }
 

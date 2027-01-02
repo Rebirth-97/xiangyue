@@ -30,7 +30,9 @@ class LibraryScanResult {
 class LibraryScannerService {
   LibraryScannerService._();
 
-  static const int _maxSongsPerScan = 500;
+  static const int maxSongsPerScan = 20000;
+  static const int _maxSongsPerScan = maxSongsPerScan;
+  static const int _maxHeaderProbePerScan = 600;
   static const int _maxRecursionDepth = 5;
   static const MethodChannel _localMediaChannel = MethodChannel('com.xiangyue.music/local_media');
 
@@ -149,6 +151,7 @@ class LibraryScannerService {
 
       final rawTracks = (decoded['tracks'] as List<dynamic>? ?? const []);
       final songs = <SongInfo>[];
+      int headerProbed = 0;
       for (final item in rawTracks) {
         if (item is! Map) continue;
         final filePath = (item['path'] as String?) ?? '';
@@ -163,7 +166,12 @@ class LibraryScannerService {
         final coverPath = (item['coverPath'] as String?)?.trim();
 
         // 若系统 MediaMetadataRetriever 未返回位深/采样率，再补充读取文件前 4KB 头部精准识别
-        if (sampleRate <= 0 || bitsPerSample <= 0 || durationMs <= 0 || bitrateKbps <= 0) {
+        // 超大曲库（>600 首）且 MediaStore 已返回有效时长时跳过逐文件头部 I/O，避免数千首扫描卡顿
+        final shouldProbeHeader =
+            (sampleRate <= 0 || bitsPerSample <= 0 || durationMs <= 0 || bitrateKbps <= 0) &&
+            (headerProbed < _maxHeaderProbePerScan || durationMs <= 0);
+        if (shouldProbeHeader) {
+          headerProbed++;
           final hdr = await _readLocalHeaderSpec(File(filePath), fileSize: sizeBytes);
           if (durationMs <= 0 && hdr.duration > Duration.zero) {
             durationMs = hdr.duration.inMilliseconds;

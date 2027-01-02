@@ -53,9 +53,37 @@ class AudioCacheService {
   static const String _indexFileName = 'cache_index.json';
 
   static final Set<String> _inflightKeys = <String>{};
+  static final Map<String, HttpClient> _inflightClients = <String, HttpClient>{};
+  static final Map<String, String> _memoryPathIndex = <String, String>{};
+  static String? _memoryIndexDirPath;
 
   /// 仅供单元测试注入临时缓存目录
   static Directory? debugOverrideCacheDir;
+
+  static void _ensureMemoryIndexDir(Directory dir) {
+    if (_memoryIndexDirPath != dir.path) {
+      _memoryPathIndex.clear();
+      _memoryIndexDirPath = dir.path;
+    }
+  }
+
+  /// 立即中止所有正在进行的后台预缓存下载（可排除指定曲目），防止切歌时与新歌拉流抢占带宽与磁盘 I/O
+  static void cancelBackgroundDownloads({
+    String? exceptSongId,
+    String? exceptQualityKey,
+  }) {
+    final exceptPrefix = (exceptSongId != null && exceptQualityKey != null)
+        ? cacheKeyPrefix(songId: exceptSongId, qualityKey: exceptQualityKey)
+        : null;
+    final keys = _inflightClients.keys.toList();
+    for (final key in keys) {
+      if (exceptPrefix != null && key == exceptPrefix) continue;
+      final client = _inflightClients.remove(key);
+      try {
+        client?.close(force: true);
+      } catch (_) {}
+    }
+  }
 
   static bool get _isTestEnv => Platform.environment.containsKey('FLUTTER_TEST');
 
@@ -367,13 +395,33 @@ class AudioCacheService {
     } catch (_) {}
   }
 
-  /// 查询指定 `(songId, qualityKey)` 的本地完整缓存路径；命中时刷新访问时间用于 LRU
+  /// 查询指定 `(songId, qualityKey)` 的本地完整缓存路径；命中时优先走 O(1) 内存索引并异步刷新访问时间
   static Future<String?> getCachedFilePath({
     required String songId,
     required String qualityKey,
   }) async {
     final dir = await _resolveCacheDir(create: false);
     if (dir == null || !await dir.exists()) return null;
+    _ensureMemoryIndexDir(dir);
+
+    final prefix = cacheKeyPrefix(songId: songId, qualityKey: qualityKey);
+    final memPath = _memoryPathIndex[prefix];
+    if (memPath != null) {
+      try {
+        final memFile = File(memPath);
+        if (await memFile.exists()) {
+          final stat = await memFile.stat();
+          if (stat.size >= minValidAudioBytes) {
+            unawaited(
+              memFile.setLastModified(DateTime.now()).catchError((_) => memFile),
+            );
+            return memPath;
+          }
+        }
+      } catch (_) {}
+      _memoryPathIndex.remove(prefix);
+    }
+
     try {
       await for (final entity in dir.list(followLinks: false)) {
         if (entity is! File) continue;
@@ -385,9 +433,10 @@ class AudioCacheService {
         }
         final stat = await entity.stat();
         if (stat.size >= minValidAudioBytes) {
-          try {
-            await entity.setLastModified(DateTime.now());
-          } catch (_) {}
+          _memoryPathIndex[prefix] = entity.path;
+          unawaited(
+            entity.setLastModified(DateTime.now()).catchError((_) => entity),
+          );
           return entity.path;
         } else {
           try {
@@ -400,6 +449,7 @@ class AudioCacheService {
   }
 
   /// 后台静默下载音频流并按真实标准音频格式原子落盘缓存，同时同步缓存歌曲歌词 `.lrc`
+  /// 支持通过 [isCancelled] 在切歌瞬间立即中止下载，避免残留下载与新歌播放抢占带宽和 I/O
   static Future<String?> cacheUrlInBackground({
     required String songId,
     required String qualityKey,
@@ -410,9 +460,12 @@ class AudioCacheService {
     String? artist,
     String? qualityLabel,
     List<LyricLine>? lyrics,
+    bool Function()? isCancelled,
   }) async {
+    if (isCancelled?.call() == true) return null;
     final dir = await _resolveCacheDir(create: true);
     if (dir == null) return null;
+    _ensureMemoryIndexDir(dir);
     final prefix = cacheKeyPrefix(songId: songId, qualityKey: qualityKey);
     if (!_inflightKeys.add(prefix)) return null;
 
@@ -423,6 +476,7 @@ class AudioCacheService {
         songId: songId,
         qualityKey: qualityKey,
       );
+      if (isCancelled?.call() == true) return null;
       if (existing != null) {
         if (lyrics != null && lyrics.length >= 2) {
           await saveCachedLyrics(
@@ -442,6 +496,7 @@ class AudioCacheService {
       client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 12)
         ..badCertificateCallback = (_, _, _) => true;
+      _inflightClients[prefix] = client;
       final req = await client.getUrl(uri);
       headers?.forEach((k, v) {
         if (k.trim().isNotEmpty && v.trim().isNotEmpty) {
@@ -449,6 +504,7 @@ class AudioCacheService {
         }
       });
       final resp = await req.close().timeout(const Duration(seconds: 20));
+      if (isCancelled?.call() == true) return null;
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
         return null;
       }
@@ -462,8 +518,13 @@ class AudioCacheService {
       final sink = partFile.openWrite();
       final headBuffer = <int>[];
       int written = 0;
+      bool aborted = false;
       try {
         await for (final chunk in resp) {
+          if (isCancelled?.call() == true) {
+            aborted = true;
+            break;
+          }
           if (headBuffer.length < 64) {
             final need = 64 - headBuffer.length;
             headBuffer.addAll(chunk.length <= need ? chunk : chunk.sublist(0, need));
@@ -471,9 +532,18 @@ class AudioCacheService {
           sink.add(chunk);
           written += chunk.length;
         }
-        await sink.flush();
+        if (!aborted) {
+          await sink.flush();
+        }
       } finally {
         await sink.close();
+      }
+
+      if (aborted || isCancelled?.call() == true) {
+        try {
+          if (await partFile.exists()) await partFile.delete();
+        } catch (_) {}
+        return null;
       }
 
       final expectedLen = resp.contentLength;
@@ -508,6 +578,7 @@ class AudioCacheService {
       }
       await partFile.rename(finalPath);
       partFile = null;
+      _memoryPathIndex[prefix] = finalPath;
 
       if (lyrics != null && lyrics.length >= 2) {
         await saveCachedLyrics(
@@ -530,7 +601,17 @@ class AudioCacheService {
       };
       await _writeIndex(dir, index);
 
-      unawaited(_pruneCacheIfNeeded(dir));
+      // 错峰执行 LRU 容量清理，避免在切歌临界点扫描磁盘争抢 I/O
+      if (_isTestEnv) {
+        unawaited(_pruneCacheIfNeeded(dir));
+      } else {
+        unawaited(
+          Future<void>.delayed(
+            const Duration(seconds: 3),
+            () => _pruneCacheIfNeeded(dir),
+          ),
+        );
+      }
       return finalPath;
     } catch (_) {
       try {
@@ -540,8 +621,104 @@ class AudioCacheService {
       } catch (_) {}
       return null;
     } finally {
+      _inflightClients.remove(prefix);
       client?.close(force: true);
       _inflightKeys.remove(prefix);
+    }
+  }
+
+  /// 将已下载完整的临时预缓冲文件转正写入永久缓存目录（含同名 `.lrc` 歌词与内存索引）
+  static Future<String?> promoteFileToPermanentCache({
+    required String sourceFilePath,
+    required String songId,
+    required String qualityKey,
+    required String extension,
+    String? title,
+    String? artist,
+    String? qualityLabel,
+    List<LyricLine>? lyrics,
+  }) async {
+    final src = File(sourceFilePath);
+    if (!await src.exists()) return null;
+    final stat = await src.stat();
+    if (stat.size < minValidAudioBytes) return null;
+
+    final dir = await _resolveCacheDir(create: true);
+    if (dir == null) return null;
+    _ensureMemoryIndexDir(dir);
+
+    final prefix = cacheKeyPrefix(songId: songId, qualityKey: qualityKey);
+    final existing = await getCachedFilePath(
+      songId: songId,
+      qualityKey: qualityKey,
+    );
+    if (existing != null) {
+      if (lyrics != null && lyrics.length >= 2) {
+        await saveCachedLyrics(
+          songId: songId,
+          lyrics: lyrics,
+          audioFilePath: existing,
+        );
+      }
+      return existing;
+    }
+
+    final fileName = buildStandardCacheFileName(
+      songId: songId,
+      qualityKey: qualityKey,
+      extension: extension,
+      title: title,
+      artist: artist,
+      qualityLabel: qualityLabel,
+    );
+    final finalPath = '${dir.path}${Platform.pathSeparator}$fileName';
+    final tmpCopy = File('${dir.path}${Platform.pathSeparator}$prefix.promote.part');
+    try {
+      await src.copy(tmpCopy.path);
+      final targetFile = File(finalPath);
+      if (await targetFile.exists()) {
+        try {
+          await targetFile.delete();
+        } catch (_) {}
+      }
+      await tmpCopy.rename(finalPath);
+      _memoryPathIndex[prefix] = finalPath;
+
+      if (lyrics != null && lyrics.length >= 2) {
+        await saveCachedLyrics(
+          songId: songId,
+          lyrics: lyrics,
+          audioFilePath: finalPath,
+        );
+      }
+      final index = await _readIndex(dir);
+      index[fileName] = <String, dynamic>{
+        'songId': songId,
+        'title': (title ?? '').trim().isNotEmpty ? title!.trim() : songId,
+        'artist': (artist ?? '').trim(),
+        'qualityKey': qualityKey,
+        'qualityLabel': (qualityLabel ?? '').trim().isNotEmpty
+            ? qualityLabel!.trim()
+            : qualityKey.toUpperCase(),
+        'formatCode': formatCodeFromPath(finalPath),
+      };
+      await _writeIndex(dir, index);
+      if (_isTestEnv) {
+        unawaited(_pruneCacheIfNeeded(dir));
+      } else {
+        unawaited(
+          Future<void>.delayed(
+            const Duration(seconds: 3),
+            () => _pruneCacheIfNeeded(dir),
+          ),
+        );
+      }
+      return finalPath;
+    } catch (_) {
+      try {
+        if (await tmpCopy.exists()) await tmpCopy.delete();
+      } catch (_) {}
+      return null;
     }
   }
 
@@ -628,6 +805,7 @@ class AudioCacheService {
       if (await f.exists()) {
         await f.delete();
       }
+      _memoryPathIndex.removeWhere((_, v) => v == filePath);
       final sidecar = File(_lyricsSidecarPathForAudio(filePath));
       if (await sidecar.exists()) {
         try {
@@ -649,6 +827,9 @@ class AudioCacheService {
     required String songId,
     required String qualityKey,
   }) async {
+    _memoryPathIndex.remove(
+      cacheKeyPrefix(songId: songId, qualityKey: qualityKey),
+    );
     final dir = await _resolveCacheDir(create: false);
     if (dir == null || !await dir.exists()) return;
     final index = await _readIndex(dir);
@@ -678,6 +859,8 @@ class AudioCacheService {
 
   /// 清空全部播放缓存（含同步缓存的 `.lrc` 歌词与索引）
   static Future<void> clearAll() async {
+    cancelBackgroundDownloads();
+    _memoryPathIndex.clear();
     final dir = await _resolveCacheDir(create: false);
     if (dir == null || !await dir.exists()) return;
     try {

@@ -906,6 +906,8 @@ class _ProfileSheetState extends State<ProfileSheet> {
           ),
           title: Text(
             pl.name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
             style: const TextStyle(color: _inkPrimary, fontSize: 14.5, fontWeight: FontWeight.w700),
           ),
           subtitle: Text(
@@ -920,6 +922,14 @@ class _ProfileSheetState extends State<ProfileSheet> {
             mainAxisSize: MainAxisSize.min,
             children: [
               IconButton(
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(30, 34),
+                  padding: EdgeInsets.zero,
+                  visualDensity: VisualDensity.compact,
+                ),
+                constraints: const BoxConstraints(minWidth: 30, minHeight: 34),
+                padding: EdgeInsets.zero,
                 tooltip: '设为当前播放曲库',
                 onPressed: () {
                   widget.onSwitchActiveLibrary('pl:${pl.id}');
@@ -928,18 +938,34 @@ class _ProfileSheetState extends State<ProfileSheet> {
                 icon: Icon(
                   isCurrentLib ? Icons.check_circle_rounded : Icons.play_lesson_outlined,
                   color: isCurrentLib ? _accentGreen : _inkSecondary,
-                  size: 20,
+                  size: 19,
                 ),
               ),
               IconButton(
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(30, 34),
+                  padding: EdgeInsets.zero,
+                  visualDensity: VisualDensity.compact,
+                ),
+                constraints: const BoxConstraints(minWidth: 30, minHeight: 34),
+                padding: EdgeInsets.zero,
                 tooltip: '添加歌曲到歌单',
                 onPressed: () => _openAddSongsToPlaylistDialog(pl),
-                icon: const Icon(Icons.playlist_add_rounded, color: _accentGreen, size: 21),
+                icon: const Icon(Icons.playlist_add_rounded, color: _accentGreen, size: 20),
               ),
               IconButton(
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(30, 34),
+                  padding: EdgeInsets.zero,
+                  visualDensity: VisualDensity.compact,
+                ),
+                constraints: const BoxConstraints(minWidth: 30, minHeight: 34),
+                padding: EdgeInsets.zero,
                 tooltip: '删除歌单',
                 onPressed: () => _confirmDeletePlaylist(pl),
-                icon: const Icon(Icons.delete_outline_rounded, color: _inkSecondary, size: 20),
+                icon: const Icon(Icons.delete_outline_rounded, color: _inkSecondary, size: 19),
               ),
             ],
           ),

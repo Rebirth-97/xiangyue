@@ -1,7 +1,15 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import '../core/spotlight/spotlight_config.dart';
+import '../core/spotlight/targets/target_registry.dart';
+import '../features/onboarding/guides/equalizer_guide.dart';
 import '../models/player_settings.dart';
+import '../services/audio_fx_file_codec.dart';
+import '../services/audio_fx_service_web.dart'
+    if (dart.library.io) '../services/audio_fx_service_io.dart';
+import '../services/root_audio_tuner_models.dart';
 import '../services/mood_theme_engine.dart';
 
 /// 母带级音频声学工作站控制台（24段32-bit浮点引擎 · 10/20段双模均衡 · 动态去齿音 · 空气泛音激励 · 器材声底匹配 · 口令分享）
@@ -13,8 +21,11 @@ class AudioFxPanel extends StatefulWidget {
     required this.onChanged,
     this.onDiscreteChanged,
     this.onTemporaryBypassChanged,
+    this.currentMood,
+    this.currentSongTitle,
     this.compact = false,
     this.darkSurface = false,
+    this.metersActive = true,
   });
 
   final AudioFxConfig fx;
@@ -22,8 +33,13 @@ class AudioFxPanel extends StatefulWidget {
   final VoidCallback onChanged;
   final VoidCallback? onDiscreteChanged;
   final ValueChanged<bool>? onTemporaryBypassChanged;
+  final SongMood? currentMood;
+  final String? currentSongTitle;
   final bool compact;
   final bool darkSurface;
+
+  /// 是否允许实时获取 True Peak 数据并播放电平表动画（侧滑抽屉未滑出或正在收起时自动为 false）
+  final bool metersActive;
 
   @override
   State<AudioFxPanel> createState() => _AudioFxPanelState();
@@ -201,6 +217,7 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
   ];
 
   final List<_EqUndoSnapshot> _undoStack = <_EqUndoSnapshot>[];
+  final List<_EqUndoSnapshot> _redoStack = <_EqUndoSnapshot>[];
   _EqUndoSnapshot? _pendingGestureSnapshot;
   bool _gestureRecordedUndo = false;
 
@@ -208,14 +225,123 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
   int _activeEffectSection = 0; // 0: 毒声·动态, 1: 低频·声场, 2: 母带·播控
   AudioFxPresetCategory _selectedCategory = AudioFxPresetCategory.all;
   String? _inlineBannerTip;
+  final GlobalKey _guideMasterHeaderKey = GlobalKey();
+  final GlobalKey _guidePresetsStripKey = GlobalKey();
+  final GlobalKey _guideEqSectionKey = GlobalKey();
+  Timer? _inlineTipTimer;
+  Timer? _metersPollTimer;
+  bool _metersAcquired = false;
+
+  void _syncMetersLifecycle() {
+    if (widget.metersActive) {
+      if (!_metersAcquired) {
+        _metersAcquired = true;
+        unawaited(AudioFxService.instance.acquireNativeMeters());
+      }
+      if (AudioFxService.instance.canPollNativeMeters && _metersPollTimer == null) {
+        unawaited(AudioFxService.instance.pollNativeDspMeters());
+        _metersPollTimer = Timer.periodic(const Duration(milliseconds: 120), (_) {
+          if (mounted && widget.metersActive) {
+            unawaited(AudioFxService.instance.pollNativeDspMeters());
+          }
+        });
+      }
+    } else {
+      _metersPollTimer?.cancel();
+      _metersPollTimer = null;
+      if (_metersAcquired) {
+        _metersAcquired = false;
+        unawaited(AudioFxService.instance.releaseNativeMeters());
+      }
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _syncMetersLifecycle();
+    if (widget.darkSurface) {
+      _registerEqualizerGuideTargets();
+    }
+  }
+
+  void _registerEqualizerGuideTargets() {
+    final registry = GuideTargetRegistry.instance;
+    registry.register(
+      id: EqualizerGuideTargets.masterHeader,
+      key: _guideMasterHeaderKey,
+      route: EqualizerGuideTargets.route,
+      shape: SpotlightShape.roundedRect,
+      padding: 6.0,
+      radius: 18.0,
+      priority: 95,
+    );
+    registry.register(
+      id: EqualizerGuideTargets.presetsStrip,
+      key: _guidePresetsStripKey,
+      route: EqualizerGuideTargets.route,
+      shape: SpotlightShape.roundedRect,
+      padding: 6.0,
+      radius: 16.0,
+      priority: 85,
+    );
+    registry.register(
+      id: EqualizerGuideTargets.eqSection,
+      key: _guideEqSectionKey,
+      route: EqualizerGuideTargets.route,
+      shape: SpotlightShape.roundedRect,
+      padding: 6.0,
+      radius: 18.0,
+      priority: 75,
+    );
+  }
+
+  void _unregisterEqualizerGuideTargets() {
+    final registry = GuideTargetRegistry.instance;
+    registry.unregister(
+      EqualizerGuideTargets.masterHeader,
+      onlyIfKeyMatches: _guideMasterHeaderKey,
+    );
+    registry.unregister(
+      EqualizerGuideTargets.presetsStrip,
+      onlyIfKeyMatches: _guidePresetsStripKey,
+    );
+    registry.unregister(
+      EqualizerGuideTargets.eqSection,
+      onlyIfKeyMatches: _guideEqSectionKey,
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant AudioFxPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.metersActive != oldWidget.metersActive) {
+      _syncMetersLifecycle();
+    }
+  }
+
+  @override
+  void dispose() {
+    _unregisterEqualizerGuideTargets();
+    _inlineTipTimer?.cancel();
+    _metersPollTimer?.cancel();
+    _metersPollTimer = null;
+    if (_metersAcquired) {
+      _metersAcquired = false;
+      unawaited(AudioFxService.instance.releaseNativeMeters());
+    }
+    super.dispose();
+  }
 
   bool get _canUndo => _undoStack.isNotEmpty;
+  bool get _canRedo => _redoStack.isNotEmpty;
 
   void _pushUndoSnapshot([_EqUndoSnapshot? explicit]) {
     final snap = explicit ?? _EqUndoSnapshot.capture(widget.fx);
     if (_undoStack.isNotEmpty && _undoStack.last.sameAs(widget.fx) && explicit == null) {
       return;
     }
+    _redoStack.clear();
     _undoStack.add(snap);
     if (_undoStack.length > _maxUndoSteps) {
       _undoStack.removeAt(0);
@@ -247,11 +373,42 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
   void _undoLastAdjustment() {
     if (_undoStack.isEmpty) return;
     HapticFeedback.selectionClick();
+    _redoStack.add(_EqUndoSnapshot.capture(widget.fx));
+    if (_redoStack.length > _maxUndoSteps) {
+      _redoStack.removeAt(0);
+    }
     final prev = _undoStack.removeLast();
     prev.restoreTo(widget.fx);
     _pendingGestureSnapshot = null;
     _gestureRecordedUndo = false;
     setState(() {});
+    _emitDiscrete();
+  }
+
+  void _redoLastAdjustment() {
+    if (_redoStack.isEmpty) return;
+    HapticFeedback.selectionClick();
+    _undoStack.add(_EqUndoSnapshot.capture(widget.fx));
+    if (_undoStack.length > _maxUndoSteps) {
+      _undoStack.removeAt(0);
+    }
+    final next = _redoStack.removeLast();
+    next.restoreTo(widget.fx);
+    _pendingGestureSnapshot = null;
+    _gestureRecordedUndo = false;
+    setState(() {});
+    _emitDiscrete();
+  }
+
+  void _applySmartMoodPreset() {
+    final mood = widget.currentMood ?? SongMood.healing;
+    final targetId = AudioFxConfig.recommendedPresetIdForMood(mood.name);
+    final preset = AudioFxPresets.byId(targetId) ?? AudioFxPresets.all[1];
+    HapticFeedback.mediumImpact();
+    _pushUndoSnapshot();
+    widget.fx.applyPreset(preset);
+    setState(() => _selectedCategory = AudioFxPresetCategory.all);
+    _showInlineTip('已按当前曲风智能匹配「${preset.name}」');
     _emitDiscrete();
   }
 
@@ -270,8 +427,9 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
       : const Color(0xFFF3F7FB);
 
   void _showInlineTip(String tip) {
+    _inlineTipTimer?.cancel();
     setState(() => _inlineBannerTip = tip);
-    Future<void>.delayed(const Duration(seconds: 3), () {
+    _inlineTipTimer = Timer(const Duration(seconds: 3), () {
       if (mounted && _inlineBannerTip == tip) {
         setState(() => _inlineBannerTip = null);
       }
@@ -341,6 +499,11 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
     widget.fx.acousticProfile = custom.acousticProfile;
     widget.fx.loudnessGainMb = custom.loudnessGainMb;
     widget.fx.preAmpDb = custom.preAmpDb;
+    widget.fx.limiterEnabled = custom.limiterEnabled;
+    widget.fx.limiterThresholdDb = custom.limiterThresholdDb;
+    widget.fx.channelBalance = custom.channelBalance;
+    widget.fx.playbackSpeed = custom.playbackSpeed;
+    widget.fx.pitchSemitones = custom.pitchSemitones;
     setState(() {});
     _emitDiscrete();
   }
@@ -406,6 +569,11 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
       acousticProfile: widget.fx.acousticProfile,
       loudnessGainMb: widget.fx.loudnessGainMb,
       preAmpDb: widget.fx.preAmpDb,
+      limiterEnabled: widget.fx.limiterEnabled,
+      limiterThresholdDb: widget.fx.limiterThresholdDb,
+      channelBalance: widget.fx.channelBalance,
+      playbackSpeed: widget.fx.playbackSpeed,
+      pitchSemitones: widget.fx.pitchSemitones,
     );
     widget.fx.customPresets.removeWhere((e) => e.name == name);
     widget.fx.customPresets.insert(0, preset);
@@ -531,6 +699,171 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
     }
   }
 
+  void _applyImportedEffectPreset(CustomEqPreset cp) {
+    final fx = widget.fx;
+    _pushUndoSnapshot();
+    fx.customPresets.removeWhere((e) => e.name == cp.name);
+    fx.customPresets.insert(0, cp);
+    for (int i = 0; i < 10 && i < cp.bandGains.length; i++) {
+      fx.bandGains[i] = cp.bandGains[i];
+    }
+    for (int i = 0; i < 20 && i < cp.fineBandGains20.length; i++) {
+      fx.fineBandGains20[i] = cp.fineBandGains20[i];
+    }
+    fx.useFine20Bands = cp.useFine20Bands;
+    fx.bassBoost = cp.bassBoost;
+    fx.virtualizer = cp.virtualizer;
+    fx.reverbPreset = cp.reverbPreset;
+    fx.mbcMode = cp.mbcMode;
+    fx.mbcStrength = cp.mbcStrength;
+    fx.tubeWarmth = cp.tubeWarmth;
+    fx.vocalEnhance = cp.vocalEnhance;
+    fx.toneTilt = cp.toneTilt;
+    fx.deEsser = cp.deEsser;
+    fx.airExciter = cp.airExciter;
+    fx.acousticProfile = cp.acousticProfile;
+    fx.loudnessGainMb = cp.loudnessGainMb;
+    fx.preAmpDb = cp.preAmpDb;
+    fx.limiterEnabled = cp.limiterEnabled;
+    fx.limiterThresholdDb = cp.limiterThresholdDb;
+    fx.channelBalance = cp.channelBalance;
+    fx.playbackSpeed = cp.playbackSpeed;
+    fx.pitchSemitones = cp.pitchSemitones;
+    fx.presetId = cp.id;
+    fx.presetName = cp.name;
+    fx.enabled = true;
+    setState(() => _selectedCategory = AudioFxPresetCategory.all);
+    _emitDiscrete();
+  }
+
+  Future<void> _openEffectFileCenterDialog() async {
+    final fx = widget.fx;
+    final hwCaps = await AudioFxService.instance.getHardwareCapabilities();
+    if (!mounted) return;
+
+    final appliedResult = await showDialog<AudioFxFileImportResult>(
+      context: context,
+      builder: (ctx) => _EffectFileCenterDialog(
+        fx: fx,
+        hwCaps: hwCaps,
+        onExportTip: _showInlineTip,
+      ),
+    );
+
+    if (appliedResult != null &&
+        appliedResult.ok &&
+        appliedResult.preset != null &&
+        mounted) {
+      HapticFeedback.mediumImpact();
+      _applyImportedEffectPreset(appliedResult.preset!);
+      _showInlineTip(
+        appliedResult.summary.isNotEmpty
+            ? appliedResult.summary
+            : '已导入「${appliedResult.presetName}」',
+      );
+    }
+  }
+
+  Future<void> _openManageCustomPresetDialog(CustomEqPreset cp) async {
+    final ctrl = TextEditingController(text: cp.name);
+    final action = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('管理自定义声学预设'),
+        content: TextField(
+          key: const ValueKey('audio_fx_rename_preset_input'),
+          controller: ctrl,
+          autofocus: true,
+          maxLength: 16,
+          decoration: const InputDecoration(
+            labelText: '预设名称',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey('audio_fx_delete_preset_btn'),
+            onPressed: () => Navigator.pop(ctx, '__DELETE__'),
+            child: const Text('删除预设', style: TextStyle(color: Colors.redAccent)),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('audio_fx_confirm_rename_preset_btn'),
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            child: const Text('保存名称'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (action == null || !mounted) return;
+    final fx = widget.fx;
+    if (action == '__DELETE__') {
+      HapticFeedback.mediumImpact();
+      setState(() {
+        fx.customPresets.removeWhere((e) => e.id == cp.id);
+        if (fx.presetId == cp.id) {
+          fx.presetId = 'custom';
+          fx.presetName = '自定义精调';
+        }
+      });
+      _showInlineTip('已删除预设「${cp.name}」');
+      widget.onChanged();
+      return;
+    }
+    if (action.isEmpty || action == cp.name) return;
+    final idx = fx.customPresets.indexWhere((e) => e.id == cp.id);
+    if (idx < 0) return;
+    final renamed = CustomEqPreset(
+      id: cp.id,
+      name: action,
+      bandGains: cp.bandGains,
+      fineBandGains20: cp.fineBandGains20,
+      useFine20Bands: cp.useFine20Bands,
+      bassBoost: cp.bassBoost,
+      virtualizer: cp.virtualizer,
+      reverbPreset: cp.reverbPreset,
+      mbcMode: cp.mbcMode,
+      mbcStrength: cp.mbcStrength,
+      tubeWarmth: cp.tubeWarmth,
+      vocalEnhance: cp.vocalEnhance,
+      toneTilt: cp.toneTilt,
+      deEsser: cp.deEsser,
+      airExciter: cp.airExciter,
+      acousticProfile: cp.acousticProfile,
+      loudnessGainMb: cp.loudnessGainMb,
+      preAmpDb: cp.preAmpDb,
+      limiterEnabled: cp.limiterEnabled,
+      limiterThresholdDb: cp.limiterThresholdDb,
+      channelBalance: cp.channelBalance,
+      playbackSpeed: cp.playbackSpeed,
+      pitchSemitones: cp.pitchSemitones,
+    );
+    setState(() {
+      fx.customPresets[idx] = renamed;
+      if (fx.presetId == cp.id) {
+        fx.presetName = action;
+      }
+    });
+    _showInlineTip('已将预设重命名为「$action」');
+    widget.onChanged();
+  }
+
+  Future<void> _openRootAudioLabDialog() async {
+    final initialSnap = await AudioFxService.instance.probeRootAudioState();
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => _RootAudioLabDialog(
+        initialSnapshot: initialSnap,
+        onStatusTip: _showInlineTip,
+      ),
+    );
+  }
+
   String _activeSummaryText() {
     final fx = widget.fx;
     if (!fx.enabled) return '0dB 线性常驻直通 · 还原母带本色';
@@ -546,6 +879,12 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
     if (fx.bassBoost >= 50) tags.add('低潜${(fx.bassBoost / 10).round()}%');
     if (fx.virtualizer >= 50) tags.add('脱塞3D');
     if (fx.reverbPreset != ReverbRoomPreset.off) tags.add(fx.reverbPreset.label);
+    if ((fx.playbackSpeed - 1.0).abs() >= 0.02) {
+      tags.add('${fx.playbackSpeed.toStringAsFixed(2)}x');
+    }
+    if (fx.pitchSemitones.abs() >= 0.1) {
+      tags.add('${fx.pitchSemitones > 0 ? '+' : ''}${fx.pitchSemitones.toStringAsFixed(1)}半音');
+    }
     return tags.join(' · ');
   }
 
@@ -556,8 +895,13 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
     }
     final builtIn = AudioFxPresets.byId(fx.presetId);
     if (builtIn != null) return builtIn.subtitle;
-    if (fx.presetId.startsWith('custom_')) {
-      return '自定义母带声学预设 · ${fx.useFine20Bands ? "20段精细分频曲线" : "10段均衡曲线"}（长按胶囊可删除）';
+    if (fx.presetId.startsWith('custom_') ||
+        fx.presetId.startsWith('fxfile_') ||
+        fx.presetId.startsWith('autoeq_') ||
+        fx.presetId.startsWith('geq_') ||
+        fx.presetId.startsWith('vdc_') ||
+        fx.presetId.startsWith('irs_')) {
+      return '自定义母带声学预设 · ${fx.useFine20Bands ? "20段精细分频曲线" : "10段均衡曲线"}（长按胶囊可重命名/删除）';
     }
     return '手动精调模式 · 可点上方「存预设」收藏或点「调音码」一键分享';
   }
@@ -580,6 +924,7 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
       children: [
         // 1. 顶部母带总控台 + 实时声学净余量表头 + A/B 对比 + 存预设 + 调音口令 + 重置
         Container(
+          key: _guideMasterHeaderKey,
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
           decoration: BoxDecoration(
             color: _cardBg,
@@ -660,6 +1005,40 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
                   ),
                 ],
               ),
+              ValueListenableBuilder<AudioFxEngineStatus>(
+                valueListenable: AudioFxService.instance.engineStatus,
+                builder: (context, status, _) {
+                  final showWarn = status.bypassMode == 'spatializer_guard' ||
+                      (!status.lastApplySuccess && status.lastErrorMessage.isNotEmpty);
+                  if (!showWarn) return const SizedBox.shrink();
+                  return Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Container(
+                      key: const ValueKey('audio_fx_engine_status_banner'),
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: Colors.amber.withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: Colors.amber.withValues(alpha: 0.55)),
+                      ),
+                      child: Text(
+                        status.lastErrorMessage.isNotEmpty
+                            ? status.lastErrorMessage
+                            : '引擎保护性旁路中（${status.bypassMode}）',
+                        style: TextStyle(
+                          color: widget.darkSurface
+                              ? Colors.amber.shade200
+                              : Colors.amber.shade900,
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w700,
+                          height: 1.35,
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
               if (_inlineBannerTip != null) ...[
                 const SizedBox(height: 6),
                 Container(
@@ -679,6 +1058,32 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
                   ),
                 ),
               ],
+              const SizedBox(height: 8),
+              if (widget.metersActive)
+                ValueListenableBuilder<NativeDspMetersSnapshot>(
+                  valueListenable: AudioFxService.instance.nativeMeters,
+                  builder: (context, meters, _) => _NativeDspMetersBar(
+                    meters: meters,
+                    fxEnabled: fx.enabled,
+                    animate: true,
+                    accent: accent,
+                    inkPrimary: _inkPrimary,
+                    inkSecondary: _inkSecondary,
+                    chipBg: _chipBg,
+                    cardBorder: _cardBorder,
+                  ),
+                )
+              else
+                _NativeDspMetersBar(
+                  meters: const NativeDspMetersSnapshot(),
+                  fxEnabled: fx.enabled,
+                  animate: false,
+                  accent: accent,
+                  inkPrimary: _inkPrimary,
+                  inkSecondary: _inkSecondary,
+                  chipBg: _chipBg,
+                  cardBorder: _cardBorder,
+                ),
               const SizedBox(height: 8),
               Row(
                 children: [
@@ -782,6 +1187,132 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
                   ),
                 ],
               ),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  Expanded(
+                    child: InkWell(
+                      key: const ValueKey('audio_fx_file_import_btn'),
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: _openEffectFileCenterDialog,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 7,
+                        ),
+                        decoration: BoxDecoration(
+                          color: accent.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: accent.withValues(alpha: 0.35)),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(Icons.audio_file_outlined, size: 13.5, color: accent),
+                            const SizedBox(width: 4),
+                            Flexible(
+                              child: Text(
+                                '效果文件兼容',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: accent,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: InkWell(
+                      key: const ValueKey('audio_fx_root_lab_btn'),
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: _openRootAudioLabDialog,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 7,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.amber.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: Colors.amber.withValues(alpha: 0.42),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              Icons.terminal_rounded,
+                              size: 13.5,
+                              color: Colors.amber.shade700,
+                            ),
+                            const SizedBox(width: 4),
+                            Flexible(
+                              child: Text(
+                                'Root 声学实验室',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: widget.darkSurface
+                                      ? Colors.amber.shade300
+                                      : Colors.amber.shade800,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                const SizedBox(width: 6),
+                InkWell(
+                  key: const ValueKey('audio_fx_smart_mood_btn'),
+                  borderRadius: BorderRadius.circular(10),
+                  onTap: _applySmartMoodPreset,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 7,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF10B981).withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: const Color(0xFF10B981).withValues(alpha: 0.42),
+                      ),
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.auto_fix_high_rounded,
+                          size: 13.5,
+                          color: Color(0xFF10B981),
+                        ),
+                        SizedBox(width: 3),
+                        Text(
+                          '智能匹配',
+                          style: TextStyle(
+                            color: Color(0xFF10B981),
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                ],
+              ),
             ],
           ),
         ),
@@ -803,7 +1334,7 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
                   Icon(Icons.headphones_rounded, size: 13.5, color: accent),
                   const SizedBox(width: 5),
                   Text(
-                    '器材声底匹配（AutoEQ 物理补偿）',
+                    '器材风格预设（快速声底适配）',
                     style: TextStyle(
                       color: _inkPrimary,
                       fontSize: 11.5,
@@ -887,6 +1418,7 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
 
         // 3. 预设分类胶囊导航 + 24 套大师/殿堂级毒声预设 + 声学听感副标题解读
         SizedBox(
+          key: _guidePresetsStripKey,
           height: 28,
           child: ListView(
             scrollDirection: Axis.horizontal,
@@ -944,17 +1476,7 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
                     padding: const EdgeInsets.only(right: 6),
                     child: GestureDetector(
                       onTap: () => _applyCustomPreset(cp),
-                      onLongPress: () {
-                        HapticFeedback.mediumImpact();
-                        setState(() {
-                          fx.customPresets.removeWhere((e) => e.id == cp.id);
-                          if (fx.presetId == cp.id) {
-                            fx.presetId = 'custom';
-                            fx.presetName = '自定义精调';
-                          }
-                        });
-                        widget.onChanged();
-                      },
+                      onLongPress: () => _openManageCustomPresetDialog(cp),
                       child: _presetChip(
                         label: '★ ${cp.name}',
                         active: active,
@@ -1097,6 +1619,45 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
                       ),
                     ),
                   ),
+                  if (_canRedo) ...[
+                    const SizedBox(width: 4),
+                    GestureDetector(
+                      key: const ValueKey('audio_fx_redo_btn'),
+                      onTap: _redoLastAdjustment,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: accent.withValues(alpha: 0.16),
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: accent.withValues(alpha: 0.65),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.redo_rounded,
+                              size: 12.5,
+                              color: accent,
+                            ),
+                            const SizedBox(width: 2),
+                            Text(
+                              '重做(${_redoStack.length})',
+                              style: TextStyle(
+                                color: accent,
+                                fontSize: 10.2,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
                   const SizedBox(width: 6),
                   GestureDetector(
                     key: const ValueKey('audio_fx_band_mode_toggle'),
@@ -1158,10 +1719,12 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
                 },
               ),
               const SizedBox(height: 6),
-              if (!fx.master20BandMode)
-                _build10BandSliders(fx, accent)
-              else
-                _build20BandMasterSliders(fx, accent),
+              KeyedSubtree(
+                key: _guideEqSectionKey,
+                child: !fx.master20BandMode
+                    ? _build10BandSliders(fx, accent)
+                    : _build20BandMasterSliders(fx, accent),
+              ),
             ],
           ),
         ),
@@ -1201,8 +1764,8 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
         ? _inkSecondary
         : (safe ? const Color(0xFF10B981) : Colors.amber);
     final text = !enabled
-        ? '0.0dB 直通'
-        : '${netCeilingDb.toStringAsFixed(1)}dB 零削波';
+        ? '0.0dB 硬直通'
+        : '预计余量 ${netCeilingDb.toStringAsFixed(1)}dB';
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       decoration: BoxDecoration(
@@ -1807,7 +2370,12 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
               accent: accent,
               onChanged: (v) {
                 fx.limiterThresholdDb = (v * 2).round() / 2.0;
-                _emitChanged();
+                if (!fx.enabled) {
+                  fx.enabled = true;
+                  _emitChanged(discrete: true);
+                } else {
+                  _emitChanged();
+                }
               },
             ),
           _labeledSlider(
@@ -1821,7 +2389,12 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
             snapZero: true,
             onChanged: (v) {
               fx.preAmpDb = (v * 2).round() / 2.0;
-              _emitChanged();
+              if (!fx.enabled && fx.preAmpDb.abs() > 0.05) {
+                fx.enabled = true;
+                _emitChanged(discrete: true);
+              } else {
+                _emitChanged();
+              }
             },
           ),
           GestureDetector(
@@ -1846,7 +2419,12 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
               snapZero: true,
               onChanged: (v) {
                 fx.channelBalance = v;
-                _emitChanged();
+                if (!fx.enabled && fx.channelBalance.abs() > 0.02) {
+                  fx.enabled = true;
+                  _emitChanged(discrete: true);
+                } else {
+                  _emitChanged();
+                }
               },
             ),
           ),
@@ -1860,7 +2438,12 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
             accent: accent,
             onChanged: (v) {
               fx.playbackSpeed = (v * 20).round() / 20.0;
-              _emitChanged();
+              if (!fx.enabled && (fx.playbackSpeed - 1.0).abs() > 0.02) {
+                fx.enabled = true;
+                _emitChanged(discrete: true);
+              } else {
+                _emitChanged();
+              }
             },
           ),
           Wrap(
@@ -1873,6 +2456,9 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
                   HapticFeedback.selectionClick();
                   _pushUndoSnapshot();
                   fx.playbackSpeed = sp;
+                  if (!fx.enabled && (sp - 1.0).abs() > 0.02) {
+                    fx.enabled = true;
+                  }
                   _emitChanged(discrete: true);
                 },
                 child: Container(
@@ -1910,8 +2496,53 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
             snapZero: true,
             onChanged: (v) {
               fx.pitchSemitones = (v * 2).round() / 2.0;
-              _emitChanged();
+              if (!fx.enabled && fx.pitchSemitones.abs() > 0.05) {
+                fx.enabled = true;
+                _emitChanged(discrete: true);
+              } else {
+                _emitChanged();
+              }
             },
+          ),
+          Wrap(
+            spacing: 6,
+            children: const [-2.0, -1.0, 0.0, 1.0, 2.0].map((pt) {
+              final active = (fx.pitchSemitones - pt).abs() < 0.05;
+              final label = pt == 0.0
+                  ? '原调'
+                  : '${pt > 0 ? '+' : ''}${pt.toInt()}半音';
+              return GestureDetector(
+                onTap: () {
+                  if ((fx.pitchSemitones - pt).abs() < 0.05) return;
+                  HapticFeedback.selectionClick();
+                  _pushUndoSnapshot();
+                  fx.pitchSemitones = pt;
+                  if (!fx.enabled && pt.abs() > 0.05) {
+                    fx.enabled = true;
+                  }
+                  _emitChanged(discrete: true);
+                },
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 9,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: active ? accent : _chipBg,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: active ? accent : _cardBorder),
+                  ),
+                  child: Text(
+                    label,
+                    style: TextStyle(
+                      color: active ? Colors.white : _inkPrimary,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              );
+            }).toList(),
           ),
         ],
       ),
@@ -1982,6 +2613,819 @@ class _AudioFxPanelState extends State<AudioFxPanel> {
                 onChanged(next);
               },
               onChangeEnd: (_) => _endContinuousAdjustment(),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// 独立弹窗 StatefulWidget，确保 TextEditingController 在退出过渡动画完全结束后再安全释放
+class _EffectFileCenterDialog extends StatefulWidget {
+  const _EffectFileCenterDialog({
+    required this.fx,
+    required this.hwCaps,
+    required this.onExportTip,
+  });
+
+  final AudioFxConfig fx;
+  final AudioFxHardwareCapabilities hwCaps;
+  final ValueChanged<String> onExportTip;
+
+  @override
+  State<_EffectFileCenterDialog> createState() =>
+      _EffectFileCenterDialogState();
+}
+
+class _EffectFileCenterDialogState extends State<_EffectFileCenterDialog> {
+  final TextEditingController _pasteCtrl = TextEditingController();
+  String? _errorMsg;
+  bool _busy = false;
+
+  @override
+  void dispose() {
+    _pasteCtrl.dispose();
+    super.dispose();
+  }
+
+  Widget _hwBadge(String label, bool active) {
+    final c = active ? const Color(0xFF10B981) : Colors.blueGrey;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+      decoration: BoxDecoration(
+        color: c.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: c.withValues(alpha: 0.45)),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(color: c, fontSize: 10, fontWeight: FontWeight.w700),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hwCaps = widget.hwCaps;
+    return AlertDialog(
+      title: const Text('专业效果文件与品牌声学兼容'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              '支持导入柏林之声 / 蝰蛇 V4A / 哈曼卷积核（.irs / .wav）、ViPER-DDC（.vdc）、AutoEQ（.txt）与享乐音效包（.xyfx）。',
+              style: TextStyle(fontSize: 11.5, height: 1.4),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                _hwBadge(
+                  hwCaps.hasSpatializer
+                      ? (hwCaps.spatializerEnabled ? '空间音频已开启' : '支持硬件空间音频')
+                      : '软件 3D 空间渲染',
+                  hwCaps.hasSpatializer,
+                ),
+                if (hwCaps.nativeDspReady)
+                  _hwBadge(
+                    hwCaps.nativeIrLoaded ? 'C++20 DSP 就绪 · IR核已加载' : 'C++20 原生 DSP 就绪',
+                    true,
+                  ),
+                if (hwCaps.hasNativeDolby) _hwBadge('检测到原厂杜比引擎', true),
+                if (hwCaps.hasNativeHarman) _hwBadge('检测到哈曼声学', true),
+                if (hwCaps.hasNativeDirac) _hwBadge('检测到 Dirac/小米声学', true),
+              ],
+            ),
+            const SizedBox(height: 10),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                key: const ValueKey('audio_fx_pick_file_btn'),
+                onPressed: _busy
+                    ? null
+                    : () async {
+                        setState(() {
+                          _busy = true;
+                          _errorMsg = null;
+                        });
+                        final picked = await AudioFxService.instance
+                            .pickAndParseEffectFile();
+                        if (!context.mounted) return;
+                        if (picked.cancelled) {
+                          setState(() => _busy = false);
+                          return;
+                        }
+                        final res = picked.result;
+                        if (res != null && res.ok && res.preset != null) {
+                          Navigator.pop(context, res);
+                        } else {
+                          setState(() {
+                            _busy = false;
+                            _errorMsg = picked.error ?? res?.error ?? '解析失败';
+                          });
+                        }
+                      },
+                icon: const Icon(Icons.folder_open_rounded, size: 17),
+                label: Text(
+                  _busy
+                      ? '正在解析声学文件...'
+                      : '从手机选择效果文件 (.irs/.wav/.vdc/.txt/.xyfx)',
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ),
+            ),
+            const SizedBox(height: 6),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                key: const ValueKey('audio_fx_export_xyfx_btn'),
+                onPressed: _busy
+                    ? null
+                    : () async {
+                        final exp = await AudioFxService.instance
+                            .exportEffectFile(widget.fx);
+                        if (!context.mounted) return;
+                        if (exp.ok) {
+                          Navigator.pop(context);
+                          widget.onExportTip('已导出当前调音为 .xyfx 音效包');
+                        } else if (!exp.cancelled) {
+                          final jsonStr =
+                              AudioFxFileCodec.exportXyfxJson(widget.fx);
+                          await Clipboard.setData(ClipboardData(text: jsonStr));
+                          if (context.mounted) Navigator.pop(context);
+                          widget.onExportTip('已复制 .xyfx 音效包 JSON 到剪贴板');
+                        }
+                      },
+                icon: const Icon(Icons.ios_share_rounded, size: 16),
+                label: const Text(
+                  '导出当前调音为 .xyfx 音效包',
+                  style: TextStyle(fontSize: 12),
+                ),
+              ),
+            ),
+            const Divider(height: 20),
+            const Text(
+              '或直接粘贴 AutoEQ / ViPER-DDC (.vdc) / .xyfx 文本：',
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 6),
+            TextField(
+              key: const ValueKey('audio_fx_file_paste_input'),
+              controller: _pasteCtrl,
+              minLines: 3,
+              maxLines: 5,
+              decoration: InputDecoration(
+                hintText: '粘贴 AutoEQ Filter / GraphicEQ / SR_48000 / .xyfx JSON',
+                errorText: _errorMsg,
+                border: const OutlineInputBorder(),
+                suffixIcon: IconButton(
+                  tooltip: '从剪贴板粘贴',
+                  icon: const Icon(Icons.content_paste_rounded, size: 18),
+                  onPressed: () async {
+                    final data = await Clipboard.getData(Clipboard.kTextPlain);
+                    final text = data?.text?.trim() ?? '';
+                    if (text.isNotEmpty) {
+                      _pasteCtrl.text = text;
+                      setState(() => _errorMsg = null);
+                    }
+                  },
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('关闭'),
+        ),
+        FilledButton(
+          key: const ValueKey('audio_fx_file_paste_apply_btn'),
+          onPressed: () {
+            final res = AudioFxFileCodec.importFromText(_pasteCtrl.text.trim());
+            if (res.ok && res.preset != null) {
+              Navigator.pop(context, res);
+            } else {
+              setState(() => _errorMsg = res.error ?? '无法识别的效果文本');
+            }
+          },
+          child: const Text('解析并应用'),
+        ),
+      ],
+    );
+  }
+}
+
+/// Root 系统级声学实验室弹窗（AudioFlinger 采样率/链路诊断、原厂音效冲突治理、LDAC 990kbps 锁定、Systemless 模块）
+class _RootAudioLabDialog extends StatefulWidget {
+  const _RootAudioLabDialog({
+    required this.initialSnapshot,
+    required this.onStatusTip,
+  });
+
+  final RootAudioDiagnosticSnapshot initialSnapshot;
+  final ValueChanged<String> onStatusTip;
+
+  @override
+  State<_RootAudioLabDialog> createState() => _RootAudioLabDialogState();
+}
+
+class _RootAudioLabDialogState extends State<_RootAudioLabDialog> {
+  late RootAudioDiagnosticSnapshot _snap;
+  bool _busy = false;
+  String? _statusMessage;
+  bool _statusOk = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _snap = widget.initialSnapshot;
+  }
+
+  Future<void> _refresh() async {
+    setState(() => _busy = true);
+    final next = await AudioFxService.instance.probeRootAudioState();
+    if (!mounted) return;
+    setState(() {
+      _snap = next;
+      _busy = false;
+    });
+  }
+
+  Future<void> _runAction(String action) async {
+    setState(() {
+      _busy = true;
+      _statusMessage = null;
+    });
+    final res = await AudioFxService.instance.executeRootAudioAction(action);
+    final refreshed = await AudioFxService.instance.probeRootAudioState();
+    if (!mounted) return;
+    setState(() {
+      _snap = refreshed;
+      _busy = false;
+      _statusOk = res.ok;
+      _statusMessage = res.message;
+    });
+    if (res.ok) {
+      widget.onStatusTip(res.message);
+    }
+  }
+
+  Widget _tag(String text, Color color) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: color.withValues(alpha: 0.45)),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(color: color, fontSize: 10, fontWeight: FontWeight.w700),
+      ),
+    );
+  }
+
+  Widget _infoRow(String k, String v, {Color? valueColor}) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: Row(
+        children: [
+          Text(
+            k,
+            style: const TextStyle(fontSize: 11.5, color: Colors.blueGrey),
+          ),
+          const Spacer(),
+          Flexible(
+            child: Text(
+              v,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+                color: valueColor,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final rootOk = _snap.rootAvailable;
+    return AlertDialog(
+      title: Row(
+        children: [
+          const Expanded(
+            child: Text(
+              'Root 系统级声学实验室',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+            ),
+          ),
+          IconButton(
+            key: const ValueKey('root_audio_refresh_btn'),
+            tooltip: '刷新链路诊断',
+            onPressed: _busy ? null : _refresh,
+            icon: _busy
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.refresh_rounded, size: 20),
+          ),
+        ],
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                _tag(
+                  rootOk ? 'Root 已就绪 · ${_snap.rootProvider}' : '未检测到 Root（只读模式）',
+                  rootOk ? const Color(0xFF10B981) : Colors.orange,
+                ),
+                _tag(
+                  _snap.isDirectOutput ? 'DIRECT 源码直通' : '${_snap.outputThreadType} 混音路径',
+                  _snap.isDirectOutput ? const Color(0xFF10B981) : Colors.blueGrey,
+                ),
+              ],
+            ),
+            if (_statusMessage != null) ...[
+              const SizedBox(height: 8),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: (_statusOk ? const Color(0xFF10B981) : Colors.redAccent)
+                      .withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  _statusMessage!,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: _statusOk ? const Color(0xFF047857) : Colors.red.shade700,
+                  ),
+                ),
+              ),
+            ],
+            const Divider(height: 18),
+            const Text(
+              '1. AudioFlinger 实时链路诊断',
+              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800),
+            ),
+            const SizedBox(height: 4),
+            _infoRow('硬件输出采样率', '${_snap.sampleRateLabel} (${_snap.outputSampleRateHz} Hz)'),
+            _infoRow('HAL 采样格式', _snap.outputFormat),
+            _infoRow(
+              'SRC 重采样评估',
+              _snap.isDirectOutput
+                  ? '直通无重采样'
+                  : (_snap.isLikelySrcResampled ? '48kHz 系统混音（可能存在 SRC）' : '非 48kHz 混音'),
+              valueColor: _snap.isDirectOutput ? const Color(0xFF10B981) : Colors.orange.shade800,
+            ),
+            const Divider(height: 18),
+            const Text(
+              '2. 原厂系统音效冲突治理',
+              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800),
+            ),
+            const SizedBox(height: 4),
+            if (_snap.detectedSystemEffects.isEmpty)
+              const Text(
+                '未检测到叠加冲突的原厂系统后处理节点。',
+                style: TextStyle(fontSize: 11, color: Colors.blueGrey),
+              )
+            else
+              Wrap(
+                spacing: 5,
+                runSpacing: 5,
+                children: _snap.detectedSystemEffects
+                    .map((e) => _tag(e, Colors.deepOrange))
+                    .toList(),
+              ),
+            const SizedBox(height: 6),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.tonalIcon(
+                key: const ValueKey('root_audio_fx_bypass_btn'),
+                onPressed: _busy
+                    ? null
+                    : () => _runAction(
+                          _snap.pureMasterBypassActive
+                              ? 'disable_system_fx_bypass'
+                              : 'enable_system_fx_bypass',
+                        ),
+                icon: Icon(
+                  _snap.pureMasterBypassActive
+                      ? Icons.restore_rounded
+                      : Icons.shield_outlined,
+                  size: 16,
+                ),
+                label: Text(
+                  _snap.pureMasterBypassActive
+                      ? '还原原厂系统音效属性'
+                      : '开启纯净母带旁路（抑制系统叠加）',
+                  style: const TextStyle(fontSize: 11.5),
+                ),
+              ),
+            ),
+            const Divider(height: 18),
+            const Text(
+              '3. 蓝牙 LDAC 990kbps 锁定',
+              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800),
+            ),
+            const SizedBox(height: 4),
+            _infoRow('当前蓝牙编码', _snap.bluetoothCodec),
+            _infoRow('LDAC 码率策略', _snap.ldacBitrateMode),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                Expanded(
+                  child: FilledButton(
+                    key: const ValueKey('root_audio_ldac_lock_btn'),
+                    onPressed: _busy ? null : () => _runAction('lock_ldac_990'),
+                    child: const Text('锁定 990kbps', style: TextStyle(fontSize: 11.5)),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: OutlinedButton(
+                    key: const ValueKey('root_audio_ldac_unlock_btn'),
+                    onPressed: _busy ? null : () => _runAction('unlock_ldac_abr'),
+                    child: const Text('恢复 ABR', style: TextStyle(fontSize: 11.5)),
+                  ),
+                ),
+              ],
+            ),
+            const Divider(height: 18),
+            const Text(
+              '4. 音频线程加速 & Systemless 安全模块',
+              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800),
+            ),
+            const SizedBox(height: 6),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                key: const ValueKey('root_audio_boost_btn'),
+                onPressed: _busy
+                    ? null
+                    : () => _runAction(
+                          _snap.audioThreadBoosted
+                              ? 'restore_audio_priority'
+                              : 'boost_audio_priority',
+                        ),
+                icon: const Icon(Icons.bolt_rounded, size: 16),
+                label: Text(
+                  _snap.audioThreadBoosted
+                      ? '恢复音频线程默认优先级'
+                      : '开启 audioserver 低抖动线程加速',
+                  style: const TextStyle(fontSize: 11.5),
+                ),
+              ),
+            ),
+            const SizedBox(height: 6),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                key: const ValueKey('root_audio_module_btn'),
+                onPressed: _busy
+                    ? null
+                    : () => _runAction(
+                          _snap.systemlessModuleInstalled
+                              ? 'remove_systemless_module'
+                              : 'install_systemless_module',
+                        ),
+                icon: Icon(
+                  _snap.systemlessModuleInstalled
+                      ? Icons.delete_outline_rounded
+                      : Icons.extension_outlined,
+                  size: 16,
+                ),
+                label: Text(
+                  _snap.systemlessModuleInstalled
+                      ? '移除 Systemless 声学模块'
+                      : '生成 KernelSU/Magisk Systemless 模块',
+                  style: const TextStyle(fontSize: 11.5),
+                ),
+              ),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              '安全说明：模块仅写入 /data/adb/modules/xiangyue_audio_tuner 并内置 25 秒 audioserver 防无声看门狗，绝不直接改写 /vendor 分区。',
+              style: TextStyle(fontSize: 10, color: Colors.blueGrey, height: 1.35),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('关闭'),
+        ),
+      ],
+    );
+  }
+}
+
+/// 实时 True Peak 双声道电平表与立体声相位相关性指示条（直连 C++20 NativeDspEngine 计量接口）
+class _NativeDspMetersBar extends StatelessWidget {
+  const _NativeDspMetersBar({
+    required this.meters,
+    required this.fxEnabled,
+    required this.animate,
+    required this.accent,
+    required this.inkPrimary,
+    required this.inkSecondary,
+    required this.chipBg,
+    required this.cardBorder,
+  });
+
+  final NativeDspMetersSnapshot meters;
+  final bool fxEnabled;
+  final bool animate;
+  final Color accent;
+  final Color inkPrimary;
+  final Color inkSecondary;
+  final Color chipBg;
+  final Color cardBorder;
+
+  double _dbToNorm(double db) {
+    if (db <= -60.0) return 0.0;
+    if (db >= 0.0) return 1.0;
+    return ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tp = meters.truePeakDbtp;
+    final hasSignal = tp > -90.0;
+    final tpLabel = hasSignal
+        ? '${tp >= 0 ? '+' : ''}${tp.toStringAsFixed(1)} dBTP'
+        : '-∞ dBTP';
+    final tpColor = !hasSignal
+        ? inkSecondary
+        : (tp > -0.1
+              ? Colors.redAccent
+              : (tp > -1.0 ? Colors.amber : const Color(0xFF10B981)));
+
+    final lufs = meters.shortTermLufs;
+    final lufsLabel = lufs > -69.0 ? '${lufs.toStringAsFixed(1)} LUFS' : '-- LUFS';
+
+    final corr = meters.stereoCorrelation.clamp(-1.0, 1.0);
+    final corrLabel = '${corr >= 0 ? '+' : ''}${corr.toStringAsFixed(2)}';
+    final String phaseTag;
+    final Color phaseColor;
+    if (corr < 0.0) {
+      phaseTag = '反相预警';
+      phaseColor = Colors.redAccent;
+    } else if (corr < 0.35) {
+      phaseTag = '宽声场';
+      phaseColor = Colors.amber;
+    } else {
+      phaseTag = '同相';
+      phaseColor = const Color(0xFF10B981);
+    }
+
+    final normL = _dbToNorm(meters.peakLDb);
+    final normR = _dbToNorm(meters.peakRDb);
+    final normTp = _dbToNorm(tp);
+
+    return Container(
+      key: const ValueKey('audio_fx_meters_bar'),
+      padding: const EdgeInsets.fromLTRB(9, 6, 9, 7),
+      decoration: BoxDecoration(
+        color: chipBg,
+        borderRadius: BorderRadius.circular(11),
+        border: Border.all(color: cardBorder),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.speed_rounded,
+                size: 12,
+                color: meters.engineReady ? accent : inkSecondary,
+              ),
+              const SizedBox(width: 4),
+              Text(
+                'True Peak',
+                style: TextStyle(
+                  color: inkSecondary,
+                  fontSize: 9.8,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(width: 5),
+              Text(
+                tpLabel,
+                key: const ValueKey('audio_fx_true_peak_text'),
+                style: TextStyle(
+                  color: tpColor,
+                  fontSize: 10.2,
+                  fontWeight: FontWeight.w800,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+              const Spacer(),
+              if (meters.limiterGrDb < -0.05) ...[
+                Text(
+                  'GR ${meters.limiterGrDb.toStringAsFixed(1)}dB',
+                  key: const ValueKey('audio_fx_limiter_gr_text'),
+                  style: const TextStyle(
+                    color: Colors.amber,
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(width: 6),
+              ],
+              Text(
+                lufsLabel,
+                style: TextStyle(
+                  color: inkSecondary,
+                  fontSize: 9.5,
+                  fontWeight: FontWeight.w600,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 5),
+          _channelBar('L', normL, normTp, tpColor),
+          const SizedBox(height: 3),
+          _channelBar('R', normR, normTp, tpColor),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Text(
+                '相位',
+                style: TextStyle(
+                  color: inkSecondary,
+                  fontSize: 9.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(width: 6),
+              Text(
+                '-1',
+                style: TextStyle(color: inkSecondary, fontSize: 8.5),
+              ),
+              const SizedBox(width: 4),
+              Expanded(
+                child: SizedBox(
+                  height: 7,
+                  child: LayoutBuilder(
+                    builder: (context, box) {
+                      final w = box.maxWidth;
+                      final center = w / 2;
+                      final barW = (corr.abs() * center).clamp(2.0, center).toDouble();
+                      final leftPos = corr >= 0 ? center : (center - barW);
+                      return Stack(
+                        children: [
+                          Container(
+                            decoration: BoxDecoration(
+                              color: cardBorder.withValues(alpha: 0.7),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                          ),
+                          AnimatedPositioned(
+                            duration: animate
+                                ? const Duration(milliseconds: 110)
+                                : Duration.zero,
+                            curve: Curves.easeOutCubic,
+                            left: leftPos,
+                            top: 0,
+                            bottom: 0,
+                            width: barW,
+                            child: AnimatedContainer(
+                              duration: animate
+                                  ? const Duration(milliseconds: 110)
+                                  : Duration.zero,
+                              decoration: BoxDecoration(
+                                color: phaseColor,
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                            ),
+                          ),
+                          Positioned(
+                            left: center - 0.75,
+                            top: 0,
+                            bottom: 0,
+                            width: 1.5,
+                            child: Container(
+                              color: inkPrimary.withValues(alpha: 0.5),
+                            ),
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                ),
+              ),
+              const SizedBox(width: 4),
+              Text(
+                '+1',
+                style: TextStyle(color: inkSecondary, fontSize: 8.5),
+              ),
+              const SizedBox(width: 6),
+              Text(
+                '$corrLabel $phaseTag',
+                key: const ValueKey('audio_fx_phase_corr_text'),
+                style: TextStyle(
+                  color: phaseColor,
+                  fontSize: 9.5,
+                  fontWeight: FontWeight.w700,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _channelBar(String label, double norm, double normTp, Color tpColor) {
+    return Row(
+      children: [
+        SizedBox(
+          width: 11,
+          child: Text(
+            label,
+            style: TextStyle(
+              color: inkSecondary,
+              fontSize: 8.8,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ),
+        const SizedBox(width: 4),
+        Expanded(
+          child: SizedBox(
+            height: 5,
+            child: LayoutBuilder(
+              builder: (context, box) {
+                final w = box.maxWidth;
+                final fillW = (w * norm).clamp(0.0, w).toDouble();
+                final tpX = (w * normTp).clamp(0.0, math.max(0.0, w - 2.0)).toDouble();
+                return Stack(
+                  children: [
+                    Container(
+                      decoration: BoxDecoration(
+                        color: cardBorder.withValues(alpha: 0.7),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                    ),
+                    AnimatedContainer(
+                      duration: animate
+                          ? const Duration(milliseconds: 105)
+                          : Duration.zero,
+                      curve: Curves.easeOutCubic,
+                      width: fillW > 0.5 ? fillW : 0.0,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(999),
+                        gradient: const LinearGradient(
+                          colors: [
+                            Color(0xFF10B981),
+                            Color(0xFF34D399),
+                            Colors.amber,
+                            Colors.redAccent,
+                          ],
+                          stops: [0.0, 0.72, 0.90, 1.0],
+                        ),
+                      ),
+                    ),
+                    if (normTp > 0.01)
+                      AnimatedPositioned(
+                        duration: animate
+                            ? const Duration(milliseconds: 105)
+                            : Duration.zero,
+                        curve: Curves.easeOutCubic,
+                        left: tpX,
+                        top: 0,
+                        bottom: 0,
+                        width: 2,
+                        child: Container(color: tpColor),
+                      ),
+                  ],
+                );
+              },
             ),
           ),
         ),
@@ -2111,7 +3555,22 @@ class _EqCurvePainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _EqCurvePainter oldDelegate) => true;
+  bool shouldRepaint(covariant _EqCurvePainter oldDelegate) {
+    if (accent != oldDelegate.accent ||
+        darkSurface != oldDelegate.darkSurface ||
+        is20Band != oldDelegate.is20Band ||
+        gains.length != oldDelegate.gains.length ||
+        composite20.length != oldDelegate.composite20.length) {
+      return true;
+    }
+    for (int i = 0; i < gains.length; i++) {
+      if ((gains[i] - oldDelegate.gains[i]).abs() > 0.001) return true;
+    }
+    for (int i = 0; i < composite20.length; i++) {
+      if ((composite20[i] - oldDelegate.composite20[i]).abs() > 0.001) return true;
+    }
+    return false;
+  }
 }
 
 /// 从音质按钮向屏幕中间滑动呼出的《享乐 · 母带声学调音台》侧滑抽屉
@@ -2125,6 +3584,9 @@ class AudioFxSideDrawer extends StatelessWidget {
     required this.onChanged,
     this.onDiscreteChanged,
     this.onTemporaryBypassChanged,
+    this.currentMood,
+    this.currentSongTitle,
+    this.metersActive = true,
   });
 
   final bool isFromRight;
@@ -2134,6 +3596,9 @@ class AudioFxSideDrawer extends StatelessWidget {
   final VoidCallback onChanged;
   final VoidCallback? onDiscreteChanged;
   final ValueChanged<bool>? onTemporaryBypassChanged;
+  final SongMood? currentMood;
+  final String? currentSongTitle;
+  final bool metersActive;
 
   @override
   Widget build(BuildContext context) {
@@ -2144,9 +3609,10 @@ class AudioFxSideDrawer extends StatelessWidget {
         ? const BorderRadius.horizontal(left: Radius.circular(28))
         : const BorderRadius.horizontal(right: Radius.circular(28));
 
-    return Material(
-      color: Colors.transparent,
-      child: Container(
+    return RepaintBoundary(
+      child: Material(
+        color: Colors.transparent,
+        child: Container(
         key: const ValueKey('audio_fx_side_drawer'),
         decoration: BoxDecoration(
           borderRadius: radius,
@@ -2238,20 +3704,26 @@ class AudioFxSideDrawer extends StatelessWidget {
                   key: const ValueKey('audio_fx_drawer_scroll_view'),
                   padding: EdgeInsets.fromLTRB(14, 10, 14, 12 + bottomPad),
                   physics: const ClampingScrollPhysics(),
-                  child: AudioFxPanel(
-                    fx: fx,
-                    accentColor: accent,
-                    onChanged: onChanged,
-                    onDiscreteChanged: onDiscreteChanged,
-                    onTemporaryBypassChanged: onTemporaryBypassChanged,
-                    compact: true,
-                    darkSurface: true,
+                  child: RepaintBoundary(
+                    child: AudioFxPanel(
+                      fx: fx,
+                      accentColor: accent,
+                      onChanged: onChanged,
+                      onDiscreteChanged: onDiscreteChanged,
+                      onTemporaryBypassChanged: onTemporaryBypassChanged,
+                      currentMood: currentMood,
+                      currentSongTitle: currentSongTitle,
+                      compact: true,
+                      darkSurface: true,
+                      metersActive: metersActive,
+                    ),
                   ),
                 ),
               ),
             ),
           ],
         ),
+      ),
       ),
     );
   }

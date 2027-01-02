@@ -3,6 +3,25 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+/// 内置可热切换的桌面应用图标预设元数据
+class AppLauncherIconPreset {
+  const AppLauncherIconPreset({
+    required this.id,
+    required this.label,
+    required this.subtitle,
+    required this.bgColor,
+    required this.accentColor,
+    required this.previewAssetPath,
+  });
+
+  final String id;
+  final String label;
+  final String subtitle;
+  final Color bgColor;
+  final Color accentColor;
+  final String previewAssetPath;
+}
+
 /// 本地文件条目（用于浏览本机文件夹中的 .ttf/.otf/.ttc 字体或 .jpg/.png/.webp 图片）
 class LocalVisualFileEntry {
   const LocalVisualFileEntry({
@@ -56,6 +75,123 @@ class VisualCustomizationService {
   static bool isImageFileName(String name) {
     final lower = name.trim().toLowerCase();
     return supportedImageExtensions.any(lower.endsWith);
+  }
+
+  static const List<AppLauncherIconPreset> appIconPresets =
+      <AppLauncherIconPreset>[
+        AppLauncherIconPreset(
+          id: 'default',
+          label: '星夜原版',
+          subtitle: '深邃蓝黑经典徽标',
+          bgColor: Color(0xFF0D0D1B),
+          accentColor: Color(0xFF3BF58A),
+          previewAssetPath: 'assets/images/app_icon_default.png',
+        ),
+        AppLauncherIconPreset(
+          id: 'emerald',
+          label: '翠绿音波',
+          subtitle: '极简五段流体声波',
+          bgColor: Color(0xFF0A4D3C),
+          accentColor: Color(0xFF34D399),
+          previewAssetPath: 'assets/images/app_icon_emerald.png',
+        ),
+        AppLauncherIconPreset(
+          id: 'obsidian',
+          label: '黑胶暗夜',
+          subtitle: '哑光黑胶唱片唱臂',
+          bgColor: Color(0xFF0B0E14),
+          accentColor: Color(0xFF60A5FA),
+          previewAssetPath: 'assets/images/app_icon_obsidian.png',
+        ),
+        AppLauncherIconPreset(
+          id: 'sunset',
+          label: '落日暖阳',
+          subtitle: '暖橙日落播放光轮',
+          bgColor: Color(0xFF7C2D12),
+          accentColor: Color(0xFFFB923C),
+          previewAssetPath: 'assets/images/app_icon_sunset.png',
+        ),
+        AppLauncherIconPreset(
+          id: 'pure_white',
+          label: '极简音符',
+          subtitle: '清透瓷白双音符',
+          bgColor: Color(0xFFF4F7FA),
+          accentColor: Color(0xFF16A34A),
+          previewAssetPath: 'assets/images/app_icon_pure_white.png',
+        ),
+      ];
+
+  /// 热切换 Android 桌面主图标（基于 Manifest activity-alias）
+  static Future<({bool ok, String message})> setAppLauncherIcon(
+    String presetId,
+  ) async {
+    if (!Platform.isAndroid) {
+      return (ok: true, message: '已保存图标偏好（桌面热切换仅在 Android 端生效）');
+    }
+    try {
+      final raw = await _localMediaChannel.invokeMethod<String>(
+        'setAppLauncherIcon',
+        <String, dynamic>{'presetId': presetId},
+      );
+      if (raw == null || raw.isEmpty) {
+        return (ok: false, message: '切换图标未返回结果');
+      }
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      return (
+        ok: map['ok'] == true,
+        message: (map['message'] ?? '').toString(),
+      );
+    } catch (e) {
+      return (ok: false, message: '切换桌面图标失败：$e');
+    }
+  }
+
+  /// 使用本地相册图片在 Android 桌面创建自定义快捷方式
+  static Future<({bool ok, String message})> pinCustomAppIconShortcut({
+    required String imagePath,
+    String label = '享乐',
+  }) async {
+    if (!Platform.isAndroid) {
+      return (ok: false, message: '创建桌面快捷方式仅在 Android 手机端支持');
+    }
+    try {
+      final raw = await _localMediaChannel.invokeMethod<String>(
+        'pinCustomAppIconShortcut',
+        <String, dynamic>{'imagePath': imagePath.trim(), 'label': label.trim()},
+      );
+      if (raw == null || raw.isEmpty) {
+        return (ok: false, message: '创建桌面快捷方式未返回结果');
+      }
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      return (
+        ok: map['ok'] == true,
+        message: (map['message'] ?? '').toString(),
+      );
+    } catch (e) {
+      return (ok: false, message: '创建桌面快捷方式失败：$e');
+    }
+  }
+
+  /// 跳转至 Android 系统应用权限设置页（便于手动开启「桌面快捷方式」权限）
+  static Future<({bool ok, String message})> openAppPermissionSettings() async {
+    if (!Platform.isAndroid) {
+      return (ok: false, message: '系统权限设置页仅在 Android 手机端支持');
+    }
+    try {
+      final raw = await _localMediaChannel.invokeMethod<String>(
+        'openAppPermissionSettings',
+      );
+      if (raw == null || raw.isEmpty) {
+        return (ok: true, message: '已尝试打开系统权限设置页');
+      }
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      return (
+        ok: map['ok'] == true,
+        message: (map['message'] ?? '').toString(),
+      );
+    } catch (e) {
+      return (ok: false, message: '无法打开系统权限设置页：$e');
+    }
   }
 
   /// 将主界面任务平滑退回 Android 桌面后台，绝不销毁 Activity / AudioPlayer

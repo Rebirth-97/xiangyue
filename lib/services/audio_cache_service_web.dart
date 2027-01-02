@@ -55,12 +55,29 @@ class AudioCacheService {
     required String qualityKey,
   }) async => null;
 
+  static void cancelBackgroundDownloads({
+    String? exceptSongId,
+    String? exceptQualityKey,
+  }) {}
+
   static Future<String?> cacheUrlInBackground({
     required String songId,
     required String qualityKey,
     required String url,
     Map<String, String>? headers,
     String? extensionHint,
+    String? title,
+    String? artist,
+    String? qualityLabel,
+    List<LyricLine>? lyrics,
+    bool Function()? isCancelled,
+  }) async => null;
+
+  static Future<String?> promoteFileToPermanentCache({
+    required String sourceFilePath,
+    required String songId,
+    required String qualityKey,
+    required String extension,
     String? title,
     String? artist,
     String? qualityLabel,

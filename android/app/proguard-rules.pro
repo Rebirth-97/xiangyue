@@ -1,3 +1,8 @@
 -keep class com.aegis.sdk.** { *; }
 -keep class com.xiangyue.daoyan.music.NetEaseOfficialLogin$AegisKeyCallback { *; }
 -keepclasseswithmembernames class * { native <methods>; }
+-keep class com.xiangyue.daoyan.music.NativeDspEngine { *; }
+-keep class com.xiangyue.daoyan.music.XiangYueAudioProcessor { *; }
+-keep class com.xiangyue.daoyan.music.ShazamSignatureGenerator { *; }
+-keep class com.xiangyue.daoyan.music.SongRecognitionService { *; }
+-keep class com.ryanheise.just_audio.JustAudioPcmHook { *; }

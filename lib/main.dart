@@ -25,7 +25,9 @@ Future<void> main() async {
 }
 
 class XiangYueApp extends StatelessWidget {
-  const XiangYueApp({super.key});
+  const XiangYueApp({super.key, this.enableAutoOnboarding});
+
+  final bool? enableAutoOnboarding;
 
   @override
   Widget build(BuildContext context) {
@@ -47,7 +49,7 @@ class XiangYueApp extends StatelessWidget {
             fontFamily: customFontFamily,
             useMaterial3: true,
           ),
-          home: const MusicPlayerPage(),
+          home: MusicPlayerPage(enableAutoOnboarding: enableAutoOnboarding),
         );
       },
     );

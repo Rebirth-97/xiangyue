@@ -31,7 +31,7 @@ class FullScreenLyricsSnapshot {
 /// 完全桌面歌词模式独立全屏页面：
 /// - 整页专注展示歌词（支持 App 播放界面多行居中 / 电视 MV 左上右下双行对角 两种样式）
 /// - 支持「养鱼模式」（锦鲤动态水潭与涟漪）/「星河微光」/「极简深邃」氛围背景
-/// - 单击歌词区域返回 App 播放界面，双击歌词区域直达 App 歌词适配设置界面
+/// - 单击歌词区域切换隐藏/显示底部功能按钮 UI，双击歌词区域返回 App 播放界面
 class FullScreenLyricsPage extends StatefulWidget {
   const FullScreenLyricsPage({
     super.key,
@@ -57,7 +57,7 @@ class _FullScreenLyricsPageState extends State<FullScreenLyricsPage>
   late final AnimationController _ambientCtrl;
   final List<_WaterRipple> _ripples = <_WaterRipple>[];
   Timer? _singleTapTimer;
-  DateTime? _lastTapAt;
+  bool _controlsVisible = true;
 
   @override
   void initState() {
@@ -85,23 +85,19 @@ class _FullScreenLyricsPageState extends State<FullScreenLyricsPage>
 
   void _handleLyricAreaTapDown(TapDownDetails details) {
     _spawnRipple(details.localPosition);
-    final now = DateTime.now();
-    if (_lastTapAt != null &&
-        now.difference(_lastTapAt!) <= const Duration(milliseconds: 280)) {
+    if (_singleTapTimer != null && _singleTapTimer!.isActive) {
       _singleTapTimer?.cancel();
       _singleTapTimer = null;
-      _lastTapAt = null;
       HapticFeedback.lightImpact();
-      widget.onOpenLyricsSettings();
+      widget.onOpenPlayer();
       return;
     }
-    _lastTapAt = now;
     _singleTapTimer?.cancel();
-    _singleTapTimer = Timer(const Duration(milliseconds: 290), () {
+    _singleTapTimer = Timer(const Duration(milliseconds: 280), () {
       _singleTapTimer = null;
       if (!mounted) return;
       HapticFeedback.selectionClick();
-      widget.onOpenPlayer();
+      setState(() => _controlsVisible = !_controlsVisible);
     });
   }
 
@@ -137,7 +133,7 @@ class _FullScreenLyricsPageState extends State<FullScreenLyricsPage>
             },
           ),
 
-          // 2. 整屏歌词交互显示区（单击进播放页 / 双击进歌词适配设置）
+          // 2. 整屏歌词交互显示区（单击切换隐藏/显示底部功能按钮 UI，双击返回播放页）
           Positioned.fill(
             child: GestureDetector(
               key: const ValueKey('fullscreen_lyrics_tap_area'),
@@ -170,93 +166,126 @@ class _FullScreenLyricsPageState extends State<FullScreenLyricsPage>
             ),
           ),
 
-          // 3. 底部极简氛围与样式切换浮条（不抢占歌词视觉重心）
+          // 3. 底部极简氛围与样式切换浮条（单击空白/歌词区可一键隐藏或恢复显示）
           Positioned(
             left: 16,
             right: 16,
             bottom: 18,
-            child: SafeArea(
-              top: false,
-              child: Center(
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    color: const Color(0x990A1828),
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(
-                      color: Colors.white.withValues(alpha: 0.14),
-                    ),
-                  ),
-                  child: SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _pillChip(
-                          key: const ValueKey('fs_bg_fish'),
-                          label: '养鱼模式',
-                          icon: Icons.water_rounded,
-                          active: cfg.fullScreenLyricsBgMode == 'fish',
-                          accent: highlightColor,
-                          onTap: () {
-                            setState(() => cfg.fullScreenLyricsBgMode = 'fish');
-                            widget.onConfigChanged();
-                          },
+            child: IgnorePointer(
+              key: const ValueKey('fs_controls_ignore_pointer'),
+              ignoring: !_controlsVisible,
+              child: AnimatedSlide(
+                offset: _controlsVisible ? Offset.zero : const Offset(0, 0.35),
+                duration: const Duration(milliseconds: 220),
+                curve: Curves.easeOutCubic,
+                child: AnimatedOpacity(
+                  key: const ValueKey('fs_controls_bar'),
+                  opacity: _controlsVisible ? 1.0 : 0.0,
+                  duration: const Duration(milliseconds: 220),
+                  curve: Curves.easeOutCubic,
+                  child: SafeArea(
+                    top: false,
+                    child: Center(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
                         ),
-                        const SizedBox(width: 6),
-                        _pillChip(
-                          key: const ValueKey('fs_bg_aurora'),
-                          label: '星河微光',
-                          icon: Icons.auto_awesome_rounded,
-                          active: cfg.fullScreenLyricsBgMode == 'aurora',
-                          accent: highlightColor,
-                          onTap: () {
-                            setState(
-                              () => cfg.fullScreenLyricsBgMode = 'aurora',
-                            );
-                            widget.onConfigChanged();
-                          },
+                        decoration: BoxDecoration(
+                          color: const Color(0x990A1828),
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.14),
+                          ),
                         ),
-                        const SizedBox(width: 6),
-                        _pillChip(
-                          key: const ValueKey('fs_bg_pure'),
-                          label: '极简',
-                          icon: Icons.nightlight_round,
-                          active: cfg.fullScreenLyricsBgMode == 'pure',
-                          accent: highlightColor,
-                          onTap: () {
-                            setState(() => cfg.fullScreenLyricsBgMode = 'pure');
-                            widget.onConfigChanged();
-                          },
+                        child: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              _pillChip(
+                                key: const ValueKey('fs_bg_fish'),
+                                label: '养鱼模式',
+                                icon: Icons.water_rounded,
+                                active: cfg.fullScreenLyricsBgMode == 'fish',
+                                accent: highlightColor,
+                                onTap: () {
+                                  setState(
+                                    () => cfg.fullScreenLyricsBgMode = 'fish',
+                                  );
+                                  widget.onConfigChanged();
+                                },
+                              ),
+                              const SizedBox(width: 6),
+                              _pillChip(
+                                key: const ValueKey('fs_bg_aurora'),
+                                label: '星河微光',
+                                icon: Icons.auto_awesome_rounded,
+                                active: cfg.fullScreenLyricsBgMode == 'aurora',
+                                accent: highlightColor,
+                                onTap: () {
+                                  setState(
+                                    () => cfg.fullScreenLyricsBgMode = 'aurora',
+                                  );
+                                  widget.onConfigChanged();
+                                },
+                              ),
+                              const SizedBox(width: 6),
+                              _pillChip(
+                                key: const ValueKey('fs_bg_pure'),
+                                label: '极简',
+                                icon: Icons.nightlight_round,
+                                active: cfg.fullScreenLyricsBgMode == 'pure',
+                                accent: highlightColor,
+                                onTap: () {
+                                  setState(
+                                    () => cfg.fullScreenLyricsBgMode = 'pure',
+                                  );
+                                  widget.onConfigChanged();
+                                },
+                              ),
+                              Container(
+                                width: 1,
+                                height: 16,
+                                margin: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                ),
+                                color: Colors.white24,
+                              ),
+                              _pillChip(
+                                key: const ValueKey('fs_style_toggle'),
+                                label: cfg.desktopLyricsStyle == 'mv_dual'
+                                    ? 'MV双行'
+                                    : '播放页样式',
+                                icon: Icons.subtitles_rounded,
+                                active: true,
+                                accent: highlightColor,
+                                onTap: () {
+                                  setState(() {
+                                    cfg.desktopLyricsStyle =
+                                        cfg.desktopLyricsStyle == 'mv_dual'
+                                        ? 'player'
+                                        : 'mv_dual';
+                                  });
+                                  widget.onConfigChanged();
+                                },
+                              ),
+                              const SizedBox(width: 6),
+                              _pillChip(
+                                key: const ValueKey('fs_lyrics_settings_btn'),
+                                label: '设置',
+                                icon: Icons.tune_rounded,
+                                active: false,
+                                accent: highlightColor,
+                                onTap: () {
+                                  HapticFeedback.selectionClick();
+                                  widget.onOpenLyricsSettings();
+                                },
+                              ),
+                            ],
+                          ),
                         ),
-                        Container(
-                          width: 1,
-                          height: 16,
-                          margin: const EdgeInsets.symmetric(horizontal: 8),
-                          color: Colors.white24,
-                        ),
-                        _pillChip(
-                          key: const ValueKey('fs_style_toggle'),
-                          label: cfg.desktopLyricsStyle == 'mv_dual'
-                              ? 'MV双行'
-                              : '播放页样式',
-                          icon: Icons.subtitles_rounded,
-                          active: true,
-                          accent: highlightColor,
-                          onTap: () {
-                            setState(() {
-                              cfg.desktopLyricsStyle =
-                                  cfg.desktopLyricsStyle == 'mv_dual'
-                                      ? 'player'
-                                      : 'mv_dual';
-                            });
-                            widget.onConfigChanged();
-                          },
-                        ),
-                      ],
+                      ),
                     ),
                   ),
                 ),

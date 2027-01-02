@@ -56,7 +56,9 @@ class GiteeFeedbackUpdateService {
     final rawLogcat = (nativeInfo['recentLogcat'] as String?) ?? '';
     final sanitizedLogcat = rawLogcat.isEmpty
         ? ''
-        : AppLogService.sanitizeSensitiveText(rawLogcat);
+        : AppLogService.filterNoisyLogcat(
+            AppLogService.sanitizeSensitiveText(rawLogcat),
+          );
 
     return DeviceDiagnosticInfo(
       appName: AppVersionMeta.appName,

@@ -1,5 +1,8 @@
 package com.xiangyue.daoyan.music
 
+import android.content.Context
+import android.media.AudioManager
+import android.media.audiofx.AudioEffect
 import android.media.audiofx.BassBoost
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.Equalizer
@@ -36,6 +39,12 @@ class AudioFxManager {
     private var loudnessEnhancer: LoudnessEnhancer? = null
 
     private var lastConfigJson: String? = null
+    private var appContext: Context? = null
+    private var configVersion: Int = 0
+    private var lastBypassMode: String = "hard_bypass"
+    private var lastSpatializerActive: Boolean = false
+    private var lastErrorCode: String = ""
+    private var lastErrorMessage: String = ""
 
     private var dpActiveApplied: Boolean = false
     private val lastInputGain = floatArrayOf(Float.NaN, Float.NaN)
@@ -87,7 +96,27 @@ class AudioFxManager {
         private val POST_EQ_CUTOFFS = floatArrayOf(120f, 480f, 4200f, 20000f)
     }
 
-    fun attachSession(sessionId: Int): Map<String, Any> = synchronized(lock) {
+    fun getCurrentSessionId(): Int = synchronized(lock) { currentSessionId }
+
+    private fun detectSpatializerActive(context: Context?): Boolean {
+        val ctx = context ?: appContext ?: return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return try {
+                val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                val sp = am?.spatializer
+                sp != null &&
+                    sp.immersiveAudioLevel != android.media.Spatializer.SPATIALIZER_IMMERSIVE_LEVEL_NONE &&
+                    sp.isAvailable &&
+                    sp.isEnabled
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        return false
+    }
+
+    fun attachSession(sessionId: Int, context: Context? = null): Map<String, Any> = synchronized(lock) {
+        if (context != null) appContext = context.applicationContext
         if (sessionId <= 0) {
             return capabilityMap(attached = false)
         }
@@ -98,20 +127,11 @@ class AudioFxManager {
         releaseLocked()
         currentSessionId = sessionId
 
-        // 1. 前置空间效果器先注册，确保 DynamicsProcessing 位于 EffectChain 最末端锁定音量控制权
-        try {
-            virtualizer = Virtualizer(0, sessionId).apply { enabled = false }
-        } catch (_: Throwable) {
-            virtualizer = null
-        }
+        // 1. P0 修复：Virtualizer 与 PresetReverb 改为按需惰性挂载，未开启时不占用会话效果链
+        virtualizer = null
+        presetReverb = null
 
-        try {
-            presetReverb = PresetReverb(0, sessionId).apply { enabled = false }
-        } catch (_: Throwable) {
-            presetReverb = null
-        }
-
-        // 2. 创建 API 28+ 母带级 DynamicsProcessing（优先 24 段高精度，若极端定制 ROM 受限则自动回退 10 段）
+        // 2. 创建 API 28+ DynamicsProcessing，但初始保持 enabled = false（真正硬旁路，避免与小米沉浸声 12 声道冲突）
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             dynamicsProcessing = tryCreateDynamicsProcessing(sessionId, EQ24_CUTOFFS)
             if (dynamicsProcessing != null) {
@@ -146,9 +166,8 @@ class AudioFxManager {
         }
 
         resetDiffCache()
-        if (dynamicsProcessing != null) {
-            dpActiveApplied = true
-        }
+        dpActiveApplied = false
+        lastBypassMode = "hard_bypass"
         lastConfigJson?.let { applyConfigLocked(it) }
         return capabilityMap(attached = hasAnyEffect())
     }
@@ -196,12 +215,12 @@ class AudioFxManager {
             }
             val initLimiter = DynamicsProcessing.Limiter(
                 true,
-                false, // 初始旁路态关闭限幅器，实现 0dB 线性无损直通
+                false,
                 0,
-                0.5f,
-                110.0f,
-                30.0f,
-                -3.5f,
+                3.0f,
+                120.0f,
+                10.0f,
+                -2.0f,
                 0.0f
             )
             builder.setInputGainAllChannelsTo(0f)
@@ -211,15 +230,153 @@ class AudioFxManager {
             builder.setLimiterAllChannelsTo(initLimiter)
 
             DynamicsProcessing(0, sessionId, builder.build()).apply {
-                enabled = true
+                enabled = false
             }
         } catch (_: Throwable) {
             null
         }
     }
 
-    fun applyConfig(configJson: String): Boolean = synchronized(lock) {
+    fun applyConfig(configJson: String, context: Context? = null): Map<String, Any> = synchronized(lock) {
+        if (context != null) appContext = context.applicationContext
         applyConfigLocked(configJson)
+    }
+
+    /**
+     * 当 C++20 NativeDspEngine 接管 PCM 均衡/谐波/卷积/限幅时，
+     * 硬旁路系统 DynamicsProcessing / Equalizer 避免双重叠加，同时继续驱动 Virtualizer(3D声场) 与 PresetReverb(空间混响)。
+     */
+    fun applySpatialAuxOnly(configJson: String, context: Context? = null) = synchronized(lock) {
+        if (context != null) appContext = context.applicationContext
+        if (currentSessionId <= 0) return@synchronized
+        try {
+            val json = JSONObject(configJson)
+            val enabled = json.optBoolean("enabled", false)
+            val bypass = json.optBoolean("bypass", false)
+            val active = enabled && !bypass
+            if (!active || detectSpatializerActive(appContext)) {
+                hardBypassAllEffectsLocked()
+                return@synchronized
+            }
+            // 关闭系统 EQ / DP / Bass / Loudness，防止与 C++20 AudioProcessor 重复处理
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && dynamicsProcessing is DynamicsProcessing) {
+                    val dp = dynamicsProcessing as DynamicsProcessing
+                    if (dp.enabled) dp.enabled = false
+                    dpActiveApplied = false
+                }
+            } catch (_: Throwable) {}
+            try {
+                legacyEqualizer?.let { eq ->
+                    if (eq.enabled) eq.enabled = false
+                }
+            } catch (_: Throwable) {}
+            try {
+                bassBoost?.let {
+                    if (it.strengthSupported) it.setStrength(0)
+                    if (it.enabled) it.enabled = false
+                }
+                lastBassStrength = 0
+            } catch (_: Throwable) {}
+            try {
+                loudnessEnhancer?.let {
+                    it.setTargetGain(0)
+                    if (it.enabled) it.enabled = false
+                }
+                lastLoudnessMb = 0
+            } catch (_: Throwable) {}
+
+            val rawVirtStrength = json.optInt("virtualizer", 0).coerceIn(0, 1000)
+            val effectiveVirt = (rawVirtStrength * 0.38f).toInt().coerceIn(0, 380)
+            val reverbPreset = json.optInt("reverbPreset", 0).coerceIn(0, 6)
+
+            if (effectiveVirt > 0) {
+                if (virtualizer == null) {
+                    try {
+                        virtualizer = Virtualizer(0, currentSessionId).apply { this.enabled = false }
+                    } catch (_: Throwable) {
+                        virtualizer = null
+                    }
+                }
+                virtualizer?.let { vz ->
+                    try {
+                        if (vz.strengthSupported && effectiveVirt != lastVirtStrength) {
+                            vz.setStrength(effectiveVirt.toShort())
+                            if (!vz.enabled) vz.enabled = true
+                            lastVirtStrength = effectiveVirt
+                        }
+                    } catch (_: Throwable) {}
+                }
+            } else if (virtualizer != null) {
+                try {
+                    virtualizer?.setStrength(0)
+                    virtualizer?.enabled = false
+                    virtualizer?.release()
+                } catch (_: Throwable) {}
+                virtualizer = null
+                lastVirtStrength = 0
+            }
+
+            if (reverbPreset > 0) {
+                if (presetReverb == null) {
+                    try {
+                        presetReverb = PresetReverb(0, currentSessionId).apply { this.enabled = false }
+                    } catch (_: Throwable) {
+                        presetReverb = null
+                    }
+                }
+                if (reverbPreset != lastReverbPreset) {
+                    try {
+                        presetReverb?.let { rv ->
+                            val nativePreset = when (reverbPreset) {
+                                1 -> PresetReverb.PRESET_SMALLROOM
+                                2 -> PresetReverb.PRESET_MEDIUMROOM
+                                3 -> PresetReverb.PRESET_LARGEHALL
+                                4 -> PresetReverb.PRESET_PLATE
+                                5 -> PresetReverb.PRESET_MEDIUMHALL
+                                else -> PresetReverb.PRESET_LARGEROOM
+                            }
+                            rv.preset = nativePreset
+                            if (!rv.enabled) rv.enabled = true
+                        }
+                        lastReverbPreset = reverbPreset
+                    } catch (_: Throwable) {}
+                }
+            } else if (presetReverb != null) {
+                try {
+                    presetReverb?.enabled = false
+                    presetReverb?.release()
+                } catch (_: Throwable) {}
+                presetReverb = null
+                lastReverbPreset = 0
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun statusMap(
+        ok: Boolean,
+        activeEffect: Boolean,
+        bypassMode: String,
+        spatializerActive: Boolean,
+        errorCode: String = "",
+        errorMessage: String = ""
+    ): Map<String, Any> {
+        lastBypassMode = bypassMode
+        lastSpatializerActive = spatializerActive
+        lastErrorCode = errorCode
+        lastErrorMessage = errorMessage
+        return mapOf(
+            "ok" to ok,
+            "sessionAttached" to (currentSessionId > 0),
+            "engineReady" to hasAnyEffect(),
+            "activeEffect" to activeEffect,
+            "bypassMode" to bypassMode,
+            "spatializerActive" to spatializerActive,
+            "configVersion" to configVersion,
+            "errorCode" to errorCode,
+            "errorMessage" to errorMessage,
+            "eqBands" to if (dynamicsProcessing != null) activeDpBandCount else (legacyEqualizer?.numberOfBands?.toInt() ?: 0)
+        )
     }
 
     private fun parseFloatArray(arr: JSONArray?, expectedSize: Int, minVal: Float, maxVal: Float): FloatArray? {
@@ -229,9 +386,20 @@ class AudioFxManager {
         }
     }
 
-    private fun applyConfigLocked(configJson: String): Boolean {
+    private fun applyConfigLocked(configJson: String): Map<String, Any> {
         lastConfigJson = configJson
-        if (currentSessionId <= 0 || !hasAnyEffect()) return false
+        configVersion++
+        val spatializerActive = detectSpatializerActive(appContext)
+        if (currentSessionId <= 0 || !hasAnyEffect()) {
+            return statusMap(
+                ok = false,
+                activeEffect = false,
+                bypassMode = "detached",
+                spatializerActive = spatializerActive,
+                errorCode = "NO_SESSION",
+                errorMessage = "尚未绑定播放会话"
+            )
+        }
         return try {
             val json = JSONObject(configJson)
             val enabled = json.optBoolean("enabled", false)
@@ -239,8 +407,25 @@ class AudioFxManager {
             val active = enabled && !bypass
 
             if (!active) {
-                bypassEffectsKeepDpAliveLocked()
-                return true
+                hardBypassAllEffectsLocked()
+                return statusMap(
+                    ok = true,
+                    activeEffect = false,
+                    bypassMode = "hard_bypass",
+                    spatializerActive = spatializerActive
+                )
+            }
+
+            if (spatializerActive) {
+                hardBypassAllEffectsLocked()
+                return statusMap(
+                    ok = true,
+                    activeEffect = false,
+                    bypassMode = "spatializer_guard",
+                    spatializerActive = true,
+                    errorCode = "SPATIALIZER_12CH_GUARD",
+                    errorMessage = "检测到系统空间音频/小米沉浸声已开启，已自动保护性旁路 2 声道 DSP 防破音；关闭系统沉浸声即可启用 24 段音效"
+                )
             }
 
             val bands10Arr = json.optJSONArray("bandGains")
@@ -271,27 +456,44 @@ class AudioFxManager {
             val effectiveVirt = (rawVirtStrength * 0.38f).toInt().coerceIn(0, 380)
             val hasDp = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && dynamicsProcessing is DynamicsProcessing
 
-            // 1. 前置 3D 环绕 / 声场拓宽
-            virtualizer?.let { vz ->
-                try {
-                    if (vz.strengthSupported && effectiveVirt != lastVirtStrength) {
-                        if (effectiveVirt > 0) {
+            if (effectiveVirt > 0) {
+                if (virtualizer == null) {
+                    try {
+                        virtualizer = Virtualizer(0, currentSessionId).apply { this.enabled = false }
+                    } catch (_: Throwable) {
+                        virtualizer = null
+                    }
+                }
+                virtualizer?.let { vz ->
+                    try {
+                        if (vz.strengthSupported && effectiveVirt != lastVirtStrength) {
                             vz.setStrength(effectiveVirt.toShort())
                             if (!vz.enabled) vz.enabled = true
-                        } else if (vz.enabled) {
-                            vz.setStrength(0)
-                            vz.enabled = false
+                            lastVirtStrength = effectiveVirt
                         }
-                        lastVirtStrength = effectiveVirt
-                    }
+                    } catch (_: Throwable) {}
+                }
+            } else if (virtualizer != null) {
+                try {
+                    virtualizer?.setStrength(0)
+                    virtualizer?.enabled = false
+                    virtualizer?.release()
                 } catch (_: Throwable) {}
+                virtualizer = null
+                lastVirtStrength = 0
             }
 
-            // 2. 前置空间混响
-            if (reverbPreset != lastReverbPreset) {
-                try {
-                    presetReverb?.let { rv ->
-                        if (reverbPreset > 0) {
+            if (reverbPreset > 0) {
+                if (presetReverb == null) {
+                    try {
+                        presetReverb = PresetReverb(0, currentSessionId).apply { this.enabled = false }
+                    } catch (_: Throwable) {
+                        presetReverb = null
+                    }
+                }
+                if (reverbPreset != lastReverbPreset) {
+                    try {
+                        presetReverb?.let { rv ->
                             val nativePreset = when (reverbPreset) {
                                 1 -> PresetReverb.PRESET_SMALLROOM
                                 2 -> PresetReverb.PRESET_MEDIUMROOM
@@ -302,12 +504,17 @@ class AudioFxManager {
                             }
                             rv.preset = nativePreset
                             if (!rv.enabled) rv.enabled = true
-                        } else if (rv.enabled) {
-                            rv.enabled = false
                         }
-                    }
-                    lastReverbPreset = reverbPreset
+                        lastReverbPreset = reverbPreset
+                    } catch (_: Throwable) {}
+                }
+            } else if (presetReverb != null) {
+                try {
+                    presetReverb?.enabled = false
+                    presetReverb?.release()
                 } catch (_: Throwable) {}
+                presetReverb = null
+                lastReverbPreset = 0
             }
 
             // 3. 母带级 24 段频响 + 动态去齿音 + 空气泛音激励管线
@@ -332,15 +539,30 @@ class AudioFxManager {
                     rawLoudnessMb = rawLoudnessMb
                 )
             } else {
-                val legacyBass = (rawBassStrength * 0.28f).toInt().coerceIn(0, 280)
-                val legacyLoudnessMb = min(rawLoudnessMb, 180)
-                applyLegacyEqualizer(
-                    gains10 = gains10,
-                    preAmpDb = preAmpDb,
-                    autoLimiter = autoLimiter,
-                    legacyBass = legacyBass,
-                    legacyLoudnessMb = legacyLoudnessMb
-                )
+        val legacyBass = (rawBassStrength * 0.28f).toInt().coerceIn(0, 280)
+        val legacyLoudnessMb = min(rawLoudnessMb, 180)
+        val combined10 = FloatArray(EQ10_FREQS.size) { idx ->
+            val hz = EQ10_FREQS[idx]
+            var g = if (fine20 != null) sampleLogCurve(hz, EQ20_INPUT_FREQS, fine20) else gains10[idx]
+            if (acousticComp20 != null) {
+                g += sampleLogCurve(hz, EQ20_INPUT_FREQS, acousticComp20)
+            }
+            g += when {
+                hz <= 125f -> -toneTilt * 1.8f + tubeWarmth * 1.2f
+                hz <= 500f -> tubeWarmth * 1.6f - toneTilt * 0.9f - max(0f, vocalEnhance) * 0.6f
+                hz <= 4000f -> vocalEnhance * 2.4f + tubeWarmth * 0.3f
+                hz in 4001f..8500f -> -(0.45f * airExciter + 0.95f * deEsser) + toneTilt * 0.8f
+                else -> 2.4f * airExciter + toneTilt * 1.9f + vocalEnhance * 0.35f
+            }
+            g.coerceIn(-15f, 15f)
+        }
+        applyLegacyEqualizer(
+            gains10 = combined10,
+            preAmpDb = preAmpDb,
+            autoLimiter = autoLimiter,
+            legacyBass = legacyBass,
+            legacyLoudnessMb = legacyLoudnessMb
+        )
                 bassBoost?.let { bb ->
                     try {
                         if (bb.strengthSupported && legacyBass != lastBassStrength) {
@@ -371,9 +593,21 @@ class AudioFxManager {
                 }
             }
 
-            true
-        } catch (_: Throwable) {
-            false
+            statusMap(
+                ok = true,
+                activeEffect = true,
+                bypassMode = "active",
+                spatializerActive = false
+            )
+        } catch (e: Throwable) {
+            statusMap(
+                ok = false,
+                activeEffect = false,
+                bypassMode = "error",
+                spatializerActive = spatializerActive,
+                errorCode = "APPLY_FAILED",
+                errorMessage = e.message ?: "音效参数应用失败"
+            )
         }
     }
 
@@ -502,21 +736,14 @@ class AudioFxManager {
             else -> 0f
         }
 
-        val totalPreAtten = if (autoLimiter) {
-            val baseAtten = max(maxPreBoost + filterRippleMargin, max(0f, weightedLoudnessDb))
-            val preAmpOffset = if (preAmpDb <= 0f) {
-                -preAmpDb
-            } else {
-                -min(preAmpDb * 0.35f, filterRippleMargin * 0.55f)
-            }
-            (baseAtten + preAmpOffset).coerceIn(0f, 22f)
+        val autoHeadroomDb = if (autoLimiter) {
+            max(maxPreBoost + filterRippleMargin, max(0f, weightedLoudnessDb)).coerceIn(0f, 20f)
         } else {
-            val manualAtten = maxPreBoost * 0.80f - preAmpDb * 0.5f
-            manualAtten.coerceIn(-3.0f, 22f)
+            0f
         }
 
         val effectivePreGains = FloatArray(targetFreqs.size) { i ->
-            (rawPre[i] - totalPreAtten).coerceIn(-24f, 4f)
+            (rawPre[i] - autoHeadroomDb).coerceIn(-24f, 12f)
         }
 
         // 4. 4 段母带动态压缩 + Band 2 (4.6k~8.8kHz) 专职高速动态去齿音（De-Esser）
@@ -530,7 +757,7 @@ class AudioFxManager {
         } else {
             (loudNorm * 0.45f).coerceIn(0f, 0.45f)
         }
-        val safePreAtten = max(0f, totalPreAtten)
+        val safePreAtten = max(0f, autoHeadroomDb)
         val mbcBands = Array(MBC4_CUTOFFS.size) { i ->
             buildMbc4Band(
                 bandIdx = i,
@@ -543,10 +770,13 @@ class AudioFxManager {
             )
         }
 
-        // 5. 左右声道平衡（仅负向衰减另一侧，绝不施加正向 inputGain）
+        // 5. 独立 Pre-amp 输入增益 + 左右声道平衡
         val leftBalanceDb = if (channelBalance > 0f) (-channelBalance * 18f).coerceIn(-18f, 0f) else 0f
         val rightBalanceDb = if (channelBalance < 0f) (channelBalance * 18f).coerceIn(-18f, 0f) else 0f
-        val chGains = floatArrayOf(leftBalanceDb, rightBalanceDb)
+        val chGains = floatArrayOf(
+            (preAmpDb + leftBalanceDb).coerceIn(-24f, 6f),
+            (preAmpDb + rightBalanceDb).coerceIn(-24f, 6f)
+        )
 
         for (ch in 0 until 2) {
             if (lastInputGain[ch].isNaN() || abs(chGains[ch] - lastInputGain[ch]) > 0.05f) {
@@ -582,16 +812,16 @@ class AudioFxManager {
             }
         }
 
-        val safeCeilingDb = min(limiterThresholdDb, -3.0f).coerceIn(-8.0f, -1.5f)
+        val safeCeilingDb = limiterThresholdDb.coerceIn(-6.0f, -0.5f)
         val limiterKey = "$autoLimiter|${(safeCeilingDb * 10).toInt()}"
         if (limiterKey != lastLimiterKey) {
             val limiter = DynamicsProcessing.Limiter(
                 true,
                 autoLimiter,
                 0,
-                0.5f,
-                110.0f,
-                30.0f,
+                3.0f,
+                120.0f,
+                10.0f,
                 safeCeilingDb,
                 0.0f
             )
@@ -733,12 +963,7 @@ class AudioFxManager {
         lastLoudnessMb = -1
     }
 
-    /**
-     * 关闭音效总开关或按住 A/B 原声对比：
-     * 原位将 24 段 PreEq / 4 段 MBC / 4 段 PostEq 归零至 0.0dB 线性透明直通态（Limiter 关闭），
-     * 保持 dp.enabled = true 常驻不变，杜绝 AudioFlinger findVolumeControl_l 移交系统音量控制权引发瞬态爆音。
-     */
-    private fun bypassEffectsKeepDpAliveLocked() {
+    private fun hardBypassAllEffectsLocked() {
         try {
             bassBoost?.let {
                 if (it.strengthSupported) it.setStrength(0)
@@ -750,11 +975,17 @@ class AudioFxManager {
             virtualizer?.let {
                 if (it.strengthSupported) it.setStrength(0)
                 if (it.enabled) it.enabled = false
+                it.release()
             }
+            virtualizer = null
             lastVirtStrength = 0
         } catch (_: Throwable) {}
         try {
-            presetReverb?.let { if (it.enabled) it.enabled = false }
+            presetReverb?.let {
+                if (it.enabled) it.enabled = false
+                it.release()
+            }
+            presetReverb = null
             lastReverbPreset = 0
         } catch (_: Throwable) {}
         try {
@@ -768,61 +999,10 @@ class AudioFxManager {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && dynamicsProcessing is DynamicsProcessing) {
                 val dp = dynamicsProcessing as DynamicsProcessing
-                val cutoffs = if (activeDpBandCount == EQ24_FREQS.size) EQ24_CUTOFFS else EQ10_CUTOFFS
-                if (lastPreGains.size != cutoffs.size) {
-                    lastPreGains = FloatArray(cutoffs.size) { Float.NaN }
+                if (dp.enabled) {
+                    dp.enabled = false
                 }
-                for (ch in 0 until 2) {
-                    if (lastInputGain[ch].isNaN() || abs(lastInputGain[ch]) > 0.02f) {
-                        dp.setInputGainbyChannel(ch, 0f)
-                    }
-                    lastInputGain[ch] = 0f
-                }
-                for (i in cutoffs.indices) {
-                    if (lastPreGains[i].isNaN() || abs(lastPreGains[i]) > 0.02f) {
-                        val flat = DynamicsProcessing.EqBand(true, cutoffs[i], 0f)
-                        dp.setPreEqBandByChannelIndex(0, i, flat)
-                        dp.setPreEqBandByChannelIndex(1, i, flat)
-                    }
-                    lastPreGains[i] = 0f
-                }
-                if (lastMbcKey != "flat_bypass") {
-                    for (i in MBC4_CUTOFFS.indices) {
-                        val flatMbc = DynamicsProcessing.MbcBand(
-                            true, MBC4_CUTOFFS[i], 15f, 120f, 1.0f, 0f, 0f, -90f, 1.0f, 0f, 0f
-                        )
-                        dp.setMbcBandByChannelIndex(0, i, flatMbc)
-                        dp.setMbcBandByChannelIndex(1, i, flatMbc)
-                    }
-                    lastMbcKey = "flat_bypass"
-                }
-                for (i in POST_EQ_CUTOFFS.indices) {
-                    if (lastPostGains[i].isNaN() || abs(lastPostGains[i]) > 0.02f) {
-                        val flatPost = DynamicsProcessing.EqBand(true, POST_EQ_CUTOFFS[i], 0f)
-                        dp.setPostEqBandByChannelIndex(0, i, flatPost)
-                        dp.setPostEqBandByChannelIndex(1, i, flatPost)
-                    }
-                    lastPostGains[i] = 0f
-                }
-                if (lastLimiterKey != "bypass_off") {
-                    val bypassLimiter = DynamicsProcessing.Limiter(
-                        true,
-                        false,
-                        0,
-                        0.5f,
-                        110.0f,
-                        30.0f,
-                        -3.5f,
-                        0.0f
-                    )
-                    dp.setLimiterByChannelIndex(0, bypassLimiter)
-                    dp.setLimiterByChannelIndex(1, bypassLimiter)
-                    lastLimiterKey = "bypass_off"
-                }
-                if (!dp.enabled) {
-                    dp.enabled = true
-                }
-                dpActiveApplied = true
+                dpActiveApplied = false
             }
         } catch (_: Throwable) {}
 
@@ -838,13 +1018,7 @@ class AudioFxManager {
     }
 
     private fun shutdownAllEffectsForReleaseLocked() {
-        bypassEffectsKeepDpAliveLocked()
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && dynamicsProcessing is DynamicsProcessing) {
-                val dp = dynamicsProcessing as DynamicsProcessing
-                if (dp.enabled) dp.enabled = false
-            }
-        } catch (_: Throwable) {}
+        hardBypassAllEffectsLocked()
         resetDiffCache()
     }
 
@@ -869,6 +1043,63 @@ class AudioFxManager {
             "supportsReverb" to (presetReverb != null),
             "supportsLoudness" to (hasDp || loudnessEnhancer != null),
             "eqBands" to if (hasDp) activeDpBandCount else (legacyEqualizer?.numberOfBands?.toInt() ?: 0)
+        )
+    }
+
+    fun queryHardwareCapabilities(context: Context): Map<String, Any> {
+        var hasSpatializer = false
+        var spatializerEnabled = false
+        var headTrackerAvailable = false
+        var hasNativeDolby = false
+        var hasNativeHarman = false
+        var hasNativeDirac = false
+        val nativeEffectNames = mutableListOf<String>()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            try {
+                val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                val sp = am?.spatializer
+                if (sp != null) {
+                    hasSpatializer = sp.immersiveAudioLevel != android.media.Spatializer.SPATIALIZER_IMMERSIVE_LEVEL_NONE
+                    spatializerEnabled = sp.isEnabled && sp.isAvailable
+                    headTrackerAvailable = sp.isHeadTrackerAvailable
+                }
+            } catch (_: Throwable) {}
+        }
+
+        try {
+            val descriptors = AudioEffect.queryEffects()
+            if (descriptors != null) {
+                for (desc in descriptors) {
+                    val label = "${desc.name ?: ""} ${desc.implementor ?: ""}".trim()
+                    val lower = label.lowercase()
+                    if (lower.contains("dolby") || lower.contains("atmos") || lower.contains("dap")) {
+                        hasNativeDolby = true
+                    }
+                    if (lower.contains("harman") || lower.contains("jbl")) {
+                        hasNativeHarman = true
+                    }
+                    if (lower.contains("dirac") || lower.contains("misound") || lower.contains("xiaomi")) {
+                        hasNativeDirac = true
+                    }
+                    if (label.isNotEmpty() && nativeEffectNames.size < 16 && !nativeEffectNames.contains(label)) {
+                        nativeEffectNames.add(label)
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+
+        return mapOf(
+            "apiLevel" to Build.VERSION.SDK_INT,
+            "hasSpatializer" to hasSpatializer,
+            "spatializerEnabled" to spatializerEnabled,
+            "headTrackerAvailable" to headTrackerAvailable,
+            "hasNativeDolby" to hasNativeDolby,
+            "hasNativeHarman" to hasNativeHarman,
+            "hasNativeDirac" to hasNativeDirac,
+            "supportsDynamicsProcessing" to (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P),
+            "nativeEffectCount" to nativeEffectNames.size,
+            "nativeEffectNames" to nativeEffectNames
         )
     }
 

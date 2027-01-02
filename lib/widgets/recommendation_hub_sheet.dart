@@ -22,11 +22,19 @@ class RecommendationHubSheet extends StatefulWidget {
     this.playbackStateListenable,
     this.recentlyPlayed = const [],
     this.favorites = const [],
+    this.currentSong,
     this.onTogglePlayPause,
     this.onPlaySong,
     this.onPlayTrackList,
     this.onPlayQueue,
+    this.onEnqueueNextSong,
     this.onToggleFavoriteSong,
+    this.isSongFavorited,
+    this.onDislikeSong,
+    this.onUndoDislikeSong,
+    this.onPreferenceChanged,
+    this.onSavePlaylistToLibrary,
+    this.isPlaylistSavedInLibrary,
     this.onPreviewNotice,
   });
 
@@ -36,6 +44,7 @@ class RecommendationHubSheet extends StatefulWidget {
   final ValueListenable<DiscoveryPlaybackSnapshot>? playbackStateListenable;
   final List<SongInfo> recentlyPlayed;
   final List<SongInfo> favorites;
+  final SongInfo? currentSong;
   final VoidCallback? onTogglePlayPause;
   final ValueChanged<SongInfo>? onPlaySong;
   final ValueChanged<List<SongInfo>>? onPlayTrackList;
@@ -45,7 +54,20 @@ class RecommendationHubSheet extends StatefulWidget {
     String queueTitle,
     DiscoveryPlatform platform,
   )? onPlayQueue;
+  final ValueChanged<SongInfo>? onEnqueueNextSong;
   final ValueChanged<SongInfo>? onToggleFavoriteSong;
+  final bool Function(String songId, String title, String artist)?
+      isSongFavorited;
+  final ValueChanged<SongInfo>? onDislikeSong;
+  final ValueChanged<SongInfo>? onUndoDislikeSong;
+  final VoidCallback? onPreferenceChanged;
+  final bool Function(
+    String playlistId,
+    String title,
+    String subtitle,
+    List<SongInfo> songs,
+  )? onSavePlaylistToLibrary;
+  final bool Function(String playlistId, String title)? isPlaylistSavedInLibrary;
   final ValueChanged<String>? onPreviewNotice;
 
   @override
@@ -83,9 +105,16 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
 
   /// 内嵌歌单/榜单/日推详情预览状态（非空时切换为详情子视图）
   _DetailPreviewPayload? _detailPayload;
+  bool _isExpandingDetailPlaylist = false;
   String? _inlineBanner;
   final Map<DiscoveryPlatform, PlatformDiscoveryBundle> _liveBundles = {};
   bool _isLoadingLive = false;
+
+  // 与侧滑栏《享乐 · 律动空间》双向同步的个性化口味控制台状态
+  double _exploreBalance = 0.42;
+  bool _onlyUnheard = false;
+  bool _useCurrentSongAsSeed = false;
+  DiscoveryTrackPreview? _lastDislikedPreview;
 
   PlatformDiscoveryBundle get _bundle =>
       _liveBundles[_platform] ?? DiscoveryUiRepository.bundleFor(_platform);
@@ -94,6 +123,13 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
   void initState() {
     super.initState();
     _platform = widget.initialPlatform;
+    final pref = widget.settings.discoveryPreference;
+    _exploreBalance = pref.exploreBalance.clamp(0.0, 1.0);
+    _onlyUnheard = pref.onlyUnheardInDiscovery;
+    // 初始化收藏红心映射，确保原本已在收藏夹的歌曲打开即亮红心
+    for (final s in widget.favorites) {
+      _likedTrackIds.add(s.id);
+    }
     _mainScrollController = ScrollController()..addListener(_onMainScrollForGuess);
     _playback = widget.playbackStateListenable?.value ?? const DiscoveryPlaybackSnapshot();
     widget.playbackStateListenable?.addListener(_onPlaybackStateChanged);
@@ -101,6 +137,7 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
     if (_platform != DiscoveryPlatform.xiangyue) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || !_platformScrollController.hasClients) return;
+        if (_platformScrollController.positions.length != 1) return;
         final idx = DiscoveryPlatform.values.indexOf(_platform);
         if (idx > 1) {
           final target = (idx * 78.0).clamp(
@@ -114,6 +151,17 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
           );
         }
       });
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant RecommendationHubSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.initialPlatform != oldWidget.initialPlatform &&
+        widget.initialPlatform != _platform) {
+      _platform = widget.initialPlatform;
+      _detailPayload = null;
+      _loadPlatformBundle(_platform, forceRefresh: false);
     }
   }
 
@@ -158,10 +206,130 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
     });
   }
 
-  void _notifyPreview(String msg) {
+  void _notifyPreview(String msg, {bool clearUndo = true}) {
     HapticFeedback.selectionClick();
-    setState(() => _inlineBanner = msg);
+    setState(() {
+      if (clearUndo) _lastDislikedPreview = null;
+      _inlineBanner = msg;
+    });
     widget.onPreviewNotice?.call(msg);
+  }
+
+  bool _isTrackLiked(DiscoveryTrackPreview track) {
+    if (widget.isSongFavorited != null) {
+      return widget.isSongFavorited!(track.id, track.title, track.artist);
+    }
+    if (_likedTrackIds.contains(track.id)) return true;
+    final tLower = track.title.trim().toLowerCase();
+    final aLower = track.artist.trim().toLowerCase();
+    return widget.favorites.any(
+      (s) =>
+          s.id == track.id ||
+          (s.title.trim().toLowerCase() == tLower &&
+              s.artist.trim().toLowerCase() == aLower),
+    );
+  }
+
+  bool _isPlatformAccountConnected(DiscoveryPlatform p) {
+    if (p == DiscoveryPlatform.xiangyue) {
+      return widget.settings.platforms.any(
+        (plat) => plat.isConnected || plat.hasLoginSession,
+      );
+    }
+    for (final plat in widget.settings.platforms) {
+      if (plat.id == p.id && (plat.isConnected || plat.hasLoginSession)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// 在发现推荐广场左滑或点击不推丢弃单曲：永久写入全站黑名单，列表平滑上移补位并支持撤销
+  void _dislikeTrackInHub(DiscoveryTrackPreview track) {
+    HapticFeedback.mediumImpact();
+    final pref = widget.settings.discoveryPreference;
+    pref.recordDislikedTrack(
+      id: track.id,
+      title: track.title,
+      artist: track.artist,
+    );
+    final song = track.toSongInfo(widget.settings.audio.defaultQuality);
+    widget.onDislikeSong?.call(song);
+    widget.onPreferenceChanged?.call();
+
+    String keyOf(DiscoveryTrackPreview t) =>
+        '${t.title.trim().toLowerCase()}|${t.artist.trim().toLowerCase()}';
+    final targetKey = keyOf(track);
+
+    setState(() {
+      _lastDislikedPreview = track;
+      _inlineBanner = '已屏蔽「${track.title}」· 全站不再推荐';
+      // 同步清理当前猜你喜欢缓存与详情页预览列表，使下方歌曲立即上移补位
+      if (_guessOverrideBatches.containsKey(_platform)) {
+        _guessOverrideBatches[_platform] = _guessOverrideBatches[_platform]!
+            .where((t) => t.id != track.id && keyOf(t) != targetKey)
+            .toList();
+      }
+      if (_guessExtraTracks.containsKey(_platform)) {
+        _guessExtraTracks[_platform] = _guessExtraTracks[_platform]!
+            .where((t) => t.id != track.id && keyOf(t) != targetKey)
+            .toList();
+      }
+      if (_detailPayload != null) {
+        final filteredDetail = _detailPayload!.tracks
+            .where((t) => t.id != track.id && keyOf(t) != targetKey)
+            .toList();
+        _detailPayload = _DetailPreviewPayload(
+          id: _detailPayload!.id,
+          title: _detailPayload!.title,
+          subtitle: _detailPayload!.subtitle,
+          badge: _detailPayload!.badge,
+          gradientColors: _detailPayload!.gradientColors,
+          tracks: filteredDetail,
+          sourcePlaylist: _detailPayload!.sourcePlaylist,
+        );
+      }
+    });
+
+    if (_currentGuessTracks(_bundle.guessYouLike).length <= 3) {
+      _loadMoreGuessTracks(preserveUndoBanner: true);
+    }
+  }
+
+  void _undoLastDislikeInHub() {
+    final track = _lastDislikedPreview;
+    if (track == null) return;
+    HapticFeedback.lightImpact();
+    widget.settings.discoveryPreference.undoDislikedTrack(
+      id: track.id,
+      title: track.title,
+      artist: track.artist,
+    );
+    final song = track.toSongInfo(widget.settings.audio.defaultQuality);
+    widget.onUndoDislikeSong?.call(song);
+    widget.onPreferenceChanged?.call();
+
+    setState(() {
+      if (_detailPayload != null &&
+          !_detailPayload!.tracks.any((t) => t.id == track.id)) {
+        _detailPayload = _DetailPreviewPayload(
+          id: _detailPayload!.id,
+          title: _detailPayload!.title,
+          subtitle: _detailPayload!.subtitle,
+          badge: _detailPayload!.badge,
+          gradientColors: _detailPayload!.gradientColors,
+          tracks: [track, ..._detailPayload!.tracks],
+          sourcePlaylist: _detailPayload!.sourcePlaylist,
+        );
+      } else if (_guessOverrideBatches.containsKey(_platform)) {
+        _guessOverrideBatches[_platform] = [
+          track,
+          ..._guessOverrideBatches[_platform]!,
+        ];
+      }
+      _lastDislikedPreview = null;
+      _inlineBanner = '已恢复「${track.title}」推荐';
+    });
   }
 
   void _playDiscoveryTrack(
@@ -207,27 +375,56 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
   void _switchPlatform(DiscoveryPlatform next) {
     if (next == _platform) return;
     HapticFeedback.selectionClick();
+    final exposedNow = _currentGuessTracks(_bundle.guessYouLike);
+    if (exposedNow.isNotEmpty) {
+      DiscoveryRecommendationService.recordSessionExposedTracks(
+        exposedNow.take(15).map((t) => (title: t.title, artist: t.artist)),
+      );
+    }
+    widget.settings.discoveryPreference.lastDiscoveryPlatformId = next.id;
+    widget.onPreferenceChanged?.call();
     setState(() {
       _platform = next;
       _selectedPlaylistCategory = '全部';
       _detailPayload = null;
       _inlineBanner = null;
+      _lastDislikedPreview = null;
     });
     _loadPlatformBundle(next, forceRefresh: false);
   }
 
   List<DiscoveryTrackPreview> _currentGuessTracks(GuessYouLikeFeed feed) {
-    if (feed.batches.isEmpty) return const <DiscoveryTrackPreview>[];
-    final batchIndex = (_guessBatchByPlatform[_platform] ?? 0) % feed.batches.length;
-    final base = _guessOverrideBatches[_platform] ?? feed.batches[batchIndex];
-    final extra = _guessExtraTracks[_platform] ?? const <DiscoveryTrackPreview>[];
-    final seen = <String>{};
-    final out = <DiscoveryTrackPreview>[];
-    for (final t in [...base, ...extra]) {
-      final k = '${t.title.trim().toLowerCase()}|${t.artist.trim().toLowerCase()}';
-      if (seen.add(k)) out.add(t);
+    final pref = widget.settings.discoveryPreference;
+    final rawPool = <DiscoveryTrackPreview>[];
+    if (feed.batches.isNotEmpty) {
+      final batchIndex =
+          (_guessBatchByPlatform[_platform] ?? 0) % feed.batches.length;
+      final base = _guessOverrideBatches[_platform] ?? feed.batches[batchIndex];
+      final extra =
+          _guessExtraTracks[_platform] ?? const <DiscoveryTrackPreview>[];
+      rawPool.addAll(base);
+      rawPool.addAll(extra);
+    } else if (_guessOverrideBatches[_platform] != null) {
+      rawPool.addAll(_guessOverrideBatches[_platform]!);
     }
-    return out;
+    if (rawPool.isEmpty) return const <DiscoveryTrackPreview>[];
+
+    // 实时按黑名单、仅看未听新歌、当前歌曲同频种子与熟悉/探索天平重排
+    final filtered = [
+      for (final t in rawPool)
+        if (!pref.isTrackDisliked(id: t.id, title: t.title, artist: t.artist)) t,
+    ];
+    if (filtered.isEmpty) return const <DiscoveryTrackPreview>[];
+    return DiscoveryRecommendationService.rankPreviewTracksByPreference(
+      candidates: filtered,
+      settings: widget.settings,
+      recentlyPlayed: widget.recentlyPlayed,
+      favorites: widget.favorites,
+      seedSong: _useCurrentSongAsSeed ? widget.currentSong : null,
+      exploreBalanceOverride: _exploreBalance,
+      onlyUnheardOverride: _onlyUnheard,
+      maxPerArtist: 2,
+    );
   }
 
   void _onMainScrollForGuess() {
@@ -248,6 +445,11 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
     });
     try {
       final cur = _currentGuessTracks(_bundle.guessYouLike);
+      if (cur.isNotEmpty) {
+        DiscoveryRecommendationService.recordSessionExposedTracks(
+          cur.take(20).map((t) => (title: t.title, artist: t.artist)),
+        );
+      }
       final excludeKeys = [
         for (final t in cur) '${t.title.trim().toLowerCase()}|${t.artist.trim().toLowerCase()}',
       ];
@@ -259,6 +461,9 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
         pageSize: 30,
         recentlyPlayed: widget.recentlyPlayed,
         favorites: widget.favorites,
+        seedSong: _useCurrentSongAsSeed ? widget.currentSong : null,
+        exploreBalanceOverride: _exploreBalance,
+        onlyUnheardOverride: _onlyUnheard,
         excludeKeys: excludeKeys,
       );
       if (!mounted) return;
@@ -280,7 +485,7 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
     }
   }
 
-  Future<void> _loadMoreGuessTracks() async {
+  Future<void> _loadMoreGuessTracks({bool preserveUndoBanner = false}) async {
     if (_loadingMoreGuess) return;
     setState(() => _loadingMoreGuess = true);
     try {
@@ -296,6 +501,9 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
         pageSize: 30,
         recentlyPlayed: widget.recentlyPlayed,
         favorites: widget.favorites,
+        seedSong: _useCurrentSongAsSeed ? widget.currentSong : null,
+        exploreBalanceOverride: _exploreBalance,
+        onlyUnheardOverride: _onlyUnheard,
         excludeKeys: excludeKeys,
       );
       if (!mounted) return;
@@ -320,7 +528,11 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
           _guessExtraTracks[_platform] = nextExtra;
           _guessPageCounter[_platform] = nextPage + 1;
         });
-        _notifyPreview('「猜你喜欢」已追加至 ${base.length + nextExtra.length} 首，下滑到底可继续无限扩充');
+        if (!preserveUndoBanner || _lastDislikedPreview == null) {
+          _notifyPreview(
+            '「猜你喜欢」已追加至 ${base.length + nextExtra.length} 首，下滑到底可继续无限扩充',
+          );
+        }
       }
     } catch (_) {
     } finally {
@@ -328,9 +540,55 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
     }
   }
 
-  void _openDetail(_DetailPreviewPayload payload) {
+  Future<void> _openDetail(_DetailPreviewPayload payload) async {
     HapticFeedback.selectionClick();
-    setState(() => _detailPayload = payload);
+    final pref = widget.settings.discoveryPreference;
+    final cleanTracks = [
+      for (final t in payload.tracks)
+        if (!pref.isTrackDisliked(id: t.id, title: t.title, artist: t.artist)) t,
+    ];
+    final initialPayload = _DetailPreviewPayload(
+      id: payload.id,
+      title: payload.title,
+      subtitle: payload.subtitle,
+      badge: payload.badge,
+      gradientColors: payload.gradientColors,
+      tracks: cleanTracks,
+      sourcePlaylist: payload.sourcePlaylist,
+    );
+    setState(() {
+      _detailPayload = initialPayload;
+      _isExpandingDetailPlaylist =
+          payload.sourcePlaylist != null && cleanTracks.length < 15;
+    });
+
+    // 若为甄选推荐歌单且内置示例曲目不足 15 首，自动结合口味画像扩充完整高品质歌单
+    if (payload.sourcePlaylist != null && cleanTracks.length < 15) {
+      final expanded =
+          await DiscoveryRecommendationService.fetchCuratedPlaylistTracks(
+            playlist: payload.sourcePlaylist!,
+            settings: widget.settings,
+            recentlyPlayed: widget.recentlyPlayed,
+            favorites: widget.favorites,
+            limit: 40,
+          );
+      if (!mounted || _detailPayload?.id != payload.id) return;
+      setState(() {
+        _isExpandingDetailPlaylist = false;
+        if (expanded.length > cleanTracks.length) {
+          _detailPayload = _DetailPreviewPayload(
+            id: payload.id,
+            title: payload.title,
+            subtitle:
+                '${payload.sourcePlaylist!.subtitle} · 智能严选 ${expanded.length} 首',
+            badge: payload.badge,
+            gradientColors: payload.gradientColors,
+            tracks: expanded,
+            sourcePlaylist: payload.sourcePlaylist,
+          );
+        }
+      });
+    }
   }
 
   @override
@@ -394,12 +652,25 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
 
   Widget _buildHeader(Color brandColor) {
     final inDetail = _detailPayload != null;
+    final bool isNarrow = MediaQuery.sizeOf(context).width < 360;
+    final headerBtnStyle = IconButton.styleFrom(
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      minimumSize: const Size(34, 34),
+      padding: EdgeInsets.zero,
+    );
     return Padding(
-      padding: const EdgeInsets.fromLTRB(18, 10, 10, 8),
+      padding: EdgeInsets.fromLTRB(
+        isNarrow ? 12 : 18,
+        10,
+        isNarrow ? 6 : 10,
+        8,
+      ),
       child: Row(
         children: [
           if (inDetail)
             IconButton(
+              style: headerBtnStyle,
+              constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
               tooltip: '返回推荐广场',
               onPressed: () {
                 HapticFeedback.selectionClick();
@@ -410,8 +681,8 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
           else
             AnimatedContainer(
               duration: const Duration(milliseconds: 240),
-              width: 38,
-              height: 38,
+              width: isNarrow ? 34 : 38,
+              height: isNarrow ? 34 : 38,
               decoration: BoxDecoration(
                 gradient: LinearGradient(
                   begin: Alignment.topLeft,
@@ -429,7 +700,7 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
               ),
               child: const Icon(Icons.auto_awesome_rounded, color: Colors.white, size: 20),
             ),
-          const SizedBox(width: 10),
+          SizedBox(width: isNarrow ? 8 : 10),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -441,17 +712,20 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
                         inDetail ? _detailPayload!.title : '享乐 · 发现推荐',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
+                        style: TextStyle(
                           color: _inkPrimary,
-                          fontSize: 17,
+                          fontSize: isNarrow ? 15.5 : 17,
                           fontWeight: FontWeight.w700,
                         ),
                       ),
                     ),
                     if (!inDetail) ...[
-                      const SizedBox(width: 7),
+                      SizedBox(width: isNarrow ? 5 : 7),
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                        padding: EdgeInsets.symmetric(
+                          horizontal: isNarrow ? 6 : 7,
+                          vertical: 2,
+                        ),
                         decoration: BoxDecoration(
                           color: brandColor.withValues(alpha: 0.12),
                           borderRadius: BorderRadius.circular(999),
@@ -483,6 +757,8 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
           ),
           if (!inDetail)
             IconButton(
+              style: headerBtnStyle,
+              constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
               tooltip: '刷新当前平台推荐',
               onPressed: _isLoadingLive
                   ? null
@@ -494,6 +770,8 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
               ),
             ),
           IconButton(
+            style: headerBtnStyle,
+            constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
             tooltip: '关闭',
             onPressed: () => Navigator.of(context).pop(),
             icon: const Icon(Icons.close_rounded, color: _inkSecondary),
@@ -560,6 +838,16 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
                       fontWeight: active ? FontWeight.w700 : FontWeight.w600,
                     ),
                   ),
+                  if (_isPlatformAccountConnected(p)) ...[
+                    const SizedBox(width: 4),
+                    Icon(
+                      Icons.verified_rounded,
+                      size: 12,
+                      color: active
+                          ? Colors.white.withValues(alpha: 0.92)
+                          : p.brandColor,
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -573,7 +861,6 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
     return SizedBox(
       height: 34,
       child: ListView.separated(
-        controller: _platformScrollController,
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.symmetric(horizontal: 16),
         itemCount: _HubSectionTab.values.length,
@@ -613,19 +900,25 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
   }
 
   Widget _buildInlineBanner(Color brandColor) {
+    final canUndo = _lastDislikedPreview != null;
+    final bannerColor = canUndo ? const Color(0xFFE11D48) : brandColor;
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 2),
       child: Container(
         width: double.infinity,
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
         decoration: BoxDecoration(
-          color: brandColor.withValues(alpha: 0.09),
+          color: bannerColor.withValues(alpha: 0.09),
           borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: brandColor.withValues(alpha: 0.24)),
+          border: Border.all(color: bannerColor.withValues(alpha: 0.26)),
         ),
         child: Row(
           children: [
-            Icon(Icons.info_outline_rounded, size: 15, color: brandColor),
+            Icon(
+              canUndo ? Icons.heart_broken_rounded : Icons.info_outline_rounded,
+              size: 15,
+              color: bannerColor,
+            ),
             const SizedBox(width: 7),
             Expanded(
               child: Text(
@@ -633,14 +926,40 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  color: _inkPrimary.withValues(alpha: 0.88),
+                  color: _inkPrimary.withValues(alpha: 0.90),
                   fontSize: 11.5,
-                  fontWeight: FontWeight.w500,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
             ),
+            if (canUndo) ...[
+              const SizedBox(width: 6),
+              GestureDetector(
+                key: const ValueKey('hub_undo_dislike_btn'),
+                onTap: _undoLastDislikeInHub,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 2.5),
+                  decoration: BoxDecoration(
+                    color: bannerColor,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: const Text(
+                    '撤销',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+            ],
             GestureDetector(
-              onTap: () => setState(() => _inlineBanner = null),
+              onTap: () => setState(() {
+                _inlineBanner = null;
+                _lastDislikedPreview = null;
+              }),
               child: const Icon(Icons.close_rounded, size: 15, color: _inkSecondary),
             ),
           ],
@@ -657,10 +976,18 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
     final showPlaylists =
         _sectionTab == _HubSectionTab.all || _sectionTab == _HubSectionTab.playlists;
 
+    final double feedHorizontalPadding =
+        MediaQuery.sizeOf(context).width < 360 ? 10 : 16;
+
     return ListView(
       key: ValueKey('rec_feed_${_platform.id}_${_sectionTab.name}'),
       controller: _mainScrollController,
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
+      padding: EdgeInsets.fromLTRB(
+        feedHorizontalPadding,
+        12,
+        feedHorizontalPadding,
+        28,
+      ),
       physics: const BouncingScrollPhysics(),
       children: [
         if (showDaily) ...[
@@ -899,9 +1226,10 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
 
   Widget _buildGuessYouLikeCard(GuessYouLikeFeed feed, Color brandColor) {
     final tracks = _currentGuessTracks(feed);
+    final bool isNarrow = MediaQuery.sizeOf(context).width < 360;
 
     return Container(
-      padding: const EdgeInsets.all(14),
+      padding: EdgeInsets.all(isNarrow ? 10 : 14),
       decoration: BoxDecoration(
         color: _cardBg,
         borderRadius: BorderRadius.circular(22),
@@ -1000,6 +1328,8 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
                 )
                 .toList(),
           ),
+          const SizedBox(height: 8),
+          _buildSmartPreferenceBar(brandColor),
           const SizedBox(height: 10),
           ...tracks.map(
             (t) => _buildTrackRow(
@@ -1007,6 +1337,7 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
               brandColor,
               contextTracks: tracks,
               queueTitle: '${feed.radarTitle}猜你喜欢',
+              allowSwipeDislike: true,
             ),
           ),
           const SizedBox(height: 6),
@@ -1030,9 +1361,226 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
             ),
           ),
           const SizedBox(height: 4),
-          Text(
-            '曲目数量无上限 · 下滑至底部自动续载 · 结合收藏与常听歌手精准匹配',
-            style: const TextStyle(color: _inkSecondary, fontSize: 10.5),
+          const Text(
+            '左滑单曲不再推荐并自动上移补位 · 与律动空间双向同步口味记忆',
+            style: TextStyle(color: _inkSecondary, fontSize: 10.5),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 与侧滑栏《享乐 · 律动空间》双向同步的智能口味天平 + 未听新歌过滤 + 当前播放单曲同频延伸
+  Widget _buildSmartPreferenceBar(Color brandColor) {
+    final familiarPct = ((1.0 - _exploreBalance) * 100).round();
+    final explorePct = 100 - familiarPct;
+    final pref = widget.settings.discoveryPreference;
+    final dislikedCount = pref.dislikedTrackCount;
+    final curSong = widget.currentSong;
+
+    return Container(
+      key: const ValueKey('hub_smart_taste_bar'),
+      padding: const EdgeInsets.fromLTRB(11, 9, 11, 8),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF6FAFD),
+        borderRadius: BorderRadius.circular(15),
+        border: Border.all(color: _borderSoft),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.tune_rounded, size: 14, color: brandColor),
+              const SizedBox(width: 5),
+              Text(
+                '熟悉偏好 $familiarPct%',
+                style: const TextStyle(
+                  color: _inkPrimary,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(width: 5),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                decoration: BoxDecoration(
+                  color: brandColor.withValues(alpha: 0.10),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  '双向记忆',
+                  style: TextStyle(
+                    color: brandColor,
+                    fontSize: 9.2,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              const Spacer(),
+              Text(
+                '探索新声 $explorePct%',
+                style: TextStyle(
+                  color: brandColor,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
+          ),
+          SliderTheme(
+            data: SliderTheme.of(context).copyWith(
+              activeTrackColor: brandColor,
+              inactiveTrackColor: brandColor.withValues(alpha: 0.18),
+              thumbColor: brandColor,
+              trackHeight: 3.0,
+              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6.0),
+              overlayShape: const RoundSliderOverlayShape(overlayRadius: 11.0),
+            ),
+            child: Slider(
+              key: const ValueKey('hub_explore_balance_slider'),
+              value: _exploreBalance,
+              onChanged: (v) {
+                setState(() => _exploreBalance = v);
+                widget.settings.discoveryPreference.exploreBalance = v;
+                widget.onPreferenceChanged?.call();
+              },
+              onChangeEnd: (v) {
+                final fam = ((1.0 - v) * 100).round();
+                _notifyPreview('已同步口味记忆：熟悉 $fam% / 探索 ${100 - fam}%');
+              },
+            ),
+          ),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              GestureDetector(
+                key: const ValueKey('hub_only_unheard_chip'),
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  final next = !_onlyUnheard;
+                  setState(() => _onlyUnheard = next);
+                  widget.settings.discoveryPreference.onlyUnheardInDiscovery =
+                      next;
+                  widget.onPreferenceChanged?.call();
+                  _notifyPreview(
+                    next ? '已开启「仅看未听新歌」· 自动隐藏已收藏与常听熟曲' : '已恢复展示熟悉与新声完整混合池',
+                  );
+                },
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: _onlyUnheard ? brandColor : Colors.white,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(
+                      color: _onlyUnheard ? brandColor : _borderSoft,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        _onlyUnheard
+                            ? Icons.explore_rounded
+                            : Icons.explore_outlined,
+                        size: 12,
+                        color: _onlyUnheard ? Colors.white : _inkSecondary,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        '仅看未听新歌',
+                        style: TextStyle(
+                          color: _onlyUnheard ? Colors.white : _inkPrimary,
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              if (curSong != null)
+                GestureDetector(
+                  key: const ValueKey('hub_seed_song_chip'),
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    final next = !_useCurrentSongAsSeed;
+                    setState(() => _useCurrentSongAsSeed = next);
+                    if (next) {
+                      _notifyPreview('正在围绕当前播放《${curSong.title}》延伸同频推荐');
+                      _cycleGuessBatch();
+                    } else {
+                      _notifyPreview('已切回全量个人听歌画像推荐');
+                    }
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: _useCurrentSongAsSeed ? brandColor : Colors.white,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: _useCurrentSongAsSeed ? brandColor : _borderSoft,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.hub_rounded,
+                          size: 12,
+                          color: _useCurrentSongAsSeed ? Colors.white : brandColor,
+                        ),
+                        const SizedBox(width: 4),
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 148),
+                          child: Text(
+                            '按《${curSong.title}》同频延伸',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: _useCurrentSongAsSeed
+                                  ? Colors.white
+                                  : _inkPrimary,
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              if (dislikedCount > 0)
+                GestureDetector(
+                  key: const ValueKey('hub_clear_disliked_chip'),
+                  onTap: () {
+                    HapticFeedback.mediumImpact();
+                    pref.dislikedSongIds.clear();
+                    pref.dislikedTrackKeys.clear();
+                    pref.dislikedArtistCounts.clear();
+                    widget.onPreferenceChanged?.call();
+                    setState(() => _lastDislikedPreview = null);
+                    _notifyPreview('已清空 $dislikedCount 首不感兴趣屏蔽记录');
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFFFF1F2),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(color: const Color(0xFFFECDD3)),
+                    ),
+                    child: Text(
+                      '已屏蔽 $dislikedCount 首 · 重置',
+                      style: const TextStyle(
+                        color: Color(0xFFE11D48),
+                        fontSize: 10,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
           ),
         ],
       ),
@@ -1044,11 +1592,21 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
     Color brandColor, {
     List<DiscoveryTrackPreview>? contextTracks,
     String? queueTitle,
+    bool allowSwipeDislike = false,
   }) {
-    final liked = _likedTrackIds.contains(track.id);
+    final liked = _isTrackLiked(track);
     final isCurrentTrack = _playback.matchesTrack(track);
     final isThisPlaying = isCurrentTrack && _playback.isPlaying;
-    return InkWell(
+    final bool isNarrow = MediaQuery.sizeOf(context).width < 360;
+    final double iconSize = isNarrow ? 34 : 40;
+    final double actionBtnWidth = isNarrow ? 28 : 30;
+    final actionBtnStyle = IconButton.styleFrom(
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      minimumSize: Size(actionBtnWidth, 32),
+      padding: EdgeInsets.zero,
+      visualDensity: VisualDensity.compact,
+    );
+    final rowBody = InkWell(
       borderRadius: BorderRadius.circular(14),
       onTap: () {
         if (isCurrentTrack && widget.onTogglePlayPause != null) {
@@ -1069,12 +1627,15 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
                 borderRadius: BorderRadius.circular(14),
               )
             : null,
-        padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 4),
+        padding: EdgeInsets.symmetric(
+          vertical: 7,
+          horizontal: isNarrow ? 2 : 4,
+        ),
         child: Row(
           children: [
             Container(
-              width: 40,
-              height: 40,
+              width: iconSize,
+              height: iconSize,
               decoration: BoxDecoration(
                 gradient: LinearGradient(
                   begin: Alignment.topLeft,
@@ -1086,17 +1647,17 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
                           brandColor.withValues(alpha: 0.06),
                         ],
                 ),
-                borderRadius: BorderRadius.circular(12),
+                borderRadius: BorderRadius.circular(isNarrow ? 10 : 12),
               ),
               child: Icon(
                 isThisPlaying
                     ? Icons.graphic_eq_rounded
                     : (isCurrentTrack ? Icons.pause_rounded : Icons.music_note_rounded),
                 color: isCurrentTrack ? Colors.white : brandColor,
-                size: 20,
+                size: isNarrow ? 18 : 20,
               ),
             ),
-            const SizedBox(width: 10),
+            SizedBox(width: isNarrow ? 8 : 10),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -1113,9 +1674,10 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
                         ),
                         const SizedBox(width: 4),
                       ],
-                      Flexible(
+                      Expanded(
                         child: Text(
                           track.title,
+                          key: ValueKey('hub_track_title_${track.id}'),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
@@ -1125,7 +1687,11 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
                           ),
                         ),
                       ),
-                      const SizedBox(width: 6),
+                    ],
+                  ),
+                  const SizedBox(height: 3),
+                  Row(
+                    children: [
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
                         decoration: BoxDecoration(
@@ -1141,24 +1707,60 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
                           ),
                         ),
                       ),
+                      const SizedBox(width: 5),
+                      Expanded(
+                        child: Text(
+                          '${track.artist} · ${track.reasonTag}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: _inkSecondary, fontSize: 11),
+                        ),
+                      ),
+                      if (track.durationLabel.isNotEmpty) ...[
+                        const SizedBox(width: 6),
+                        Text(
+                          track.durationLabel,
+                          style: const TextStyle(
+                            color: _inkSecondary,
+                            fontSize: 10.5,
+                          ),
+                        ),
+                      ],
                     ],
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    '${track.artist} · ${track.reasonTag}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: _inkSecondary, fontSize: 11),
                   ),
                 ],
               ),
             ),
-            Text(
-              track.durationLabel,
-              style: const TextStyle(color: _inkSecondary, fontSize: 11),
-            ),
+            const SizedBox(width: 4),
+            if (widget.onEnqueueNextSong != null)
+              IconButton(
+                key: ValueKey('hub_enqueue_next_${track.id}'),
+                style: actionBtnStyle,
+                tooltip: '下一首播放',
+                constraints: BoxConstraints(
+                  minWidth: actionBtnWidth,
+                  minHeight: 32,
+                ),
+                padding: EdgeInsets.zero,
+                onPressed: () {
+                  HapticFeedback.lightImpact();
+                  final song =
+                      track.toSongInfo(widget.settings.audio.defaultQuality);
+                  widget.onEnqueueNextSong!(song);
+                  _notifyPreview('已加入下一首播放：「${track.title}」');
+                },
+                icon: const Icon(
+                  Icons.playlist_play_rounded,
+                  color: _inkSecondary,
+                  size: 19,
+                ),
+              ),
             IconButton(
-              constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+              style: actionBtnStyle,
+              constraints: BoxConstraints(
+                minWidth: actionBtnWidth,
+                minHeight: 32,
+              ),
               padding: EdgeInsets.zero,
               onPressed: () {
                 HapticFeedback.lightImpact();
@@ -1175,12 +1777,66 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
               icon: Icon(
                 liked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
                 color: liked ? const Color(0xFFFF4D6D) : _inkSecondary,
-                size: 18,
+                size: 17.5,
+              ),
+            ),
+            if (allowSwipeDislike)
+              IconButton(
+                key: ValueKey('hub_dislike_btn_${track.id}'),
+                style: actionBtnStyle,
+                tooltip: '不感兴趣（不再推荐）',
+                constraints: BoxConstraints(
+                  minWidth: actionBtnWidth,
+                  minHeight: 32,
+                ),
+                padding: EdgeInsets.zero,
+                onPressed: () => _dislikeTrackInHub(track),
+                icon: Icon(
+                  Icons.heart_broken_outlined,
+                  color: _inkSecondary.withValues(alpha: 0.72),
+                  size: 16,
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+
+    if (!allowSwipeDislike) return rowBody;
+
+    return Dismissible(
+      key: ValueKey('hub_track_dismiss_${track.id}'),
+      direction: DismissDirection.endToStart,
+      movementDuration: const Duration(milliseconds: 220),
+      resizeDuration: const Duration(milliseconds: 220),
+      onDismissed: (_) => _dislikeTrackInHub(track),
+      background: Container(
+        margin: const EdgeInsets.symmetric(vertical: 3),
+        padding: const EdgeInsets.symmetric(horizontal: 14),
+        alignment: Alignment.centerRight,
+        decoration: BoxDecoration(
+          gradient: const LinearGradient(
+            colors: [Color(0xFFFF758F), Color(0xFFE11D48)],
+          ),
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: const Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.heart_broken_rounded, color: Colors.white, size: 16),
+            SizedBox(width: 5),
+            Text(
+              '丢掉 · 下次不再推荐',
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
               ),
             ),
           ],
         ),
       ),
+      child: rowBody,
     );
   }
 
@@ -1188,7 +1844,6 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
     return SizedBox(
       height: 174,
       child: ListView.separated(
-        controller: _platformScrollController,
         scrollDirection: Axis.horizontal,
         physics: const BouncingScrollPhysics(),
         itemCount: charts.length,
@@ -1334,7 +1989,6 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
     return SizedBox(
       height: 30,
       child: ListView.separated(
-        controller: _platformScrollController,
         scrollDirection: Axis.horizontal,
         itemCount: DiscoveryUiRepository.playlistCategories.length,
         separatorBuilder: (_, _) => const SizedBox(width: 6),
@@ -1388,6 +2042,7 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
       itemBuilder: (context, i) {
         final pl = list[i];
         return GestureDetector(
+          key: ValueKey('rec_playlist_card_${pl.id}'),
           onTap: () => _openDetail(
             _DetailPreviewPayload(
               id: pl.id,
@@ -1396,6 +2051,7 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
               badge: '${pl.platform.shortLabel} · ${pl.category}',
               gradientColors: pl.gradientColors,
               tracks: pl.tracks,
+              sourcePlaylist: pl,
             ),
           ),
           child: Container(
@@ -1530,17 +2186,40 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
                                 ),
                                 Align(
                                   alignment: Alignment.bottomRight,
-                                  child: Container(
-                                    width: 30,
-                                    height: 30,
-                                    decoration: const BoxDecoration(
-                                      color: Colors.white,
-                                      shape: BoxShape.circle,
-                                    ),
-                                    child: Icon(
-                                      Icons.play_arrow_rounded,
-                                      color: pl.gradientColors.first,
-                                      size: 20,
+                                  child: GestureDetector(
+                                    key: ValueKey('hub_quick_play_pl_${pl.id}'),
+                                    onTap: () async {
+                                      HapticFeedback.mediumImpact();
+                                      final expanded =
+                                          await DiscoveryRecommendationService
+                                              .fetchCuratedPlaylistTracks(
+                                                playlist: pl,
+                                                settings: widget.settings,
+                                                recentlyPlayed:
+                                                    widget.recentlyPlayed,
+                                                favorites: widget.favorites,
+                                                limit: 40,
+                                              );
+                                      if (!mounted) return;
+                                      _playDiscoveryList(
+                                        pl.title,
+                                        expanded.isNotEmpty
+                                            ? expanded
+                                            : pl.tracks,
+                                      );
+                                    },
+                                    child: Container(
+                                      width: 30,
+                                      height: 30,
+                                      decoration: const BoxDecoration(
+                                        color: Colors.white,
+                                        shape: BoxShape.circle,
+                                      ),
+                                      child: Icon(
+                                        Icons.play_arrow_rounded,
+                                        color: pl.gradientColors.first,
+                                        size: 20,
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -1589,7 +2268,9 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
   }
 
   Widget _buildDetailPreview(_DetailPreviewPayload payload, Color brandColor) {
-    final collected = _collectedIds.contains(payload.id);
+    final collected = widget.isPlaylistSavedInLibrary != null
+        ? widget.isPlaylistSavedInLibrary!(payload.id, payload.title)
+        : _collectedIds.contains(payload.id);
     return ListView(
       key: ValueKey('rec_detail_${payload.id}'),
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
@@ -1662,6 +2343,7 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
                   ),
                   const SizedBox(width: 10),
                   FilledButton.tonalIcon(
+                    key: const ValueKey('hub_save_playlist_btn'),
                     style: FilledButton.styleFrom(
                       backgroundColor: Colors.white.withValues(alpha: 0.22),
                       foregroundColor: Colors.white,
@@ -1671,19 +2353,45 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
                     ),
                     onPressed: () {
                       HapticFeedback.lightImpact();
-                      setState(() {
-                        if (collected) {
-                          _collectedIds.remove(payload.id);
-                        } else {
-                          _collectedIds.add(payload.id);
-                        }
-                      });
+                      if (widget.onSavePlaylistToLibrary != null) {
+                        final songs = payload.tracks
+                            .map(
+                              (t) => t.toSongInfo(
+                                widget.settings.audio.defaultQuality,
+                              ),
+                            )
+                            .toList(growable: false);
+                        final nowSaved = widget.onSavePlaylistToLibrary!(
+                          payload.id,
+                          payload.title,
+                          payload.subtitle,
+                          songs,
+                        );
+                        setState(() {
+                          if (nowSaved) {
+                            _collectedIds.add(payload.id);
+                            _inlineBanner =
+                                '已保存歌单「${payload.title}」（${songs.length} 首）至我的歌单';
+                          } else {
+                            _collectedIds.remove(payload.id);
+                            _inlineBanner = '已从我的歌单移除「${payload.title}」';
+                          }
+                        });
+                      } else {
+                        setState(() {
+                          if (collected) {
+                            _collectedIds.remove(payload.id);
+                          } else {
+                            _collectedIds.add(payload.id);
+                          }
+                        });
+                      }
                     },
                     icon: Icon(
                       collected ? Icons.bookmark_added_rounded : Icons.bookmark_add_outlined,
                       size: 18,
                     ),
-                    label: Text(collected ? '已收藏' : '收藏歌单'),
+                    label: Text(collected ? '已入库歌单' : '收藏歌单'),
                   ),
                 ],
               ),
@@ -1703,13 +2411,30 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
             children: [
               Padding(
                 padding: const EdgeInsets.fromLTRB(6, 4, 6, 8),
-                child: Text(
-                  '精选曲目预览（${payload.tracks.length} 首示例）',
-                  style: const TextStyle(
-                    color: _inkPrimary,
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w700,
-                  ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _isExpandingDetailPlaylist
+                            ? '正在按你的口味扩充高品质曲目…'
+                            : '精选曲目列表（共 ${payload.tracks.length} 首 · 左滑单曲可屏蔽）',
+                        style: const TextStyle(
+                          color: _inkPrimary,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    if (_isExpandingDetailPlaylist)
+                      SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: brandColor,
+                        ),
+                      ),
+                  ],
                 ),
               ),
               ...payload.tracks.map(
@@ -1718,6 +2443,7 @@ class _RecommendationHubSheetState extends State<RecommendationHubSheet> {
                   brandColor,
                   contextTracks: payload.tracks,
                   queueTitle: payload.title,
+                  allowSwipeDislike: true,
                 ),
               ),
             ],
@@ -1736,6 +2462,7 @@ class _DetailPreviewPayload {
     required this.badge,
     required this.gradientColors,
     required this.tracks,
+    this.sourcePlaylist,
   });
 
   final String id;
@@ -1744,4 +2471,5 @@ class _DetailPreviewPayload {
   final String badge;
   final List<Color> gradientColors;
   final List<DiscoveryTrackPreview> tracks;
+  final CuratedPlaylistCard? sourcePlaylist;
 }

@@ -6,6 +6,48 @@ import '../models/discovery_ui_models.dart';
 import '../models/mock_music_data.dart';
 import '../models/player_settings.dart';
 import 'custom_audio_source_service_io.dart';
+import 'mood_theme_engine.dart';
+
+/// 真实听歌算法分析报告（完全由本地收藏、近期播放、正向完播/收藏亲和与负反馈黑名单实时计算）
+class UserListeningAlgorithmReport {
+  const UserListeningAlgorithmReport({
+    required this.learnedTrackCount,
+    required this.favoriteCount,
+    required this.recentCount,
+    required this.dislikedCount,
+    required this.familiarPercent,
+    required this.explorePercent,
+    required this.timeSlotLabel,
+    required this.currentMoodLabel,
+    required this.topArtists,
+    required this.topTagWeights,
+    required this.topCategories,
+    required this.personaHeadline,
+    required this.strategyNote,
+    this.completionRatePercent = 0,
+    this.quickSkipRatePercent = 0,
+    this.activeCooldownCount = 0,
+    this.shortTermTrendLabel = '暂无短期漂移',
+  });
+
+  final int learnedTrackCount;
+  final int favoriteCount;
+  final int recentCount;
+  final int dislikedCount;
+  final int familiarPercent;
+  final int explorePercent;
+  final String timeSlotLabel;
+  final String currentMoodLabel;
+  final List<({String name, double score, double ratio})> topArtists;
+  final List<({String tag, int percent})> topTagWeights;
+  final List<({String label, double score})> topCategories;
+  final String personaHeadline;
+  final String strategyNote;
+  final int completionRatePercent;
+  final int quickSkipRatePercent;
+  final int activeCooldownCount;
+  final String shortTermTrendLabel;
+}
 
 /// 全平台真实推荐接口 + 享乐多平台融合重排推荐引擎（IO / Android 端）
 class DiscoveryRecommendationService {
@@ -16,6 +58,82 @@ class DiscoveryRecommendationService {
   static final Map<DiscoveryPlatform, String> _cacheProfileSig = {};
   static const Duration _cacheTtl = Duration(minutes: 10);
 
+  /// 每个沉浸模式独立的轮换页码游标：每次切换并切回同一模式时递增，确保拉取全新歌单与偏移段
+  static final Map<VibePlayMode, int> _modeRotationEpoch = {};
+
+  /// 跨模式会话级最近曝光池（LRU，最多保留 180 首），防止模式之间来回切换反复出现相同曲目
+  static final List<String> _sessionExposedKeys = [];
+
+  /// 推进并返回指定沉浸模式的下一次轮换游标
+  static int nextModeRotationPage(VibePlayMode mode) {
+    final next = (_modeRotationEpoch[mode] ?? -1) + 1;
+    _modeRotationEpoch[mode] = next;
+    return next;
+  }
+
+  /// 读取当前模式的轮换游标（不递增）
+  static int currentModeRotationPage(VibePlayMode mode) =>
+      _modeRotationEpoch[mode] ?? 0;
+
+  /// 记录本次会话中已曝光/刚展示过的曲目，跨模式切换时自动降权去重
+  static void recordSessionExposedTracks(
+    Iterable<({String title, String artist})> tracks,
+  ) {
+    for (final t in tracks) {
+      final k = _normTrackKey(t.title, t.artist);
+      if (k == '|') continue;
+      _sessionExposedKeys.remove(k);
+      _sessionExposedKeys.insert(0, k);
+    }
+    if (_sessionExposedKeys.length > 180) {
+      _sessionExposedKeys.removeRange(180, _sessionExposedKeys.length);
+    }
+  }
+
+  /// 重置会话曝光池与模式轮换游标（用于测试隔离或用户主动重置）
+  static void resetSessionExposureForTest() {
+    _modeRotationEpoch.clear();
+    _sessionExposedKeys.clear();
+  }
+
+  /// 确定性可控新鲜度扰动（范围 -4.5 ~ +4.5），保证同级优质曲目随模式轮换自然呈现新鲜排序
+  static double _rotationJitter(String trackKey, int epoch) {
+    int h = 2166136261 ^ (epoch * 16777619);
+    for (int i = 0; i < trackKey.length; i++) {
+      h = ((h ^ trackKey.codeUnitAt(i)) * 16777619) & 0x7fffffff;
+    }
+    return ((h % 901) / 100.0) - 4.5;
+  }
+
+  /// 队列情绪能量阶梯（用于队列平滑过渡重排，避免静谧/伤感突跳高能燃曲）
+  static int _moodEnergyLevel(SongMood mood) {
+    switch (mood) {
+      case SongMood.ethereal:
+        return 0;
+      case SongMood.melancholic:
+        return 1;
+      case SongMood.healing:
+        return 2;
+      case SongMood.romantic:
+        return 3;
+      case SongMood.joyful:
+        return 4;
+      case SongMood.energetic:
+        return 5;
+    }
+  }
+
+  /// 计算相邻两首歌之间的情绪过渡惩罚分（同频/相邻情绪给平滑微奖，大跨度跳变重罚）
+  static double moodTransitionPenalty(SongMood? prevMood, SongMood nextMood) {
+    if (prevMood == null) return 0.0;
+    final diff = (_moodEnergyLevel(prevMood) - _moodEnergyLevel(nextMood)).abs();
+    if (diff == 0) return -1.5;
+    if (diff == 1) return 0.0;
+    if (diff == 2) return 4.5;
+    if (diff == 3) return 10.0;
+    return 18.0;
+  }
+
   /// 拉取指定平台的真实推荐数据包（带 10 分钟缓存；离线或接口受限时优雅融合兜底）
   static Future<PlatformDiscoveryBundle> fetchBundle({
     required DiscoveryPlatform platform,
@@ -24,17 +142,24 @@ class DiscoveryRecommendationService {
     List<SongInfo> favorites = const [],
     bool forceRefresh = false,
   }) async {
+    final pref = settings.discoveryPreference;
     if (Platform.environment.containsKey('FLUTTER_TEST')) {
-      return DiscoveryUiRepository.bundleFor(platform);
+      return _filterDislikedFromBundle(
+        DiscoveryUiRepository.bundleFor(platform),
+        pref,
+      );
     }
-    final taste = Platform.environment.containsKey('FLUTTER_TEST')
-        ? null
-        : _buildGuessTasteProfile(favorites, recentlyPlayed);
-    final profileSig = taste?.signature;
+    final taste = _buildGuessTasteProfile(
+      favorites,
+      recentlyPlayed,
+      preference: pref,
+    );
+    final profileSig =
+        '${taste.signature}|bal:${pref.exploreBalance.toStringAsFixed(2)}|dis:${pref.dislikedSongIds.length}:${pref.dislikedTrackKeys.length}|boost:${pref.artistAffinityBoosts.length}';
     if (!forceRefresh && _cacheProfileSig[platform] == profileSig) {
       final hit = _cache[platform];
       if (hit != null && DateTime.now().difference(hit.fetchedAt) < _cacheTtl) {
-        return hit.bundle;
+        return _filterDislikedFromBundle(hit.bundle, pref);
       }
     }
 
@@ -69,38 +194,136 @@ class DiscoveryRecommendationService {
       live = null;
     }
 
-    final base = live ?? DiscoveryUiRepository.bundleFor(platform);
-    final result = taste == null
-        ? base
-        : await _personalizeGuessYouLikeFeed(
-            bundle: base,
-            platform: platform,
-            settings: settings,
-            taste: taste,
-            recentlyPlayed: recentlyPlayed,
-            favorites: favorites,
-          );
+    final base = _filterDislikedFromBundle(
+      live ?? DiscoveryUiRepository.bundleFor(platform),
+      pref,
+    );
+    final result = await _personalizeGuessYouLikeFeed(
+      bundle: base,
+      platform: platform,
+      settings: settings,
+      taste: taste,
+      recentlyPlayed: recentlyPlayed,
+      favorites: favorites,
+    );
     _cache[platform] = (fetchedAt: DateTime.now(), bundle: result);
-    if (taste != null) _cacheProfileSig[platform] = taste.signature;
+    _cacheProfileSig[platform] = profileSig;
     return result;
+  }
+
+  static PlatformDiscoveryBundle _filterDislikedFromBundle(
+    PlatformDiscoveryBundle bundle,
+    DiscoveryTastePreferenceConfig pref,
+  ) {
+    if (pref.dislikedSongIds.isEmpty && pref.dislikedTrackKeys.isEmpty) {
+      return bundle;
+    }
+    bool ok(DiscoveryTrackPreview t) =>
+        !pref.isTrackDisliked(id: t.id, title: t.title, artist: t.artist);
+    final dailyFiltered = bundle.dailyRecommend.tracks.where(ok).toList();
+    final batchesFiltered = <List<DiscoveryTrackPreview>>[
+      for (final b in bundle.guessYouLike.batches)
+        if (b.any(ok)) b.where(ok).toList(),
+    ];
+    final chartsFiltered = <PlatformChartItem>[
+      for (final c in bundle.charts)
+        PlatformChartItem(
+          id: c.id,
+          platform: c.platform,
+          name: c.name,
+          updateFrequency: c.updateFrequency,
+          playCountLabel: c.playCountLabel,
+          gradientColors: c.gradientColors,
+          topTracks: c.topTracks.where(ok).toList(),
+        ),
+    ];
+    final plFiltered = <CuratedPlaylistCard>[
+      for (final p in bundle.playlists)
+        CuratedPlaylistCard(
+          id: p.id,
+          platform: p.platform,
+          title: p.title,
+          subtitle: p.subtitle,
+          category: p.category,
+          playCountLabel: p.playCountLabel,
+          trackCount: p.trackCount,
+          gradientColors: p.gradientColors,
+          icon: p.icon,
+          tracks: p.tracks.where(ok).toList(),
+        ),
+    ];
+    return PlatformDiscoveryBundle(
+      platform: bundle.platform,
+      guessYouLike: GuessYouLikeFeed(
+        platform: bundle.guessYouLike.platform,
+        radarTitle: bundle.guessYouLike.radarTitle,
+        matchPercent: bundle.guessYouLike.matchPercent,
+        dnaTags: bundle.guessYouLike.dnaTags,
+        batches: batchesFiltered,
+      ),
+      dailyRecommend: DailyRecommendCard(
+        platform: bundle.dailyRecommend.platform,
+        title: bundle.dailyRecommend.title,
+        subtitle: bundle.dailyRecommend.subtitle,
+        trackCount: dailyFiltered.length,
+        moodNote: bundle.dailyRecommend.moodNote,
+        tracks: dailyFiltered,
+      ),
+      charts: chartsFiltered,
+      playlists: plFiltered,
+    );
   }
 
   static List<String> _familiarArtistHints(
     List<SongInfo> favorites,
-    List<SongInfo> recentlyPlayed,
-  ) {
-    final counts = <String, int>{};
+    List<SongInfo> recentlyPlayed, [
+    DiscoveryTastePreferenceConfig? preference,
+  ]) {
+    final scores = <String, double>{};
+    final display = <String, String>{};
+    void addArtist(String raw, double w) {
+      final a = raw.split(RegExp(r'\s*/\s*|、|,|，')).first.trim();
+      if (a.isEmpty || a == '未知歌手' || a.toLowerCase() == 'unknown') return;
+      final k = a.toLowerCase();
+      scores[k] = (scores[k] ?? 0) + w;
+      display[k] = a;
+    }
+
     for (final s in favorites) {
-      final a = s.artist.split(' / ').first.trim();
-      if (a.isNotEmpty) counts[a] = (counts[a] ?? 0) + 3;
+      if (preference != null &&
+          preference.isTrackDisliked(id: s.id, title: s.title, artist: s.artist)) {
+        continue;
+      }
+      addArtist(s.artist, 3.5);
     }
-    for (final s in recentlyPlayed) {
-      final a = s.artist.split(' / ').first.trim();
-      if (a.isNotEmpty) counts[a] = (counts[a] ?? 0) + 2;
+    for (int i = 0; i < recentlyPlayed.length; i++) {
+      final s = recentlyPlayed[i];
+      if (preference != null &&
+          preference.isTrackDisliked(id: s.id, title: s.title, artist: s.artist)) {
+        continue;
+      }
+      final recencyW = (2.4 - (i / (recentlyPlayed.length + 1)) * 1.2).clamp(1.0, 2.4);
+      addArtist(s.artist, recencyW.toDouble());
     }
-    final entries = counts.entries.toList()
+    if (preference != null) {
+      preference.artistAffinityBoosts.forEach((k, v) {
+        if (k.trim().isNotEmpty && v > 0) {
+          scores[k] = (scores[k] ?? 0) + v * 1.8;
+          display[k] ??= k;
+        }
+      });
+      preference.dislikedArtistCounts.forEach((k, count) {
+        if (scores.containsKey(k)) {
+          scores[k] = scores[k]! - count * 4.5;
+        }
+      });
+    }
+    final entries = scores.entries.where((e) => e.value > 0.5).toList()
       ..sort((a, b) => b.value.compareTo(a.value));
-    return entries.take(8).map((e) => e.key).toList(growable: false);
+    return entries
+        .take(10)
+        .map((e) => display[e.key] ?? e.key)
+        .toList(growable: false);
   }
 
   static DiscoveryTrackPreview _previewFromSong(
@@ -261,126 +484,880 @@ class DiscoveryRecommendationService {
     }
   }
 
-  /// 为「享乐沉浸流」按模式拉取精选高质量原版曲目：
+  /// 分类专属质量闸门：按分类特性精准放行 Live 现场或电子混音，但全分类严禁伴奏/铃声/喊麦/语录/低质翻唱片段
+  static final RegExp _strictTrashRegex = RegExp(
+    r'(喊麦|串烧|伴奏|karaoke|卡拉ok|铃声|彩铃|试听版|片段|demo|语录|朗诵|有声书|相声|小品|赵本山版|广告)',
+    caseSensitive: false,
+  );
+
+  static bool _isQualityTrackForCategory(
+    MusicCategoryTile tile,
+    String title,
+    String artist,
+    int durationSec,
+  ) {
+    final t = title.trim();
+    final a = artist.trim();
+    if (t.isEmpty || t.length > 64) return false;
+    if (a.isEmpty || a == '未知歌手' || a.toLowerCase() == 'unknown') return false;
+    if (_strictTrashRegex.hasMatch(t) || _strictTrashRegex.hasMatch(a)) {
+      return false;
+    }
+    if (durationSec > 0 && (durationSec < 90 || durationSec > 560)) {
+      return false;
+    }
+    final allowLive = tile.id == 'genre_rock' || tile.id == 'audio_spatial';
+    final allowElectronicMix =
+        tile.id == 'scene_workout' ||
+        tile.id == 'genre_edm' ||
+        tile.id == 'scene_drive';
+    final allowSleepAmbient =
+        tile.id == 'scene_sleep' || tile.id == 'scene_focus';
+    if (allowElectronicMix || allowSleepAmbient) {
+      return true;
+    }
+    return _isHighQualityTrack(t, a, durationSec, allowLive: allowLive);
+  }
+
+  static List<String> _netEaseOfficialCatsForTile(MusicCategoryTile tile) {
+    switch (tile.id) {
+      case 'mood_healing':
+        return const ['治愈', '清新'];
+      case 'mood_joy':
+        return const ['快乐', '流行'];
+      case 'mood_romantic':
+        return const ['浪漫', '华语'];
+      case 'mood_rain':
+        return const ['伤感', '怀旧'];
+      case 'scene_commute':
+        return const ['流行', '清晨'];
+      case 'scene_focus':
+        return const ['学习', '轻音乐'];
+      case 'scene_workout':
+        return const ['运动', '电子'];
+      case 'scene_sleep':
+        return const ['安静', '轻音乐'];
+      case 'scene_drive':
+        return const ['驾车', '摇滚'];
+      case 'scene_coffee':
+        return const ['下午茶', '爵士'];
+      case 'genre_cpop':
+        return const ['华语', '流行'];
+      case 'genre_rock':
+        return const ['摇滚', '英伦'];
+      case 'genre_rnb':
+        return const ['R&B/Soul', '欧美'];
+      case 'genre_edm':
+        return const ['电子', '舞曲'];
+      case 'genre_folk':
+        return const ['民谣', '古风'];
+      case 'genre_acg':
+        return const ['ACG', '日语'];
+      case 'audio_hires':
+        return const ['经典', '古典'];
+      case 'audio_flac':
+        return const ['经典', '怀旧'];
+      case 'audio_spatial':
+        return const ['影视原声', '古典'];
+      case 'audio_vocal':
+        return const ['爵士', '粤语'];
+      default:
+        return const ['流行'];
+    }
+  }
+
+  /// 对候选 `SongInfo` 列表执行「黑名单永久拦截 + 熟悉/探索偏好平衡重排 + 正负反馈亲和加权 + 同歌手打散」
+  static List<SongInfo> rankSongsByUserPreference({
+    required List<SongInfo> candidates,
+    required PlayerSettings settings,
+    List<SongInfo> recentlyPlayed = const [],
+    List<SongInfo> favorites = const [],
+    double? exploreBalanceOverride,
+    List<String> excludeKeys = const [],
+    int? limit,
+    int maxPerArtist = 3,
+    DateTime? now,
+    int rotationEpoch = 0,
+    bool applySessionExposurePenalty = false,
+  }) {
+    final pref = settings.discoveryPreference;
+    final balance =
+        (exploreBalanceOverride ?? pref.exploreBalance).clamp(0.0, 1.0);
+    final famWeight = 1.0 - balance;
+    final expWeight = balance;
+    final taste = _buildGuessTasteProfile(
+      favorites,
+      recentlyPlayed,
+      preference: pref,
+    );
+
+    final heardTrackKeys = <String>{
+      for (final s in favorites) _normTrackKey(s.title, s.artist),
+      for (final s in recentlyPlayed) _normTrackKey(s.title, s.artist),
+    };
+    final knownArtists = <String>{
+      ...taste.artistWeights.keys,
+      ...pref.artistAffinityBoosts.keys,
+    };
+    final excluded = excludeKeys.toSet();
+    final exposedSet = applySessionExposurePenalty
+        ? _sessionExposedKeys.toSet()
+        : const <String>{};
+    final seen = <String>{};
+    final freshScored = <({SongInfo song, double score, String primaryArtist, int lastPlayedMs, SongMood mood})>[];
+    final cooldownFallback = <({SongInfo song, double score, String primaryArtist, int lastPlayedMs, SongMood mood})>[];
+
+    for (int i = 0; i < candidates.length; i++) {
+      final s = candidates[i];
+      if (pref.isTrackDisliked(id: s.id, title: s.title, artist: s.artist)) {
+        continue;
+      }
+      final key = _normTrackKey(s.title, s.artist);
+      if (excluded.contains(key) || !seen.add(key)) continue;
+
+      final inCooldown = pref.isTrackInCooldown(
+        title: s.title,
+        artist: s.artist,
+        now: now,
+      );
+      final songMood = MoodThemeEngine.analyzeSong(s);
+      final artistParts = DiscoveryTastePreferenceConfig.splitArtistKeys(s.artist);
+      final primary = artistParts.isNotEmpty
+          ? artistParts.first
+          : s.artist.trim().toLowerCase();
+      final isKnownArtist = artistParts.any(knownArtists.contains);
+      final isHeardTrack = heardTrackKeys.contains(key);
+      final tasteScore = taste.scoreForTrack(s.title, s.artist);
+      final feedbackScore = pref.artistFeedbackScore(s.artist);
+      final dynamicWindowScore = pref.dynamicWindowAffinity(
+        artist: s.artist,
+        mood: songMood.name,
+        now: now,
+      );
+      final baseOrderScore = (60 - i).clamp(0, 60) * 0.28;
+      final exposedPenalty = exposedSet.contains(key) ? -36.0 : 0.0;
+      final jitter = rotationEpoch > 0 ? _rotationJitter(key, rotationEpoch) : 0.0;
+
+      final familiarComponent = famWeight *
+          ((isKnownArtist ? 28.0 : 0.0) +
+              tasteScore * 0.55 +
+              (isHeardTrack && !inCooldown ? 8.0 : 0.0));
+      final exploreComponent = expWeight *
+          ((!isKnownArtist ? 24.0 : -10.0) +
+              (!isHeardTrack ? 14.0 : -22.0));
+
+      final entry = (
+        song: s,
+        score: baseOrderScore +
+            familiarComponent +
+            exploreComponent +
+            feedbackScore +
+            dynamicWindowScore +
+            exposedPenalty +
+            jitter,
+        primaryArtist: primary,
+        lastPlayedMs: pref.lastPlayedTimestampMs(title: s.title, artist: s.artist),
+        mood: songMood,
+      );
+      if (inCooldown) {
+        cooldownFallback.add(entry);
+      } else {
+        freshScored.add(entry);
+      }
+    }
+
+    // 优先使用未处于冷却期的歌曲；仅当所有候选全部处于冷却期时按「最早听过」温和兜底，绝不返回空列表
+    final List<({SongInfo song, double score, String primaryArtist, int lastPlayedMs, SongMood mood})> scored;
+    if (freshScored.isNotEmpty) {
+      scored = freshScored;
+    } else {
+      cooldownFallback.sort((a, b) => a.lastPlayedMs.compareTo(b.lastPlayedMs));
+      scored = [
+        for (int k = 0; k < cooldownFallback.length; k++)
+          (
+            song: cooldownFallback[k].song,
+            score: 1000.0 - k * 25.0 + cooldownFallback[k].score * 0.1,
+            primaryArtist: cooldownFallback[k].primaryArtist,
+            lastPlayedMs: cooldownFallback[k].lastPlayedMs,
+            mood: cooldownFallback[k].mood,
+          ),
+      ];
+    }
+    if (scored.isEmpty) return const <SongInfo>[];
+
+    final targetLimit = limit ?? scored.length;
+    final out = <SongInfo>[];
+    final artistCounts = <String, int>{};
+    final remaining = List<({SongInfo song, double score, String primaryArtist, int lastPlayedMs, SongMood mood})>.from(scored);
+    String lastArtist = '';
+    SongMood? lastMood;
+
+    while (out.length < targetLimit && remaining.isNotEmpty) {
+      int bestIdx = 0;
+      double bestVal = double.negativeInfinity;
+      final scan = remaining.length < 120 ? remaining.length : 120;
+      for (int j = 0; j < scan; j++) {
+        final item = remaining[j];
+        final used = artistCounts[item.primaryArtist] ?? 0;
+        double penalty = used * 11.5;
+        if (used >= maxPerArtist) penalty += 35.0;
+        if (item.primaryArtist.isNotEmpty && item.primaryArtist == lastArtist) {
+          penalty += 18.0;
+        }
+        penalty += moodTransitionPenalty(lastMood, item.mood);
+        final val = item.score - penalty;
+        if (val > bestVal) {
+          bestVal = val;
+          bestIdx = j;
+        }
+      }
+      final picked = remaining.removeAt(bestIdx);
+      lastArtist = picked.primaryArtist;
+      lastMood = picked.mood;
+      artistCounts[picked.primaryArtist] =
+          (artistCounts[picked.primaryArtist] ?? 0) + 1;
+      out.add(picked.song);
+    }
+    return out;
+  }
+
+  /// 智能推荐最懂用户的多维分类磁贴（融合时段场景 + 当前歌曲情绪 + 历史分类记忆 + 听歌口味标签）
+  static List<({
+    MusicCategoryGroup group,
+    MusicCategoryTile tile,
+    int matchPercent,
+    String badge,
+  })> recommendSmartCategories({
+    required PlayerSettings settings,
+    List<SongInfo> recentlyPlayed = const [],
+    List<SongInfo> favorites = const [],
+    SongInfo? currentSong,
+    DateTime? now,
+    int limit = 4,
+  }) {
+    final pref = settings.discoveryPreference;
+    final taste = _buildGuessTasteProfile(
+      favorites,
+      recentlyPlayed,
+      preference: pref,
+    );
+    final clock = (now ?? DateTime.now()).toLocal();
+    final hour = clock.hour;
+
+    // 1. 时段场景契合表
+    final timeBonus = <String, ({double bonus, String badge})>{};
+    if (hour >= 6 && hour < 10) {
+      timeBonus['scene_commute'] = (bonus: 18.0, badge: '早安通勤');
+      timeBonus['mood_joy'] = (bonus: 15.0, badge: '清晨元气');
+    } else if (hour >= 10 && hour < 14) {
+      timeBonus['scene_focus'] = (bonus: 17.0, badge: '专注时刻');
+      timeBonus['genre_cpop'] = (bonus: 13.0, badge: '日间常伴');
+    } else if (hour >= 14 && hour < 18) {
+      timeBonus['scene_coffee'] = (bonus: 18.0, badge: '午后慵懒');
+      timeBonus['mood_healing'] = (bonus: 15.0, badge: '午后治愈');
+    } else if (hour >= 18 && hour < 22) {
+      timeBonus['scene_drive'] = (bonus: 16.0, badge: '晚风归途');
+      timeBonus['scene_workout'] = (bonus: 15.0, badge: '燃脂时刻');
+      timeBonus['mood_romantic'] = (bonus: 14.0, badge: '夜幕微醺');
+    } else {
+      timeBonus['scene_sleep'] = (bonus: 22.0, badge: '深夜助眠');
+      timeBonus['mood_rain'] = (bonus: 18.0, badge: '静夜同频');
+    }
+
+    // 2. 当前播放曲目实时情绪联动
+    final activeSong =
+        currentSong ?? (recentlyPlayed.isNotEmpty ? recentlyPlayed.first : null);
+    final mood = MoodThemeEngine.analyzeSong(activeSong);
+    final moodTileMap = <SongMood, String>{
+      SongMood.healing: 'mood_healing',
+      SongMood.joyful: 'mood_joy',
+      SongMood.romantic: 'mood_romantic',
+      SongMood.melancholic: 'mood_rain',
+      SongMood.energetic: 'scene_workout',
+      SongMood.ethereal: 'scene_focus',
+    };
+    final activeMoodTileId = activeSong != null ? moodTileMap[mood] : null;
+
+    // 3. 口味标签 -> 分类映射加分
+    const tagToTile = <String, List<String>>{
+      '治愈': ['mood_healing', 'scene_coffee'],
+      '伤感': ['mood_rain'],
+      '深夜': ['scene_sleep', 'mood_rain'],
+      '甜歌情歌': ['mood_romantic', 'genre_cpop'],
+      '流行': ['genre_cpop', 'scene_commute'],
+      '华语经典': ['genre_cpop', 'audio_flac'],
+      '摇滚': ['genre_rock', 'scene_drive'],
+      'R&B': ['genre_rnb', 'scene_coffee'],
+      '电音': ['genre_edm', 'scene_workout'],
+      '古风国风': ['genre_folk'],
+      '民谣': ['genre_folk', 'mood_healing'],
+      '日系ACG': ['genre_acg'],
+      '轻音乐': ['scene_focus', 'scene_sleep'],
+      '纯音乐': ['scene_focus', 'scene_sleep'],
+      '爵士蓝调': ['scene_coffee', 'audio_vocal'],
+    };
+    final tasteTileBoost = <String, double>{};
+    taste.tagWeights.forEach((tag, w) {
+      final targets = tagToTile[tag];
+      if (targets != null) {
+        for (final tid in targets) {
+          tasteTileBoost[tid] = (tasteTileBoost[tid] ?? 0.0) + w * 2.2;
+        }
+      }
+    });
+    if (settings.audio.defaultQuality == AudioQuality.hiRes) {
+      tasteTileBoost['audio_hires'] = (tasteTileBoost['audio_hires'] ?? 0.0) + 12.0;
+    } else if (settings.audio.defaultQuality == AudioQuality.sq) {
+      tasteTileBoost['audio_flac'] = (tasteTileBoost['audio_flac'] ?? 0.0) + 10.0;
+    }
+
+    final ranked = <({
+      MusicCategoryGroup group,
+      MusicCategoryTile tile,
+      double rawScore,
+      String badge,
+    })>[];
+
+    for (final group in DiscoveryUiRepository.categoryGroups) {
+      for (final tile in group.tiles) {
+        final historyScore = (pref.categoryAffinityScores[tile.id] ?? 0.0) * 4.0;
+        final tBonus = timeBonus[tile.id]?.bonus ?? 0.0;
+        final mBonus = (activeMoodTileId == tile.id) ? 16.0 : 0.0;
+        final tagBonus = (tasteTileBoost[tile.id] ?? 0.0).clamp(0.0, 24.0);
+        final total = 60.0 + historyScore + tBonus + mBonus + tagBonus;
+
+        String badge = '懂你精选';
+        if (historyScore >= 10.0 && historyScore >= tBonus) {
+          badge = '常听偏爱';
+        } else if (mBonus > 0 && mBonus >= tBonus) {
+          badge = '情绪同频';
+        } else if (timeBonus.containsKey(tile.id)) {
+          badge = timeBonus[tile.id]!.badge;
+        } else if (tagBonus >= 8.0) {
+          badge = '口味契合';
+        }
+        ranked.add((group: group, tile: tile, rawScore: total, badge: badge));
+      }
+    }
+
+    ranked.sort((a, b) => b.rawScore.compareTo(a.rawScore));
+    return ranked.take(limit).map((e) {
+      final pct = (86 + ((e.rawScore - 60.0) * 0.32).round()).clamp(86, 99);
+      return (
+        group: e.group,
+        tile: e.tile,
+        matchPercent: pct,
+        badge: e.badge,
+      );
+    }).toList(growable: false);
+  }
+
+  /// 生成个人音乐画像摘要信息（供侧滑栏懂你雷达面板实时展示）
+  static ({
+    int learnedTrackCount,
+    List<String> topTags,
+    int dislikedCount,
+    String personaHeadline,
+  }) buildUserTasteSummary({
+    required PlayerSettings settings,
+    List<SongInfo> recentlyPlayed = const [],
+    List<SongInfo> favorites = const [],
+  }) {
+    final pref = settings.discoveryPreference;
+    final taste = _buildGuessTasteProfile(
+      favorites,
+      recentlyPlayed,
+      preference: pref,
+    );
+    final dislikedCount = pref.dislikedTrackCount;
+    final famPct = ((1.0 - pref.exploreBalance) * 100).round();
+    final String tendency = famPct >= 65
+        ? '熟悉舒适优先'
+        : (famPct <= 35 ? '先锋探索新声' : '熟悉与新声均衡');
+    final headline = taste.heardCount == 0
+        ? '智能冷启动中 · $tendency'
+        : '已懂你 ${taste.heardCount} 首听歌轨迹 · $tendency';
+    return (
+      learnedTrackCount: taste.heardCount,
+      topTags: taste.dnaTags.take(4).toList(growable: false),
+      dislikedCount: dislikedCount,
+      personaHeadline: headline,
+    );
+  }
+
+  /// 生成完整、真实可验证的当前用户听歌算法分析结果
+  static UserListeningAlgorithmReport analyzeUserListeningAlgorithm({
+    required PlayerSettings settings,
+    List<SongInfo> recentlyPlayed = const [],
+    List<SongInfo> favorites = const [],
+    SongInfo? currentSong,
+    DateTime? now,
+  }) {
+    final pref = settings.discoveryPreference;
+    final taste = _buildGuessTasteProfile(
+      favorites,
+      recentlyPlayed,
+      preference: pref,
+    );
+    final clock = (now ?? DateTime.now()).toLocal();
+    final hour = clock.hour;
+    final String timeSlotLabel;
+    if (hour >= 6 && hour < 10) {
+      timeSlotLabel = '早安通勤 (06-10h)';
+    } else if (hour >= 10 && hour < 14) {
+      timeSlotLabel = '日间专注 (10-14h)';
+    } else if (hour >= 14 && hour < 18) {
+      timeSlotLabel = '午后治愈 (14-18h)';
+    } else if (hour >= 18 && hour < 22) {
+      timeSlotLabel = '晚风律动 (18-22h)';
+    } else {
+      timeSlotLabel = '深夜静谧 (22-06h)';
+    }
+
+    final activeSong =
+        currentSong ?? (recentlyPlayed.isNotEmpty ? recentlyPlayed.first : null);
+    final currentMoodLabel = activeSong != null
+        ? MoodThemeEngine.analyzeSong(activeSong).label
+        : '待捕捉';
+
+    final famPct = ((1.0 - pref.exploreBalance) * 100).round().clamp(0, 100);
+    final expPct = 100 - famPct;
+
+    // 真实歌手亲和权重 Top 4（收藏×4.0 + 近期线性衰减1.0~2.5 + 完播加权 - 屏蔽降权）
+    final artistDisplayByLower = <String, String>{};
+    for (final s in [...favorites, ...recentlyPlayed]) {
+      for (final raw in s.artist.split(
+        RegExp(r'\s*/\s*|、|,|，|&|\s+feat\.?\s+', caseSensitive: false),
+      )) {
+        final clean = raw.trim();
+        if (clean.isNotEmpty) {
+          artistDisplayByLower.putIfAbsent(clean.toLowerCase(), () => clean);
+        }
+      }
+    }
+    final sortedArtists = taste.artistWeights.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    final maxArtistW = sortedArtists.isNotEmpty ? sortedArtists.first.value : 1.0;
+    final topArtists = sortedArtists
+        .take(4)
+        .map(
+          (e) => (
+            name: artistDisplayByLower[e.key] ?? e.key,
+            score: e.value,
+            ratio: (e.value / (maxArtistW <= 0 ? 1.0 : maxArtistW)).clamp(0.08, 1.0),
+          ),
+        )
+        .toList(growable: false);
+
+    // 真实风格标签权重分布（归一化至 100%）
+    final sortedTags = taste.tagWeights.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    final top4Tags = sortedTags.take(4).toList(growable: false);
+    final tagSum = top4Tags.fold<double>(0.0, (acc, e) => acc + e.value);
+    final topTagWeights = <({String tag, int percent})>[];
+    if (tagSum > 0) {
+      for (final e in top4Tags) {
+        topTagWeights.add((
+          tag: e.key,
+          percent: ((e.value / tagSum) * 100).round().clamp(1, 100),
+        ));
+      }
+    }
+
+    // 真实历史分类互动权重 Top 3
+    final tileLabelById = <String, String>{};
+    for (final g in DiscoveryUiRepository.categoryGroups) {
+      for (final t in g.tiles) {
+        tileLabelById[t.id] = t.label;
+      }
+    }
+    final sortedCats = pref.categoryAffinityScores.entries
+        .where((e) => e.value > 0.1 && tileLabelById.containsKey(e.key))
+        .toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    final topCategories = sortedCats
+        .take(3)
+        .map((e) => (label: tileLabelById[e.key]!, score: e.value))
+        .toList(growable: false);
+
+    final summary = buildUserTasteSummary(
+      settings: settings,
+      recentlyPlayed: recentlyPlayed,
+      favorites: favorites,
+    );
+    final String strategyNote = taste.heardCount == 0
+        ? '当前无历史听歌样本，按「$timeSlotLabel」场景与高质量官方原版榜单冷启动，听满 1 首即自动建模。'
+        : '综合 ${favorites.length} 首收藏（×4.0）、${recentlyPlayed.length} 首近期播放（衰减加权）与 ${pref.dislikedTrackCount} 首黑名单，按熟悉 $famPct% / 探索 $expPct% 实时重排。';
+
+    return UserListeningAlgorithmReport(
+      learnedTrackCount: taste.heardCount,
+      favoriteCount: favorites.length,
+      recentCount: recentlyPlayed.length,
+      dislikedCount: pref.dislikedTrackCount,
+      familiarPercent: famPct,
+      explorePercent: expPct,
+      timeSlotLabel: timeSlotLabel,
+      currentMoodLabel: currentMoodLabel,
+      topArtists: topArtists,
+      topTagWeights: topTagWeights,
+      topCategories: topCategories,
+      personaHeadline: summary.personaHeadline,
+      strategyNote: strategyNote,
+      completionRatePercent: pref.completionRatePercent,
+      quickSkipRatePercent: pref.quickSkipRatePercent,
+      activeCooldownCount: pref.activeCooldownCount(now: now),
+      shortTermTrendLabel: pref.shortTermDriftSummary(now: now),
+    );
+  }
   /// - 全面改用 QQ/网易云官方榜单 + 网易云高播分类精品歌单，彻底摒弃低质关键词盲搜；
   /// - 全链路经 `_isHighQualityTrack` 质量闸门过滤 DJ/翻唱/伴奏/铃声，并按歌手打散保证耐听度。
+  /// 为「享乐沉浸流」按模式拉取精选高质量原版曲目：
+  /// - 深度融合用户偏好滑条 (`exploreBalance`)、当前播放情绪同频、收藏/常听/完播正向亲和度与左滑丢弃永久黑名单；
+  /// - 全链路经 `_isHighQualityTrack` 质量闸门过滤 DJ/翻唱/伴奏/铃声，并按歌手智能打散保证耐听度。
   static Future<List<VibeFlowTrackItem>> fetchImmersionFeed({
     required VibePlayMode mode,
     required PlayerSettings settings,
     List<SongInfo> recentlyPlayed = const [],
     List<SongInfo> favorites = const [],
+    SongInfo? currentSong,
+    double? exploreBalanceOverride,
     int page = 0,
     int pageSize = 40,
     List<String> excludeKeys = const [],
+    int? rotationEpoch,
+    DateTime? now,
   }) async {
+    final pref = settings.discoveryPreference;
+    final effectiveBalance =
+        (exploreBalanceOverride ?? pref.exploreBalance).clamp(0.0, 1.0);
+    final famPct = ((1.0 - effectiveBalance) * 100).round();
+    final expPct = 100 - famPct;
+    final excludedSet = excludeKeys.toSet();
+    final effectiveRotation = rotationEpoch ?? currentModeRotationPage(mode);
+    final effectivePage = page + effectiveRotation;
+
+    List<VibeFlowTrackItem> filterMockPool(List<VibeFlowTrackItem> pool) {
+      final fresh = <VibeFlowTrackItem>[];
+      final cooled = <VibeFlowTrackItem>[];
+      for (final t in pool) {
+        if (pref.isTrackDisliked(id: t.id, title: t.title, artist: t.artist)) {
+          continue;
+        }
+        if (excludedSet.contains(_normTrackKey(t.title, t.artist))) {
+          continue;
+        }
+        if (pref.isTrackInCooldown(title: t.title, artist: t.artist, now: now)) {
+          cooled.add(t);
+        } else {
+          fresh.add(t);
+        }
+      }
+      final base = fresh.isNotEmpty ? fresh : cooled;
+      if (effectiveRotation > 0 && base.length > 1) {
+        final shift = effectiveRotation % base.length;
+        return [...base.skip(shift), ...base.take(shift)];
+      }
+      return base;
+    }
+
     final mockPool = DiscoveryUiRepository.vibeFlowTracks;
     if (Platform.environment.containsKey('FLUTTER_TEST')) {
-      return mockPool;
+      return filterMockPool(mockPool);
     }
     try {
+      final taste = _buildGuessTasteProfile(
+        favorites,
+        recentlyPlayed,
+        preference: pref,
+      );
+      final familiarArtists = _familiarArtistHints(favorites, recentlyPlayed, pref);
       final futures = <Future<List<DiscoveryTrackPreview>>>[];
+
+      void addFamiliarArtistSearches(int count) {
+        if (familiarArtists.isEmpty || count <= 0) return;
+        final pickedArtists = familiarArtists
+            .skip((effectivePage * count) % familiarArtists.length)
+            .take(count)
+            .toList();
+        for (final artist in pickedArtists) {
+          futures.add(() async {
+            try {
+              final songs = await CustomAudioSourceService.searchOnlineSongs(
+                keyword: artist,
+                platformCode: 'tx',
+                defaultQuality: settings.audio.defaultQuality,
+              );
+              return [
+                for (final s in songs)
+                  if (_isHighQualityTrack(s.title, s.artist, s.duration.inSeconds) &&
+                      s.artist.toLowerCase().contains(artist.toLowerCase()) &&
+                      !pref.isTrackDisliked(id: s.id, title: s.title, artist: s.artist))
+                    _previewFromSong(s, reasonTag: '熟悉挚爱 · $artist 代表作'),
+              ];
+            } catch (_) {
+              return const <DiscoveryTrackPreview>[];
+            }
+          }());
+        }
+      }
+
+      // 差异化动态轮换分类池：不同模式与每次切回使用不同分类组合，彻底消除模式间与来回切换的重复感
+      const familiarCats = ['怀旧', '华语', '粤语', '经典'];
+      const exploreCats = ['民谣', '欧美', '独立', 'R&B/Soul', '摇滚', '电子'];
+      const audiophileCats = ['爵士', '古典', '轻音乐', '影视原声'];
+      const deepNightCats = ['安静', '治愈', '夜晚', '轻音乐', '古典'];
 
       switch (mode) {
         case VibePlayMode.familiar:
-          // 用户常听歌手原版代表作 + QQ热歌/港台经典 + 网易云怀旧高播歌单
-          final artists = _familiarArtistHints(favorites, recentlyPlayed)
-              .skip((page * 2) % 6)
-              .take(2)
-              .toList();
-          for (final artist in artists) {
-            futures.add(() async {
-              try {
-                final songs = await CustomAudioSourceService.searchOnlineSongs(
-                  keyword: artist,
-                  platformCode: 'tx',
-                  defaultQuality: settings.audio.defaultQuality,
-                );
-                return [
-                  for (final s in songs)
-                    if (_isHighQualityTrack(s.title, s.artist, s.duration.inSeconds) &&
-                        s.artist.toLowerCase().contains(artist.toLowerCase()))
-                      _previewFromSong(s, reasonTag: '熟悉旋律 · $artist 代表作'),
-                ];
-              } catch (_) {
-                return const <DiscoveryTrackPreview>[];
-              }
-            }());
+          addFamiliarArtistSearches(effectiveBalance <= 0.35 ? 3 : 2);
+          final famCatA = familiarCats[effectivePage % familiarCats.length];
+          final famCatB = familiarCats[(effectivePage + 1) % familiarCats.length];
+          futures.add(_fetchNetEaseCategoryHotTracks(famCatA, playlistCount: 2, perPlaylist: 22, page: effectivePage, reasonLabel: '熟悉旋律 · $famCatA精选'));
+          futures.add(_fetchNetEaseCategoryHotTracks(famCatB, playlistCount: 2, perPlaylist: 20, page: effectivePage + 1, reasonLabel: '熟悉旋律 · $famCatB耐听'));
+          if (effectivePage % 2 == 0) {
+            futures.add(_fetchQqToplist(26, limit: 35));
+          } else {
+            futures.add(_fetchQqToplist(6, limit: 35));
           }
-          futures.add(_fetchQqToplist(26, limit: 40)); // QQ热歌榜
-          futures.add(_fetchQqToplist(6, limit: 30)); // QQ港台榜
-          futures.add(_fetchNetEaseCategoryHotTracks('怀旧', playlistCount: 2, perPlaylist: 20, page: page, reasonLabel: '熟悉旋律 · 经典怀旧'));
           break;
 
         case VibePlayMode.explore:
-          // 网易云原创榜 + QQ原创榜 + 网易云民谣/欧美高播独立歌单
-          futures.add(_fetchNetEasePlaylistTracks('2884035', limit: 40)); // 网易云原创榜
-          futures.add(_fetchQqToplist(52, limit: 35)); // QQ原创榜
-          futures.add(_fetchNetEaseCategoryHotTracks('民谣', playlistCount: 2, perPlaylist: 18, page: page, reasonLabel: '探索发现 · 宝藏独立'));
-          futures.add(_fetchNetEaseCategoryHotTracks('欧美', playlistCount: 1, perPlaylist: 18, page: page, reasonLabel: '探索发现 · 国际新声'));
+          final expCatA = exploreCats[effectivePage % exploreCats.length];
+          final expCatB = exploreCats[(effectivePage + 2) % exploreCats.length];
+          futures.add(_fetchNetEaseCategoryHotTracks(expCatA, playlistCount: 2, perPlaylist: 22, page: effectivePage, reasonLabel: '探索发现 · $expCatA宝藏'));
+          futures.add(_fetchNetEaseCategoryHotTracks(expCatB, playlistCount: 2, perPlaylist: 20, page: effectivePage + 1, reasonLabel: '探索发现 · $expCatB新声'));
+          if (effectivePage % 2 == 0) {
+            futures.add(_fetchNetEasePlaylistTracks('2884035', limit: 35));
+          } else {
+            futures.add(_fetchQqToplist(52, limit: 35));
+          }
           break;
 
         case VibePlayMode.resonance:
-          // QQ内地榜 + 网易云民谣榜 + 网易云治愈/安静高播走心歌单
-          futures.add(_fetchQqToplist(5, limit: 35)); // QQ内地榜
-          futures.add(_fetchNetEasePlaylistTracks('5059661515', limit: 35)); // 网易云民谣榜
-          futures.add(_fetchNetEaseCategoryHotTracks('治愈', playlistCount: 2, perPlaylist: 20, page: page, reasonLabel: '情绪共鸣 · 走心治愈'));
-          futures.add(_fetchNetEaseCategoryHotTracks('安静', playlistCount: 1, perPlaylist: 18, page: page, reasonLabel: '情绪共鸣 · 温柔陪伴'));
+          // 实时分析当前播放/最近一首歌的情绪，动态拉取真正同频的歌单与榜单
+          final refSong = currentSong ??
+              (recentlyPlayed.isNotEmpty ? recentlyPlayed.first : null);
+          final liveMood = MoodThemeEngine.analyzeSong(refSong);
+          switch (liveMood) {
+            case SongMood.melancholic:
+              futures.add(_fetchNetEaseCategoryHotTracks('伤感', playlistCount: 2, perPlaylist: 20, page: effectivePage, reasonLabel: '情绪同频 · 静谧雨夜'));
+              futures.add(_fetchNetEaseCategoryHotTracks('安静', playlistCount: 1, perPlaylist: 18, page: effectivePage + 1, reasonLabel: '情绪同频 · 深邃抒情'));
+              futures.add(_fetchQqToplist(5, limit: 45));
+              break;
+            case SongMood.joyful:
+              futures.add(_fetchNetEaseCategoryHotTracks('快乐', playlistCount: 2, perPlaylist: 20, page: effectivePage, reasonLabel: '情绪同频 · 元气暖阳'));
+              futures.add(_fetchQqToplist(4, limit: 45));
+              futures.add(_fetchQqToplist(26, limit: 40));
+              break;
+            case SongMood.romantic:
+              futures.add(_fetchNetEaseCategoryHotTracks('浪漫', playlistCount: 2, perPlaylist: 20, page: effectivePage, reasonLabel: '情绪同频 · 心动微甜'));
+              futures.add(_fetchQqToplist(5, limit: 45));
+              futures.add(_fetchQqToplist(6, limit: 40));
+              break;
+            case SongMood.energetic:
+              futures.add(_fetchNetEaseCategoryHotTracks('电子', playlistCount: 2, perPlaylist: 18, page: effectivePage, reasonLabel: '情绪同频 · 极光律动'));
+              futures.add(_fetchQqToplist(62, limit: 45));
+              futures.add(_fetchNetEasePlaylistTracks('19723756', limit: 45));
+              break;
+            case SongMood.ethereal:
+              futures.add(_fetchNetEaseCategoryHotTracks('轻音乐', playlistCount: 2, perPlaylist: 20, page: effectivePage, reasonLabel: '情绪同频 · 空灵澄澈'));
+              futures.add(_fetchNetEasePlaylistTracks('71384707', limit: 45));
+              break;
+            case SongMood.healing:
+              futures.add(_fetchQqToplist(5, limit: 45));
+              futures.add(_fetchNetEasePlaylistTracks('5059661515', limit: 45));
+              futures.add(_fetchNetEaseCategoryHotTracks('治愈', playlistCount: 2, perPlaylist: 20, page: effectivePage, reasonLabel: '情绪同频 · 治愈晴空'));
+              futures.add(_fetchNetEaseCategoryHotTracks('清新', playlistCount: 1, perPlaylist: 18, page: effectivePage + 1, reasonLabel: '情绪同频 · 轻盈放松'));
+              break;
+          }
           break;
 
         case VibePlayMode.trending:
-          // QQ热歌/飙升/新歌 + 网易云飙升/热歌官方双平台热榜
-          futures.add(_fetchQqToplist(62, limit: 30)); // QQ飙升榜
-          futures.add(_fetchQqToplist(26, limit: 30)); // QQ热歌榜
-          futures.add(_fetchNetEasePlaylistTracks('19723756', limit: 35)); // 网易云飙升榜
-          futures.add(_fetchNetEasePlaylistTracks('3778678', limit: 35)); // 网易云热歌榜
+          // QQ热歌/飙升/新歌 + 网易云飙升/热歌官方双平台热榜；翻页时轮换热门分类歌单保证源源不断产出新歌
+          const trendingCats = ['流行', '华语', '欧美', '粤语', '说唱', '摇滚'];
+          final trendCat = trendingCats[effectivePage % trendingCats.length];
+          futures.add(_fetchNetEaseCategoryHotTracks(trendCat, playlistCount: 2, perPlaylist: 22, page: effectivePage, reasonLabel: '热门流行 · $trendCat热单'));
+          futures.add(_fetchQqToplist(62, limit: 60)); // QQ飙升榜
+          futures.add(_fetchQqToplist(26, limit: 60)); // QQ热歌榜
+          futures.add(_fetchNetEasePlaylistTracks('19723756', limit: 60)); // 网易云飙升榜
+          futures.add(_fetchNetEasePlaylistTracks('3778678', limit: 60)); // 网易云热歌榜
           break;
 
         case VibePlayMode.audiophile:
-          // QQ港台/内地精品人声 + 网易云古典榜 + 网易云爵士/古典高播发烧歌单
-          futures.add(_fetchQqToplist(6, limit: 30)); // QQ港台榜
-          futures.add(_fetchQqToplist(5, limit: 30)); // QQ内地榜
-          futures.add(_fetchNetEasePlaylistTracks('71384707', limit: 30)); // 网易云古典榜
-          futures.add(_fetchNetEaseCategoryHotTracks('爵士', playlistCount: 2, perPlaylist: 18, page: page, reasonLabel: '发烧无损 · HiFi 爵士人声'));
+          final hifiCat = audiophileCats[effectivePage % audiophileCats.length];
+          futures.add(_fetchNetEaseCategoryHotTracks(hifiCat, playlistCount: 2, perPlaylist: 22, page: effectivePage, reasonLabel: '发烧无损 · $hifiCat发烧'));
+          futures.add(_fetchNetEasePlaylistTracks('71384707', limit: 30));
+          futures.add(_fetchQqToplist(effectivePage % 2 == 0 ? 6 : 5, limit: 30));
           break;
 
         case VibePlayMode.deepNight:
-          // 网易云安静/古典高播助眠歌单 + 网易云古典榜 + 治愈舒缓歌单
-          futures.add(_fetchNetEaseCategoryHotTracks('安静', playlistCount: 2, perPlaylist: 20, page: page, reasonLabel: '深夜静谧 · 枕边舒缓'));
-          futures.add(_fetchNetEaseCategoryHotTracks('古典', playlistCount: 2, perPlaylist: 18, page: page, reasonLabel: '深夜静谧 · 古典助眠'));
-          futures.add(_fetchNetEasePlaylistTracks('71384707', limit: 30)); // 网易云古典榜
+          final nightCatA = deepNightCats[effectivePage % deepNightCats.length];
+          final nightCatB = deepNightCats[(effectivePage + 1) % deepNightCats.length];
+          futures.add(_fetchNetEaseCategoryHotTracks(nightCatA, playlistCount: 2, perPlaylist: 20, page: effectivePage, reasonLabel: '深夜静谧 · $nightCatA助眠'));
+          futures.add(_fetchNetEaseCategoryHotTracks(nightCatB, playlistCount: 2, perPlaylist: 18, page: effectivePage + 1, reasonLabel: '深夜静谧 · $nightCatB舒缓'));
           break;
       }
 
+      // 熟悉/探索偏好滑条跨模式动态混流
+      if (mode != VibePlayMode.familiar && effectiveBalance <= 0.45) {
+        addFamiliarArtistSearches(effectiveBalance <= 0.22 ? 2 : 1);
+      } else if (mode != VibePlayMode.explore && effectiveBalance >= 0.65) {
+        futures.add(
+          _fetchNetEasePlaylistTracks(
+            '2884035',
+            limit: 25,
+          ),
+        );
+      }
+
       final results = await Future.wait(futures);
-      final excluded = excludeKeys.toSet();
       final seen = <String>{};
       final rawCandidates = <DiscoveryTrackPreview>[];
 
-      // 轮询交错合并多路官方来源，避免单一榜单霸屏
+      // 轮询交错合并多路官方来源，并 100% 剔除黑名单歌曲
       int maxLen = 0;
       for (final l in results) {
         if (l.length > maxLen) maxLen = l.length;
       }
-      final startOffset = page == 0 ? 0 : (page * 10) % (maxLen > 0 ? maxLen : 1);
+      final startOffset = effectivePage == 0 ? 0 : (effectivePage * 11) % (maxLen > 0 ? maxLen : 1);
+      final cooldownPool = <DiscoveryTrackPreview>[];
       for (int idx = 0; idx < maxLen; idx++) {
         final pos = (startOffset + idx) % maxLen;
         for (final list in results) {
           if (pos >= list.length) continue;
           final t = list[pos];
+          if (pref.isTrackDisliked(id: t.id, title: t.title, artist: t.artist)) {
+            continue;
+          }
           if (!_isHighQualityTrack(t.title, t.artist, t.durationSeconds)) continue;
           final key = _normTrackKey(t.title, t.artist);
-          if (excluded.contains(key) || !seen.add(key)) continue;
+          if (excludedSet.contains(key) || !seen.add(key)) continue;
+          if (pref.isTrackInCooldown(title: t.title, artist: t.artist, now: now)) {
+            cooldownPool.add(t);
+            continue;
+          }
           rawCandidates.add(t);
         }
       }
+      // 仅当冷却过滤后曲目严重不足（< 8 首）时，按最早听过顺序温和兜底补位
+      if (rawCandidates.length < 8 && cooldownPool.isNotEmpty) {
+        cooldownPool.sort(
+          (a, b) => pref
+              .lastPlayedTimestampMs(title: a.title, artist: a.artist)
+              .compareTo(
+                pref.lastPlayedTimestampMs(title: b.title, artist: b.artist),
+              ),
+        );
+        rawCandidates.addAll(cooldownPool.take(12 - rawCandidates.length));
+      }
 
-      final limit = pageSize.clamp(10, 80);
-      final candidates = _diversifyByArtist(rawCandidates, limit: limit, maxPerArtist: 2);
+      // 按熟悉/探索平衡滑杆 + 用户正负反馈亲和画像对候选曲目重排并打散歌手
+      final limit = pageSize.clamp(10, 120);
+      final heardTrackKeys = <String>{
+        for (final s in favorites) _normTrackKey(s.title, s.artist),
+        for (final s in recentlyPlayed) _normTrackKey(s.title, s.artist),
+      };
+      final knownArtists = <String>{
+        ...taste.artistWeights.keys,
+        ...pref.artistAffinityBoosts.keys,
+      };
+      final effectiveModeBalance = mode == VibePlayMode.familiar
+          ? (effectiveBalance * 0.55)
+          : (mode == VibePlayMode.explore
+              ? (0.45 + effectiveBalance * 0.55)
+              : effectiveBalance);
+      final famW = 1.0 - effectiveModeBalance;
+      final expW = effectiveModeBalance;
+
+      final exposedSet = _sessionExposedKeys.toSet();
+      final scoredPreviews = <({
+        DiscoveryTrackPreview preview,
+        double score,
+        String primaryArtist,
+        bool isFamiliarHit,
+        SongMood mood,
+      })>[];
+      for (int i = 0; i < rawCandidates.length; i++) {
+        final t = rawCandidates[i];
+        final key = _normTrackKey(t.title, t.artist);
+        final trackMood = MoodThemeEngine.analyzeSong(
+          t.toSongInfo(settings.audio.defaultQuality),
+        );
+        final artistParts = DiscoveryTastePreferenceConfig.splitArtistKeys(t.artist);
+        final primary = artistParts.isNotEmpty
+            ? artistParts.first
+            : t.artist.trim().toLowerCase();
+        final isKnownArtist = artistParts.any(knownArtists.contains);
+        final isHeard = heardTrackKeys.contains(key);
+        final tasteSc = taste.scoreForTrack(t.title, t.artist);
+        final fbSc = pref.artistFeedbackScore(t.artist);
+        final dynSc = pref.dynamicWindowAffinity(
+          artist: t.artist,
+          mood: trackMood.name,
+          now: now,
+        );
+        final baseSc = (70 - i).clamp(0, 70) * 0.25;
+        final exposedPenalty = exposedSet.contains(key) ? -34.0 : 0.0;
+        final jitter = _rotationJitter(key, effectiveRotation * 7 + mode.index);
+        final famSc = famW *
+            ((isKnownArtist ? 26.0 : 0.0) +
+                tasteSc * 0.55 +
+                (isHeard ? 4.0 : 0.0));
+        final expSc = expW *
+            ((!isKnownArtist ? 22.0 : -9.0) +
+                (!isHeard ? 13.0 : -20.0));
+        scoredPreviews.add((
+          preview: t,
+          score: baseSc + famSc + expSc + fbSc + dynSc + exposedPenalty + jitter,
+          primaryArtist: primary,
+          isFamiliarHit: isKnownArtist,
+          mood: trackMood,
+        ));
+      }
+
+      final candidates = <({DiscoveryTrackPreview preview, bool isFamiliarHit})>[];
+      final artistCounts = <String, int>{};
+      final rem = List.of(scoredPreviews);
+      String lastArtist = '';
+      SongMood? lastMood;
+      while (candidates.length < limit && rem.isNotEmpty) {
+        int bestIdx = 0;
+        double bestVal = double.negativeInfinity;
+        final scan = rem.length < 100 ? rem.length : 100;
+        for (int j = 0; j < scan; j++) {
+          final item = rem[j];
+          final used = artistCounts[item.primaryArtist] ?? 0;
+          double pen = used * 12.0;
+          if (used >= 2) pen += 32.0;
+          if (item.primaryArtist.isNotEmpty && item.primaryArtist == lastArtist) {
+            pen += 20.0;
+          }
+          pen += moodTransitionPenalty(lastMood, item.mood);
+          final val = item.score - pen;
+          if (val > bestVal) {
+            bestVal = val;
+            bestIdx = j;
+          }
+        }
+        final picked = rem.removeAt(bestIdx);
+        lastArtist = picked.primaryArtist;
+        lastMood = picked.mood;
+        artistCounts[picked.primaryArtist] =
+            (artistCounts[picked.primaryArtist] ?? 0) + 1;
+        candidates.add((
+          preview: picked.preview,
+          isFamiliarHit: picked.isFamiliarHit,
+        ));
+      }
 
       final out = <VibeFlowTrackItem>[];
       for (int i = 0; i < candidates.length && out.length < limit; i++) {
-        final t = candidates[i];
+        final t = candidates[i].preview;
+        final isFamHit = candidates[i].isFamiliarHit;
         final gIdx = (i + page) % _vibeGradients.length;
+        final personaTag = isFamHit
+            ? '#熟悉命中'
+            : (expPct >= 55 ? '#新声探索 $expPct%' : '#原版严选');
         out.add(
           VibeFlowTrackItem(
             id: t.id,
@@ -388,11 +1365,13 @@ class DiscoveryRecommendationService {
             artist: t.artist,
             qualityLabel: t.qualityBadge,
             bpmLabel: '${mode.label} · ${t.durationLabel}',
-            tags: ['#${mode.label}', '#${t.qualityBadge}', '#原版严选'],
+            tags: ['#${mode.label}', '#${t.qualityBadge}', personaTag],
             lyricPrimary: '${t.title} — ${t.artist}',
             lyricSecondary: t.reasonTag.isNotEmpty ? t.reasonTag : '点击沉浸播放，自动适配高品质音源与歌词',
-            hotComment: '来自「${mode.label}」官方精品曲库：${t.reasonTag}',
-            hotCommentAuthor: '享乐推荐官',
+            hotComment: isFamHit
+                ? '懂你常听偏好（熟悉 $famPct%）：${t.reasonTag}'
+                : '来自「${mode.label}」个性化严选：${t.reasonTag}',
+            hotCommentAuthor: '享乐懂你引擎',
             likeCount: 3200 + ((i + page * 37) * 1379) % 18000,
             commentCount: 180 + ((i + page * 13) * 211) % 1600,
             bgGradient: _vibeGradients[gIdx],
@@ -416,9 +1395,12 @@ class DiscoveryRecommendationService {
         ];
         final s2 = <String>{};
         for (final t in pool) {
+          if (pref.isTrackDisliked(id: t.id, title: t.title, artist: t.artist)) {
+            continue;
+          }
           if (!_isHighQualityTrack(t.title, t.artist, t.durationSeconds)) continue;
           final key = _normTrackKey(t.title, t.artist);
-          if (!s2.add(key)) continue;
+          if (excludedSet.contains(key) || !s2.add(key)) continue;
           final gIdx = out.length % _vibeGradients.length;
           out.add(
             VibeFlowTrackItem(
@@ -431,7 +1413,7 @@ class DiscoveryRecommendationService {
               lyricPrimary: '${t.title} — ${t.artist}',
               lyricSecondary: t.reasonTag,
               hotComment: t.reasonTag,
-              hotCommentAuthor: '享乐推荐官',
+              hotCommentAuthor: '享乐懂你引擎',
               likeCount: 5200 + out.length * 311,
               commentCount: 220 + out.length * 17,
               bgGradient: _vibeGradients[gIdx],
@@ -443,9 +1425,12 @@ class DiscoveryRecommendationService {
           if (out.length >= limit) break;
         }
       }
-      return out.isNotEmpty ? out : (page == 0 ? mockPool : const <VibeFlowTrackItem>[]);
+      final fallbackFiltered = filterMockPool(mockPool);
+      return out.isNotEmpty
+          ? out
+          : (page == 0 ? fallbackFiltered : const <VibeFlowTrackItem>[]);
     } catch (_) {
-      return page == 0 ? mockPool : const <VibeFlowTrackItem>[];
+      return page == 0 ? filterMockPool(mockPool) : const <VibeFlowTrackItem>[];
     }
   }
 
@@ -458,29 +1443,100 @@ class DiscoveryRecommendationService {
     [Color(0xFF10192E), Color(0xFF1E2D52), Color(0xFF0A1020)],
   ];
 
-  /// 分类 · 模式探索曲目拉取：多路并发拉取严格贴合该分类主题/情绪的歌词/歌名检索与风格词，默认 120 首起，支持分页无限扩充
+  /// 分类 · 模式探索曲目拉取：
+  /// - 结合网易云对应官方分类精品歌单 + 多平台纯净主题检索 + 用户常听高亲和歌手分类交叉召回；
+  /// - 经分类专属质量闸门过滤杂曲，并由 `rankSongsByUserPreference` 按熟悉/探索滑条、拉黑黑名单与正负反馈重排打散；
+  /// - 支持叠加当前智能播放模式 [mode]（如熟悉模式 × 华语流行、探索模式 × 华语流行、情绪同频 × 华语流行等）。
   static Future<List<SongInfo>> fetchCategoryTracks({
     required MusicCategoryTile tile,
     required AudioQuality defaultQuality,
+    PlayerSettings? settings,
+    List<SongInfo> recentlyPlayed = const [],
+    List<SongInfo> favorites = const [],
+    VibePlayMode? mode,
+    SongInfo? currentSong,
+    double? exploreBalanceOverride,
     int page = 0,
     int pageSize = 120,
     List<String> excludeKeys = const [],
   }) async {
+    final effectiveSettings = settings ?? PlayerSettings();
+    final pref = effectiveSettings.discoveryPreference;
+    final rawBalance =
+        (exploreBalanceOverride ?? pref.exploreBalance).clamp(0.0, 1.0);
+    // 将所选智能播放模式策略融合到分类子集的熟悉/探索权重中
+    final double balance = switch (mode) {
+      VibePlayMode.familiar => (rawBalance * 0.72).clamp(0.0, 0.45),
+      VibePlayMode.explore => rawBalance < 0.68 ? 0.68 : rawBalance,
+      _ => rawBalance,
+    };
+    final targetCount = pageSize.clamp(20, 300).toInt();
+
     if (!Platform.environment.containsKey('FLUTTER_TEST')) {
       try {
         final variants = _keywordVariantsForCategory(tile);
-        const modifiers = <String>['', '精选', '经典', '现场', 'Live', '无损', '翻唱', '热版'];
+        const cleanModifiers = <String>['', '精选', '经典', '无损', '代表作'];
         final chosen = <String>[];
         final kwSeen = <String>{};
+
+        // 熟悉模式或用户熟悉偏好较高（<= 0.58）且有常听喜爱歌手时，优先拼入 1~2 路「常听歌手 + 分类核心词」召回；
+        // 探索模式下主动跳过常听歌手检索，优先挖掘未听新声
+        final allowFamiliarArtistRecall =
+            mode != VibePlayMode.explore &&
+            (mode == VibePlayMode.familiar || balance <= 0.58);
+        if (allowFamiliarArtistRecall) {
+          final topArtists =
+              _familiarArtistHints(favorites, recentlyPlayed, pref);
+          if (topArtists.isNotEmpty) {
+            final coreWord = tile.label.replaceAll(RegExp(r'[0-9A-Za-z\-]+'), '').trim();
+            final pickCount = (mode == VibePlayMode.familiar || balance <= 0.30) ? 2 : 1;
+            for (int aIdx = 0; aIdx < pickCount && aIdx < topArtists.length; aIdx++) {
+              final artist = topArtists[(page + aIdx) % topArtists.length];
+              final kw = coreWord.isNotEmpty ? '$artist $coreWord' : artist;
+              if (kwSeen.add(kw)) chosen.add(kw);
+            }
+          }
+        }
+
+        // 按智能播放模式在分类子集内叠加策略修饰词
+        final String modeModifier = switch (mode) {
+          VibePlayMode.familiar => '经典',
+          VibePlayMode.explore => '新歌 小众',
+          VibePlayMode.resonance => currentSong != null
+              ? MoodThemeEngine.analyzeSong(currentSong).label
+              : '抒情',
+          VibePlayMode.trending => '热歌',
+          VibePlayMode.audiophile => '无损 Live',
+          VibePlayMode.deepNight => '舒缓 晚安',
+          null => '',
+        };
+        if (modeModifier.isNotEmpty && variants.isNotEmpty) {
+          final base = variants[page % variants.length];
+          final modeKw = base.contains(modeModifier) ? base : '$base $modeModifier';
+          if (kwSeen.add(modeKw)) chosen.add(modeKw);
+        }
+
         for (int i = 0; i < variants.length && chosen.length < 6; i++) {
-          final idx = (page * 6 + i) % variants.length;
+          final idx = (page * 5 + i) % variants.length;
           final base = variants[idx];
-          final mod = page == 0 ? '' : modifiers[(page + i) % modifiers.length];
+          final mod =
+              page == 0 ? '' : cleanModifiers[(page + i) % cleanModifiers.length];
           final kw = mod.isEmpty || base.contains(mod) ? base : '$base $mod';
           if (kwSeen.add(kw)) chosen.add(kw);
         }
 
-        final results = await Future.wait([
+        // 官方精品分类歌单路 + 多平台检索路并发召回
+        final officialCats = _netEaseOfficialCatsForTile(tile);
+        final officialCat = officialCats[page % officialCats.length];
+        final officialFuture = _fetchNetEaseCategoryHotTracks(
+          officialCat,
+          playlistCount: 2,
+          perPlaylist: 25,
+          page: page,
+          reasonLabel: '分类精选 · ${tile.label}',
+        );
+
+        final searchFutures = <Future<List<SongInfo>>>[
           for (int i = 0; i < chosen.length; i++)
             () async {
               try {
@@ -493,38 +1549,76 @@ class DiscoveryRecommendationService {
                 return const <SongInfo>[];
               }
             }(),
-        ]);
-        final excluded = excludeKeys.toSet();
-        final seen = <String>{};
-        final out = <SongInfo>[];
-        for (final list in results) {
-          for (final s in list) {
-            final key = _normTrackKey(s.title, s.artist);
-            if (excluded.contains(key) || !seen.add(key)) continue;
-            out.add(s);
-            if (out.length >= pageSize.clamp(20, 300)) break;
-          }
-          if (out.length >= pageSize.clamp(20, 300)) break;
+        ];
+
+        final searchResults = await Future.wait(searchFutures);
+        final officialPreviews = await officialFuture;
+        final officialSongs = [
+          for (final p in officialPreviews) p.toSongInfo(defaultQuality),
+        ];
+
+        // 轮询交错合并官方精品歌单与多平台检索结果，并严格通过分类质量闸门
+        final mergedRaw = <SongInfo>[];
+        final allLists = <List<SongInfo>>[officialSongs, ...searchResults];
+        int maxLen = 0;
+        for (final l in allLists) {
+          if (l.length > maxLen) maxLen = l.length;
         }
-        if (out.isNotEmpty) return out;
+        for (int pos = 0; pos < maxLen; pos++) {
+          for (final l in allLists) {
+            if (pos >= l.length) continue;
+            final s = l[pos];
+            if (!_isQualityTrackForCategory(
+              tile,
+              s.title,
+              s.artist,
+              s.duration.inSeconds,
+            )) {
+              continue;
+            }
+            mergedRaw.add(s);
+          }
+        }
+
+        final ranked = rankSongsByUserPreference(
+          candidates: mergedRaw,
+          settings: effectiveSettings,
+          recentlyPlayed: recentlyPlayed,
+          favorites: favorites,
+          exploreBalanceOverride: balance,
+          excludeKeys: excludeKeys,
+          limit: targetCount,
+          maxPerArtist: 3,
+        );
+        if (ranked.isNotEmpty) return ranked;
       } catch (_) {}
     }
 
-    // 离线或测试兜底：全量返回与分类相关的候选池，不再硬截断为 12 首
-    final fallbackBundle = DiscoveryUiRepository.bundleFor(DiscoveryPlatform.xiangyue);
+    // 离线或测试兜底：全量返回与分类相关的候选池，同时严格执行黑名单拦截与熟悉/探索偏好重排
+    final fallbackBundle =
+        DiscoveryUiRepository.bundleFor(DiscoveryPlatform.xiangyue);
     final pool = <DiscoveryTrackPreview>[
       ...fallbackBundle.dailyRecommend.tracks,
       for (final b in fallbackBundle.guessYouLike.batches) ...b,
       for (final c in fallbackBundle.charts) ...c.topTracks,
     ];
+    final fallbackSongs = <SongInfo>[];
     final seen = <String>{};
-    final out = <SongInfo>[];
     for (final t in pool) {
       if (seen.add(t.id)) {
-        out.add(t.toSongInfo(defaultQuality));
+        fallbackSongs.add(t.toSongInfo(defaultQuality));
       }
     }
-    return out;
+    return rankSongsByUserPreference(
+      candidates: fallbackSongs,
+      settings: effectiveSettings,
+      recentlyPlayed: recentlyPlayed,
+      favorites: favorites,
+      exploreBalanceOverride: balance,
+      excludeKeys: excludeKeys,
+      limit: targetCount,
+      maxPerArtist: 3,
+    );
   }
 
   static List<String> _keywordVariantsForCategory(MusicCategoryTile tile) {
@@ -575,7 +1669,342 @@ class DiscoveryRecommendationService {
     }
   }
 
-  /// 「猜你喜欢」无限流分页拉取（适配发现推荐页猜你喜欢卡片，支持任意平台与享乐聚合）：
+  /// 对 `DiscoveryTrackPreview` 候选池执行「黑名单拦截 + 未听新歌过滤 + 单曲同频延伸 + 熟悉/探索天平重排 + 同歌手打散」
+  static List<DiscoveryTrackPreview> rankPreviewTracksByPreference({
+    required List<DiscoveryTrackPreview> candidates,
+    required PlayerSettings settings,
+    List<SongInfo> recentlyPlayed = const [],
+    List<SongInfo> favorites = const [],
+    SongInfo? seedSong,
+    double? exploreBalanceOverride,
+    bool? onlyUnheardOverride,
+    List<String> excludeKeys = const [],
+    int? limit,
+    int maxPerArtist = 2,
+    DateTime? now,
+    int rotationEpoch = 0,
+    bool applySessionExposurePenalty = true,
+  }) {
+    final pref = settings.discoveryPreference;
+    final balance =
+        (exploreBalanceOverride ?? pref.exploreBalance).clamp(0.0, 1.0);
+    final onlyUnheard = onlyUnheardOverride ?? pref.onlyUnheardInDiscovery;
+    final famW = 1.0 - balance;
+    final expW = balance;
+    final taste = _buildGuessTasteProfile(
+      favorites,
+      recentlyPlayed,
+      preference: pref,
+    );
+
+    final heardTrackKeys = <String>{
+      for (final s in favorites) _normTrackKey(s.title, s.artist),
+      for (final s in recentlyPlayed) _normTrackKey(s.title, s.artist),
+    };
+    final knownArtists = <String>{
+      ...taste.artistWeights.keys,
+      ...pref.artistAffinityBoosts.keys,
+    };
+    final seedArtists = seedSong == null
+        ? const <String>{}
+        : DiscoveryTastePreferenceConfig.splitArtistKeys(seedSong.artist).toSet();
+    final seedMood =
+        seedSong != null ? MoodThemeEngine.analyzeSong(seedSong) : null;
+
+    final excluded = excludeKeys.toSet();
+    final exposedSet = applySessionExposurePenalty
+        ? _sessionExposedKeys.toSet()
+        : const <String>{};
+
+    List<({DiscoveryTrackPreview preview, double score, String primaryArtist, int lastPlayedMs, SongMood mood})>
+        scorePool({required bool enforceUnheard, required bool enforceCooldown}) {
+      final seen = <String>{};
+      final out =
+          <({DiscoveryTrackPreview preview, double score, String primaryArtist, int lastPlayedMs, SongMood mood})>[];
+      for (int i = 0; i < candidates.length; i++) {
+        final t = candidates[i];
+        if (pref.isTrackDisliked(id: t.id, title: t.title, artist: t.artist)) {
+          continue;
+        }
+        final key = _normTrackKey(t.title, t.artist);
+        if (excluded.contains(key) || !seen.add(key)) continue;
+        final isHeardTrack = heardTrackKeys.contains(key);
+        if (enforceUnheard && isHeardTrack) continue;
+        final inCooldown = pref.isTrackInCooldown(
+          title: t.title,
+          artist: t.artist,
+          now: now,
+        );
+        if (enforceCooldown && inCooldown) continue;
+
+        final candMood = MoodThemeEngine.analyzeSong(
+          t.toSongInfo(settings.audio.defaultQuality),
+        );
+        final artistParts =
+            DiscoveryTastePreferenceConfig.splitArtistKeys(t.artist);
+        final primary = artistParts.isNotEmpty
+            ? artistParts.first
+            : t.artist.trim().toLowerCase();
+        final isKnownArtist = artistParts.any(knownArtists.contains);
+        final tasteScore = taste.scoreForTrack(t.title, t.artist);
+        final feedbackScore = pref.artistFeedbackScore(t.artist);
+        final dynamicWindowScore = pref.dynamicWindowAffinity(
+          artist: t.artist,
+          mood: candMood.name,
+          now: now,
+        );
+        final baseOrderScore = (60 - i).clamp(0, 60) * 0.26;
+        final exposedPenalty = exposedSet.contains(key) ? -32.0 : 0.0;
+        final jitter = rotationEpoch > 0 ? _rotationJitter(key, rotationEpoch) : 0.0;
+
+        final famSc = famW *
+            ((isKnownArtist ? 26.0 : 0.0) +
+                tasteScore * 0.55 +
+                (isHeardTrack && !inCooldown ? 7.0 : 0.0));
+        final expSc = expW *
+            ((!isKnownArtist ? 24.0 : -9.0) +
+                (!isHeardTrack ? 14.0 : -20.0));
+
+        double seedBonus = 0.0;
+        var resolvedPreview = t;
+        if (seedSong != null) {
+          final sameSeedArtist = artistParts.any(seedArtists.contains);
+          if (sameSeedArtist &&
+              key != _normTrackKey(seedSong.title, seedSong.artist)) {
+            seedBonus += 24.0;
+            resolvedPreview = DiscoveryTrackPreview(
+              id: t.id,
+              title: t.title,
+              artist: t.artist,
+              album: t.album,
+              qualityBadge: t.qualityBadge,
+              durationLabel: t.durationLabel,
+              durationSeconds: t.durationSeconds,
+              reasonTag: '同歌手延伸 · ${seedSong.artist}',
+              trendLabel: t.trendLabel,
+              onlineSource: t.onlineSource,
+              onlineMeta: t.onlineMeta,
+              coverUri: t.coverUri,
+            );
+          } else if (seedMood != null && candMood == seedMood) {
+            seedBonus += 15.0;
+            if (!t.reasonTag.contains('同频')) {
+              resolvedPreview = DiscoveryTrackPreview(
+                id: t.id,
+                title: t.title,
+                artist: t.artist,
+                album: t.album,
+                qualityBadge: t.qualityBadge,
+                durationLabel: t.durationLabel,
+                durationSeconds: t.durationSeconds,
+                reasonTag: '与《${seedSong.title}》同频 · ${seedMood.label}',
+                trendLabel: t.trendLabel,
+                onlineSource: t.onlineSource,
+                onlineMeta: t.onlineMeta,
+                coverUri: t.coverUri,
+              );
+            }
+          }
+        }
+
+        out.add((
+          preview: resolvedPreview,
+          score: baseOrderScore +
+              famSc +
+              expSc +
+              feedbackScore +
+              dynamicWindowScore +
+              seedBonus +
+              exposedPenalty +
+              jitter,
+          primaryArtist: primary,
+          lastPlayedMs: pref.lastPlayedTimestampMs(title: t.title, artist: t.artist),
+          mood: candMood,
+        ));
+      }
+      return out;
+    }
+
+    var scored = scorePool(enforceUnheard: onlyUnheard, enforceCooldown: true);
+    if (scored.isEmpty && onlyUnheard) {
+      scored = scorePool(enforceUnheard: false, enforceCooldown: true);
+    }
+    if (scored.isEmpty) {
+      final fallback = scorePool(enforceUnheard: false, enforceCooldown: false)
+        ..sort((a, b) => a.lastPlayedMs.compareTo(b.lastPlayedMs));
+      scored = [
+        for (int k = 0; k < fallback.length; k++)
+          (
+            preview: fallback[k].preview,
+            score: 1000.0 - k * 25.0 + fallback[k].score * 0.1,
+            primaryArtist: fallback[k].primaryArtist,
+            lastPlayedMs: fallback[k].lastPlayedMs,
+            mood: fallback[k].mood,
+          ),
+      ];
+    }
+    if (scored.isEmpty) return const <DiscoveryTrackPreview>[];
+
+    final targetLimit = limit ?? scored.length;
+    final picked = <DiscoveryTrackPreview>[];
+    final artistCounts = <String, int>{};
+    final rem = List.of(scored);
+    String lastArtist = '';
+    SongMood? lastMood;
+
+    while (picked.length < targetLimit && rem.isNotEmpty) {
+      int bestIdx = 0;
+      double bestVal = double.negativeInfinity;
+      final scan = rem.length < 110 ? rem.length : 110;
+      for (int j = 0; j < scan; j++) {
+        final item = rem[j];
+        final used = artistCounts[item.primaryArtist] ?? 0;
+        double pen = used * 11.5;
+        if (used >= maxPerArtist) pen += 32.0;
+        if (item.primaryArtist.isNotEmpty && item.primaryArtist == lastArtist) {
+          pen += 18.0;
+        }
+        pen += moodTransitionPenalty(lastMood, item.mood);
+        final val = item.score - pen;
+        if (val > bestVal) {
+          bestVal = val;
+          bestIdx = j;
+        }
+      }
+      final chosen = rem.removeAt(bestIdx);
+      lastArtist = chosen.primaryArtist;
+      lastMood = chosen.mood;
+      artistCounts[chosen.primaryArtist] =
+          (artistCounts[chosen.primaryArtist] ?? 0) + 1;
+      picked.add(chosen.preview);
+    }
+    return picked;
+  }
+
+  /// 为发现推荐页「甄选推荐歌单」动态拉取并扩充完整高品质曲目（彻底告别仅 2 首示例曲）
+  static Future<List<DiscoveryTrackPreview>> fetchCuratedPlaylistTracks({
+    required CuratedPlaylistCard playlist,
+    required PlayerSettings settings,
+    List<SongInfo> recentlyPlayed = const [],
+    List<SongInfo> favorites = const [],
+    int limit = 42,
+  }) async {
+    final pref = settings.discoveryPreference;
+    final seedValid = [
+      for (final t in playlist.tracks)
+        if (!pref.isTrackDisliked(id: t.id, title: t.title, artist: t.artist)) t,
+    ];
+
+    if (Platform.environment.containsKey('FLUTTER_TEST')) {
+      final mergedOffline = <DiscoveryTrackPreview>[
+        ...seedValid,
+        for (final p in DiscoveryPlatform.values) ...[
+          ...DiscoveryUiRepository.bundleFor(p).dailyRecommend.tracks,
+          for (final c in DiscoveryUiRepository.bundleFor(p).charts)
+            ...c.topTracks,
+        ],
+      ];
+      final ranked = rankPreviewTracksByPreference(
+        candidates: mergedOffline,
+        settings: settings,
+        recentlyPlayed: recentlyPlayed,
+        favorites: favorites,
+        limit: limit,
+        maxPerArtist: 3,
+      );
+      final seedKeys = {for (final t in seedValid) _normTrackKey(t.title, t.artist)};
+      return <DiscoveryTrackPreview>[
+        ...seedValid,
+        for (final t in ranked)
+          if (seedKeys.add(_normTrackKey(t.title, t.artist))) t,
+      ].take(limit).toList(growable: false);
+    }
+
+    try {
+      if (playlist.id.startsWith('wy_live_')) {
+        final rawId = playlist.id.substring('wy_live_'.length);
+        final liveTracks = await _fetchNetEasePlaylistTracks(rawId, limit: limit);
+        final filtered = [
+          for (final t in liveTracks)
+            if (_isHighQualityTrack(t.title, t.artist, t.durationSeconds) &&
+                !pref.isTrackDisliked(id: t.id, title: t.title, artist: t.artist))
+              t,
+        ];
+        if (filtered.isNotEmpty) return filtered;
+      }
+
+      final String netEaseCat = switch (playlist.category) {
+        'Hi-Res 无损' => '经典',
+        '深夜治愈' => '治愈',
+        '律动电音' => '电子',
+        '经典怀旧' => '怀旧',
+        '华语流行' => '华语',
+        _ => '流行',
+      };
+      final String searchKw = switch (playlist.category) {
+        'Hi-Res 无损' => '无损 发烧 经典 人声',
+        '深夜治愈' => '深夜 治愈 温柔 抒情',
+        '律动电音' => '电音 律动 流行 Synthwave',
+        '经典怀旧' => '华语 经典 怀旧 金曲',
+        '华语流行' => '华语流行 精选 代表作',
+        _ => playlist.title.replaceAll(RegExp(r'[·・|｜]'), ' '),
+      };
+
+      final futures = await Future.wait([
+        _fetchNetEaseCategoryHotTracks(
+          netEaseCat,
+          playlistCount: 2,
+          perPlaylist: 24,
+          reasonLabel: '${playlist.category} · 严选',
+        ),
+        () async {
+          try {
+            final songs = await CustomAudioSourceService.searchOnlineSongs(
+              keyword: searchKw,
+              platformCode: playlist.platform == DiscoveryPlatform.netease ? 'wy' : 'tx',
+              defaultQuality: settings.audio.defaultQuality,
+            );
+            return [
+              for (final s in songs)
+                if (_isHighQualityTrack(
+                  s.title,
+                  s.artist,
+                  s.duration.inSeconds,
+                  allowLive: playlist.title.toLowerCase().contains('live'),
+                ))
+                  _previewFromSong(s, reasonTag: '${playlist.category} · 甄选'),
+            ];
+          } catch (_) {
+            return const <DiscoveryTrackPreview>[];
+          }
+        }(),
+      ]);
+
+      final pool = <DiscoveryTrackPreview>[
+        for (final list in futures) ...list,
+      ];
+      final ranked = rankPreviewTracksByPreference(
+        candidates: pool,
+        settings: settings,
+        recentlyPlayed: recentlyPlayed,
+        favorites: favorites,
+        limit: limit,
+        maxPerArtist: 3,
+      );
+      final seedKeys = {for (final t in seedValid) _normTrackKey(t.title, t.artist)};
+      final combined = <DiscoveryTrackPreview>[
+        ...seedValid,
+        for (final t in ranked)
+          if (seedKeys.add(_normTrackKey(t.title, t.artist))) t,
+      ];
+      if (combined.isNotEmpty) {
+        return combined.take(limit).toList(growable: false);
+      }
+    } catch (_) {}
+    return seedValid;
+  }
+
+  /// 「猜你喜欢」无限流分页拉取（适配发现推荐页猜你喜欢卡片，支持任意平台、单曲同频延伸、未听过滤与熟悉/探索天平）：
   /// - 结合用户收藏/常听歌手画像 + 平台主题关键词库 + 页码修饰词分页拉取，严格排除已展示曲目；
   /// - 永不设置总条数上限，离线/测试环境回退内置融合池按页去重。
   static Future<List<DiscoveryTrackPreview>> fetchGuessYouLikeTracks({
@@ -585,6 +2014,9 @@ class DiscoveryRecommendationService {
     int pageSize = 30,
     List<SongInfo> recentlyPlayed = const [],
     List<SongInfo> favorites = const [],
+    SongInfo? seedSong,
+    double? exploreBalanceOverride,
+    bool? onlyUnheardOverride,
     List<String> excludeKeys = const [],
   }) async {
     final fallbackBundle = DiscoveryUiRepository.bundleFor(platform);
@@ -594,34 +2026,66 @@ class DiscoveryRecommendationService {
       for (final c in fallbackBundle.charts) ...c.topTracks,
     ];
 
-    List<DiscoveryTrackPreview> dedupeFilter(List<DiscoveryTrackPreview> raw) {
-      final excluded = excludeKeys.toSet();
-      final seen = <String>{};
-      final out = <DiscoveryTrackPreview>[];
-      for (final t in raw) {
-        final key = _normTrackKey(t.title, t.artist);
-        if (excluded.contains(key) || !seen.add(key)) continue;
-        out.add(t);
-      }
-      return out;
-    }
+    final pref = settings.discoveryPreference;
+    final effectiveBalance =
+        (exploreBalanceOverride ?? pref.exploreBalance).clamp(0.0, 1.0);
+    final effectiveOnlyUnheard =
+        onlyUnheardOverride ?? pref.onlyUnheardInDiscovery;
 
     if (Platform.environment.containsKey('FLUTTER_TEST')) {
-      final filtered = dedupeFilter(offlinePool);
-      return filtered.isNotEmpty ? filtered.take(pageSize).toList() : offlinePool.take(pageSize).toList();
+      final rankedOffline = rankPreviewTracksByPreference(
+        candidates: offlinePool,
+        settings: settings,
+        recentlyPlayed: recentlyPlayed,
+        favorites: favorites,
+        seedSong: seedSong,
+        exploreBalanceOverride: effectiveBalance,
+        onlyUnheardOverride: effectiveOnlyUnheard,
+        excludeKeys: excludeKeys,
+        limit: pageSize,
+      );
+      if (rankedOffline.isNotEmpty) return rankedOffline;
+      return rankPreviewTracksByPreference(
+        candidates: offlinePool,
+        settings: settings,
+        recentlyPlayed: recentlyPlayed,
+        favorites: favorites,
+        seedSong: seedSong,
+        exploreBalanceOverride: effectiveBalance,
+        onlyUnheardOverride: false,
+        limit: pageSize,
+      );
     }
 
-    final taste = _buildGuessTasteProfile(favorites, recentlyPlayed);
+    final taste = _buildGuessTasteProfile(
+      favorites,
+      recentlyPlayed,
+      preference: pref,
+    );
+    final famW = 1.0 - effectiveBalance;
 
-    // 1. 仅按用户真实常听歌手（纯歌手名，绝不拼“歌单/翻唱”污染词）检索原版代表作
-    final topArtists = _familiarArtistHints(favorites, recentlyPlayed)
-        .skip((page * 2) % 8)
-        .take(3)
-        .toList();
+    // 1. 按当前播放种子歌曲同频延伸 + 用户真实常听歌手检索原版代表作
+    final topArtists = <String>[
+      if (seedSong != null &&
+          seedSong.artist.trim().isNotEmpty &&
+          seedSong.artist != '未知歌手')
+        seedSong.artist.split(RegExp(r'\s*/\s*|、|,|，')).first.trim(),
+      ..._familiarArtistHints(favorites, recentlyPlayed, pref)
+          .skip((page * 2) % 8)
+          .take(effectiveBalance >= 0.75 ? 1 : 3),
+    ];
+    final uniqueTopArtists = <String>[];
+    for (final a in topArtists) {
+      if (a.isNotEmpty && !uniqueTopArtists.contains(a)) {
+        uniqueTopArtists.add(a);
+      }
+    }
     final futures = <Future<List<({DiscoveryTrackPreview preview, double score})>>>[];
 
-    for (int i = 0; i < topArtists.length; i++) {
-      final artist = topArtists[i];
+    for (int i = 0; i < uniqueTopArtists.length; i++) {
+      final artist = uniqueTopArtists[i];
+      final isSeedArtist = seedSong != null &&
+          seedSong.artist.toLowerCase().contains(artist.toLowerCase());
       futures.add(() async {
         try {
           final code = platform == DiscoveryPlatform.netease ? 'wy' : 'tx';
@@ -633,15 +2097,52 @@ class DiscoveryRecommendationService {
           return [
             for (final s in songs)
               if (_isHighQualityTrack(s.title, s.artist, s.duration.inSeconds) &&
-                  s.artist.toLowerCase().contains(artist.toLowerCase()))
+                  s.artist.toLowerCase().contains(artist.toLowerCase()) &&
+                  !pref.isTrackDisliked(id: s.id, title: s.title, artist: s.artist))
                 (
-                  preview: _previewFromSong(s, reasonTag: '常听歌手 · $artist'),
-                  score: 36.0 + taste.scoreForTrack(s.title, s.artist) + (3 - i) * 2.0,
+                  preview: _previewFromSong(
+                    s,
+                    reasonTag: isSeedArtist
+                        ? '同歌手延伸 · $artist'
+                        : '常听歌手 · $artist',
+                  ),
+                  score: (isSeedArtist ? 36.0 : 24.0) +
+                      famW * 16.0 +
+                      taste.scoreForTrack(s.title, s.artist) +
+                      pref.artistFeedbackScore(s.artist) +
+                      (3 - i).clamp(0, 3) * 2.0,
                 ),
           ];
         } catch (_) {
           return const <({DiscoveryTrackPreview preview, double score})>[];
         }
+      }());
+    }
+
+    // 若开启了基于当前播放单曲的同频延伸，额外并入同情绪官方精品歌单
+    if (seedSong != null) {
+      final seedMood = MoodThemeEngine.analyzeSong(seedSong);
+      final moodCat = switch (seedMood) {
+        SongMood.melancholic => '伤感',
+        SongMood.joyful => '快乐',
+        SongMood.romantic => '浪漫',
+        SongMood.energetic => '电子',
+        SongMood.ethereal => '轻音乐',
+        SongMood.healing => '治愈',
+      };
+      futures.add(() async {
+        final list = await _fetchNetEaseCategoryHotTracks(
+          moodCat,
+          playlistCount: 2,
+          perPlaylist: 18,
+          page: page,
+          reasonLabel: '与《${seedSong.title}》情绪同频',
+        );
+        return [
+          for (final t in list)
+            if (!pref.isTrackDisliked(id: t.id, title: t.title, artist: t.artist))
+              (preview: t, score: 34.0 + taste.scoreForTrack(t.title, t.artist)),
+        ];
       }());
     }
 
@@ -658,11 +2159,17 @@ class DiscoveryRecommendationService {
         final list = await fut;
         return [
           for (int idx = 0; idx < list.length; idx++)
-            if (_isHighQualityTrack(list[idx].title, list[idx].artist, list[idx].durationSeconds))
+            if (_isHighQualityTrack(list[idx].title, list[idx].artist, list[idx].durationSeconds) &&
+                !pref.isTrackDisliked(
+                  id: list[idx].id,
+                  title: list[idx].title,
+                  artist: list[idx].artist,
+                ))
               (
                 preview: list[idx],
                 score: baseScore +
-                    taste.scoreForTrack(list[idx].title, list[idx].artist) +
+                    taste.scoreForTrack(list[idx].title, list[idx].artist) * (0.4 + famW * 0.8) +
+                    pref.artistFeedbackScore(list[idx].artist) +
                     (20 - idx).clamp(0, 20) * 0.5,
               ),
         ];
@@ -678,14 +2185,16 @@ class DiscoveryRecommendationService {
         futures.add(wrapList(_fetchNetEaseCategoryHotTracks(cat1, playlistCount: 2, perPlaylist: 18, page: page, reasonLabel: '云村严选 · $cat1'), 26.0));
         break;
       case DiscoveryPlatform.qqmusic:
-        futures.add(wrapList(_fetchQqToplist(26, limit: 30), 30.0));
-        futures.add(wrapList(_fetchQqToplist(5, limit: 25), 28.0));
+        futures.add(wrapList(_fetchQqToplist(page % 2 == 0 ? 26 : 52, limit: 30), 30.0));
+        futures.add(wrapList(_fetchQqToplist(page % 2 == 0 ? 5 : 4, limit: 25), 28.0));
         futures.add(wrapList(_fetchQqToplist(6, limit: 25), 26.0));
+        futures.add(wrapList(_fetchNetEaseCategoryHotTracks(cat1, playlistCount: 2, perPlaylist: 18, page: page, reasonLabel: 'QQ 精选延展 · $cat1'), 25.0));
         break;
       case DiscoveryPlatform.qishui:
-        futures.add(wrapList(_fetchQqToplist(60, limit: 30), 30.0));
+        futures.add(wrapList(_fetchQqToplist(page % 2 == 0 ? 60 : 62, limit: 30), 30.0));
         futures.add(wrapList(_fetchQqToplist(4, limit: 25), 28.0));
-        futures.add(wrapList(_fetchNetEasePlaylistTracks('19723756', limit: 25), 26.0));
+        futures.add(wrapList(_fetchNetEasePlaylistTracks(page % 2 == 0 ? '19723756' : '2884035', limit: 25), 26.0));
+        futures.add(wrapList(_fetchNetEaseCategoryHotTracks(cat2, playlistCount: 2, perPlaylist: 18, page: page, reasonLabel: '汽水风味 · $cat2'), 25.0));
         break;
       default:
         futures.add(wrapList(_fetchQqToplist(26, limit: 30), 30.0));
@@ -711,47 +2220,49 @@ class DiscoveryRecommendationService {
       }
     }
 
-    var candidates = dedupeFilter(previewByKey.values.toList(growable: false));
-    // 极端情况下 excludeKeys 排除了全部候选时，放宽本批内部去重（仍保证本批内不重复）
-    if (candidates.isEmpty) {
-      final seen = <String>{};
-      candidates = [
-        for (final k in previewByKey.keys)
-          if (seen.add(k)) previewByKey[k]!,
-      ];
-    }
-    if (candidates.isEmpty) {
-      final fb = dedupeFilter(offlinePool);
-      return fb.take(pageSize).toList(growable: false);
-    }
+    final orderedRaw = previewByKey.keys.toList()
+      ..sort((a, b) => (bestScoreByKey[b] ?? 0).compareTo(bestScoreByKey[a] ?? 0));
+    final rawPool = [for (final k in orderedRaw) previewByKey[k]!];
 
-    // 亲和力排序 + 同歌手打散：优先出常听/高匹配曲目，但避免单曲/单歌手刷屏
     final target = pageSize.clamp(10, 60).toInt();
-    final picked = <DiscoveryTrackPreview>[];
-    final artistPickedCount = <String, int>{};
-    final remaining = List<DiscoveryTrackPreview>.from(candidates);
-    String artistOf(String a) => a.split(' / ').first.trim().toLowerCase();
-
-    while (picked.length < target && remaining.isNotEmpty) {
-      int bestIdx = 0;
-      double bestScore = double.negativeInfinity;
-      final scanLimit = remaining.length < 90 ? remaining.length : 90;
-      for (int j = 0; j < scanLimit; j++) {
-        final t = remaining[j];
-        final ak = artistOf(t.artist);
-        final pen = (artistPickedCount[ak] ?? 0) * 11.0;
-        final sc = (bestScoreByKey[_normTrackKey(t.title, t.artist)] ?? 0) - pen;
-        if (sc > bestScore) {
-          bestScore = sc;
-          bestIdx = j;
-        }
-      }
-      final chosenTrack = remaining.removeAt(bestIdx);
-      final ak = artistOf(chosenTrack.artist);
-      artistPickedCount[ak] = (artistPickedCount[ak] ?? 0) + 1;
-      picked.add(chosenTrack);
+    var ranked = rankPreviewTracksByPreference(
+      candidates: rawPool,
+      settings: settings,
+      recentlyPlayed: recentlyPlayed,
+      favorites: favorites,
+      seedSong: seedSong,
+      exploreBalanceOverride: effectiveBalance,
+      onlyUnheardOverride: effectiveOnlyUnheard,
+      excludeKeys: excludeKeys,
+      limit: target,
+      rotationEpoch: page,
+    );
+    if (ranked.isEmpty && rawPool.isNotEmpty) {
+      ranked = rankPreviewTracksByPreference(
+        candidates: rawPool,
+        settings: settings,
+        recentlyPlayed: recentlyPlayed,
+        favorites: favorites,
+        seedSong: seedSong,
+        exploreBalanceOverride: effectiveBalance,
+        onlyUnheardOverride: false,
+        limit: target,
+      );
     }
-    return picked;
+    if (ranked.isEmpty) {
+      return rankPreviewTracksByPreference(
+        candidates: offlinePool,
+        settings: settings,
+        recentlyPlayed: recentlyPlayed,
+        favorites: favorites,
+        seedSong: seedSong,
+        exploreBalanceOverride: effectiveBalance,
+        onlyUnheardOverride: effectiveOnlyUnheard,
+        excludeKeys: excludeKeys,
+        limit: target,
+      );
+    }
+    return ranked;
   }
 
   static String _keywordForCategory(MusicCategoryTile tile) {
@@ -1503,16 +3014,25 @@ class DiscoveryRecommendationService {
       ];
       for (int i = 0; i < candidates.length; i++) {
         final t = candidates[i];
+        if (settings.discoveryPreference.isTrackDisliked(
+          id: t.id,
+          title: t.title,
+          artist: t.artist,
+        )) {
+          continue;
+        }
         if (!_isHighQualityTrack(t.title, t.artist, t.durationSeconds)) continue;
         final key = '${t.title.trim().toLowerCase()}|${t.artist.trim().toLowerCase()}';
         final rankBonus = (15 - i).clamp(1, 15);
         final artBonus = artistAffinity[t.artist.trim().toLowerCase()] ?? 0;
+        final feedbackBonus =
+            settings.discoveryPreference.artistFeedbackScore(t.artist).round();
         final hiResBonus = t.qualityBadge == 'Hi-Res' ? 4 : 2;
         final prev = byKey[key];
         if (prev == null) {
           byKey[key] = (
             track: t,
-            score: rankBonus + artBonus * 5 + hiResBonus,
+            score: rankBonus + artBonus * 5 + hiResBonus + feedbackBonus,
             platforms: {b.platform.shortLabel},
           );
         } else {
@@ -1681,22 +3201,68 @@ class DiscoveryRecommendationService {
     required List<SongInfo> favorites,
   }) async {
     List<List<DiscoveryTrackPreview>> batches = bundle.guessYouLike.batches;
+    List<DiscoveryTrackPreview> personalizedGuess = const [];
     try {
-      final initial = await fetchGuessYouLikeTracks(
+      personalizedGuess = await fetchGuessYouLikeTracks(
         platform: platform,
         settings: settings,
         page: 0,
-        pageSize: 24,
+        pageSize: 30,
         recentlyPlayed: recentlyPlayed,
         favorites: favorites,
       );
-      if (initial.length >= 6) {
+      if (personalizedGuess.length >= 6) {
         batches = [
-          for (int i = 0; i < initial.length; i += 20)
-            initial.sublist(i, i + 20 < initial.length ? i + 20 : initial.length),
+          for (int i = 0; i < personalizedGuess.length; i += 20)
+            personalizedGuess.sublist(
+              i,
+              i + 20 < personalizedGuess.length
+                  ? i + 20
+                  : personalizedGuess.length,
+            ),
         ];
       }
     } catch (_) {}
+
+    // 个性化每日推荐 30 首融合重排：结合平台实时新声、用户常听口味与当前时段主调补齐至 30 首高品质严选
+    final dailyPool = <DiscoveryTrackPreview>[
+      ...bundle.dailyRecommend.tracks,
+      ...personalizedGuess,
+      for (final c in bundle.charts) ...c.topTracks,
+    ];
+    final rankedDaily = rankPreviewTracksByPreference(
+      candidates: dailyPool,
+      settings: settings,
+      recentlyPlayed: recentlyPlayed,
+      favorites: favorites,
+      onlyUnheardOverride: false,
+      limit: 30,
+      maxPerArtist: 2,
+    );
+    final resolvedDailyTracks =
+        rankedDaily.isNotEmpty ? rankedDaily : bundle.dailyRecommend.tracks;
+    final hour = DateTime.now().toLocal().hour;
+    final timeMoodPrefix = hour >= 6 && hour < 11
+        ? '今日主调：清晨元气'
+        : (hour >= 11 && hour < 18
+            ? '今日主调：午后晴空'
+            : (hour >= 18 && hour < 22 ? '今日主调：夜幕微醺' : '今日主调：深夜静谧'));
+    final dnaHint = taste.heardCount > 0 && taste.dnaTags.isNotEmpty
+        ? '懂你偏爱 ${taste.dnaTags.take(2).join(' · ')}'
+        : bundle.dailyRecommend.moodNote;
+    final personalizedDaily = DailyRecommendCard(
+      platform: bundle.platform,
+      title: platform == DiscoveryPlatform.xiangyue
+          ? '享乐每日无损 ${resolvedDailyTracks.length} 首'
+          : (platform == DiscoveryPlatform.qishui
+              ? '汽水 · 每日气泡推荐 ${resolvedDailyTracks.length} 首'
+              : '${platform.shortLabel} · 每日推荐 ${resolvedDailyTracks.length} 首'),
+      subtitle: bundle.dailyRecommend.subtitle,
+      trackCount: resolvedDailyTracks.length,
+      moodNote: '$timeMoodPrefix · $dnaHint',
+      tracks: resolvedDailyTracks,
+    );
+
     final feed = GuessYouLikeFeed(
       platform: bundle.platform,
       radarTitle: taste.radarTitle,
@@ -1707,7 +3273,7 @@ class DiscoveryRecommendationService {
     return PlatformDiscoveryBundle(
       platform: bundle.platform,
       guessYouLike: feed,
-      dailyRecommend: bundle.dailyRecommend,
+      dailyRecommend: personalizedDaily,
       charts: bundle.charts,
       playlists: bundle.playlists,
     );
@@ -1789,14 +3355,19 @@ class _GuessTasteProfile {
 
 _GuessTasteProfile _buildGuessTasteProfile(
   List<SongInfo> favorites,
-  List<SongInfo> recentlyPlayed,
-) {
+  List<SongInfo> recentlyPlayed, {
+  DiscoveryTastePreferenceConfig? preference,
+}) {
   final artistWeights = <String, double>{};
   final artistDisplay = <String, String>{};
   final tagWeights = <String, double>{};
   final heardKeys = <String>{};
 
   void feedSong(SongInfo s, double weight) {
+    if (preference != null &&
+        preference.isTrackDisliked(id: s.id, title: s.title, artist: s.artist)) {
+      return;
+    }
     heardKeys.add('${s.title.trim().toLowerCase()}|${s.artist.trim().toLowerCase()}');
     for (final part in s.artist.split(RegExp(r'\s*/\s*|、|,|，|&|\s+feat\.?\s+', caseSensitive: false))) {
       final clean = part.trim();
@@ -1831,6 +3402,24 @@ _GuessTasteProfile _buildGuessTasteProfile(
     // 近期听歌线性衰减权重：越近常听的歌曲权重越高（1.0 ~ 2.5）
     final w = (2.5 - (i / denom) * 1.5).clamp(1.0, 2.5).toDouble();
     feedSong(recentlyPlayed[i], w);
+  }
+  if (preference != null) {
+    preference.artistAffinityBoosts.forEach((k, boost) {
+      if (k.trim().isNotEmpty && boost > 0) {
+        artistWeights[k] = (artistWeights[k] ?? 0) + boost * 1.5;
+        artistDisplay[k] ??= k;
+      }
+    });
+    preference.dislikedArtistCounts.forEach((k, cnt) {
+      if (artistWeights.containsKey(k)) {
+        final next = artistWeights[k]! - cnt * 3.0;
+        if (next <= 0) {
+          artistWeights.remove(k);
+        } else {
+          artistWeights[k] = next;
+        }
+      }
+    });
   }
 
   int cmpW(String a, String b, Map<String, double> w) =>

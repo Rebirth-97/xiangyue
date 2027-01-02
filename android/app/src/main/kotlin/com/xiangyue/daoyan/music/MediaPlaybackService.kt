@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.drawable.Icon
 import android.media.MediaMetadata
 import android.media.MediaMetadataRetriever
 import android.media.session.MediaSession
@@ -19,6 +20,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import android.widget.RemoteViews
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -32,6 +36,7 @@ import java.util.concurrent.Executors
  */
 class MediaPlaybackService : Service() {
     companion object {
+        private const val TAG = "XiangYueMediaNotif"
         const val CHANNEL_ID = "xiangyue_media_playback_v2"
         const val NOTIFICATION_ID = 202609
 
@@ -82,13 +87,53 @@ class MediaPlaybackService : Service() {
     private var desktopLyricsEnabled: Boolean = false
     private var currentLyricPrimary: String = ""
     private var currentLyricSecondary: String = ""
+    private var useHuaweiCustomNotification: Boolean = false
+    private var loggedNotifModeOnce: Boolean = false
+
+    private fun detectHuaweiLikeDevice(): Boolean {
+        val brand = (Build.BRAND ?: "").lowercase()
+        val manufacturer = (Build.MANUFACTURER ?: "").lowercase()
+        if (brand.contains("huawei") || manufacturer.contains("huawei") ||
+            brand.contains("honor") || manufacturer.contains("honor")
+        ) {
+            return true
+        }
+        return try {
+            val sp = Class.forName("android.os.SystemProperties")
+            val getMethod = sp.getMethod("get", String::class.java, String::class.java)
+            val emui = (getMethod.invoke(null, "ro.build.version.emui", "") as? String).orEmpty()
+            val harmony = (getMethod.invoke(null, "hw_sc.build.platform.version", "") as? String).orEmpty()
+            emui.isNotBlank() || harmony.isNotBlank()
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun buildOpenAppPendingIntent(): PendingIntent {
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        return PendingIntent.getActivity(
+            this,
+            100,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
 
     override fun onCreate() {
         super.onCreate()
         notificationManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        useHuaweiCustomNotification = detectHuaweiLikeDevice()
         ensureNotificationChannel()
 
         mediaSession = MediaSession(this, "XiangYueMediaSession").apply {
+            @Suppress("DEPRECATION")
+            setFlags(
+                MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
+                    MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS
+            )
+            setSessionActivity(buildOpenAppPendingIntent())
             setCallback(object : MediaSession.Callback() {
                 override fun onPlay() {
                     onMediaAction?.invoke("play", null)
@@ -182,6 +227,8 @@ class MediaPlaybackService : Service() {
                 if (desktopChanged) {
                     updateSessionPlaybackState()
                     postMediaNotification()
+                } else if (lyricChanged && useHuaweiCustomNotification && currentSongId.isNotBlank()) {
+                    postMediaNotification()
                 }
                 if (desktopChanged || lyricChanged) {
                     syncDesktopWidgets(updateArtwork = false)
@@ -241,9 +288,17 @@ class MediaPlaybackService : Service() {
                         isPlaying = isPlaying
                     )
                 }
+                return START_STICKY
             }
         }
         return START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (!isPlaying) {
+            clearAndStop()
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
@@ -347,10 +402,10 @@ class MediaPlaybackService : Service() {
             if (desktopLyricsEnabled) R.drawable.ic_notif_lyrics_on else R.drawable.ic_notif_lyrics_off
         ).build()
 
-        // Android 13+ / HyperOS 系统媒体中心通知卡片直接读取 PlaybackState 的 CustomAction 槽位
+        // Android 13+ / HyperOS / 华为播控中心读取 PlaybackState 的 CustomAction 槽位
         val state = PlaybackState.Builder()
             .setActions(actions)
-            .setState(stateCode, currentPositionMs, speed)
+            .setState(stateCode, currentPositionMs, speed, SystemClock.elapsedRealtime())
             .addCustomAction(loopCustomAction)
             .addCustomAction(lyricsCustomAction)
             .build()
@@ -359,6 +414,15 @@ class MediaPlaybackService : Service() {
 
     private fun postMediaNotification() {
         val notification = buildNotification()
+        if (!loggedNotifModeOnce) {
+            loggedNotifModeOnce = true
+            val enabled = runCatching { notificationManager.areNotificationsEnabled() }.getOrDefault(true)
+            Log.i(
+                TAG,
+                "postMediaNotification: api=${Build.VERSION.SDK_INT}, brand=${Build.BRAND}, " +
+                    "model=${Build.MODEL}, huaweiCustom=$useHuaweiCustomNotification, notifEnabled=$enabled"
+            )
+        }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
@@ -369,23 +433,18 @@ class MediaPlaybackService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(TAG, "startForeground failed (${t.javaClass.simpleName}: ${t.message}), fallback to notify")
             try {
                 notificationManager.notify(NOTIFICATION_ID, notification)
-            } catch (_: Throwable) {}
+            } catch (e: Throwable) {
+                Log.w(TAG, "notificationManager.notify fallback failed: ${e.message}")
+            }
         }
     }
 
     private fun buildNotification(): Notification {
-        val openAppIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val contentPendingIntent = PendingIntent.getActivity(
-            this,
-            100,
-            openAppIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val contentPendingIntent = buildOpenAppPendingIntent()
 
         val loopIcon = when (currentLoopMode) {
             "singleLoop" -> R.drawable.ic_notif_loop_single
@@ -397,40 +456,9 @@ class MediaPlaybackService : Service() {
             "shuffle" -> "随机播放"
             else -> "顺序播放"
         }
-        val loopAction = Notification.Action.Builder(
-            loopIcon,
-            loopTitle,
-            serviceActionPendingIntent(ACTION_CYCLE_LOOP, 104)
-        ).build()
-
-        val prevAction = Notification.Action.Builder(
-            android.R.drawable.ic_media_previous,
-            "上一首",
-            serviceActionPendingIntent(ACTION_PREVIOUS, 101)
-        ).build()
-
-        val playPauseAction = Notification.Action.Builder(
-            if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
-            if (isPlaying) "暂停" else "播放",
-            serviceActionPendingIntent(ACTION_TOGGLE, 102)
-        ).build()
-
-        val nextAction = Notification.Action.Builder(
-            android.R.drawable.ic_media_next,
-            "下一首",
-            serviceActionPendingIntent(ACTION_NEXT, 103)
-        ).build()
-
-        val lyricsAction = Notification.Action.Builder(
-            if (desktopLyricsEnabled) R.drawable.ic_notif_lyrics_on else R.drawable.ic_notif_lyrics_off,
-            if (desktopLyricsEnabled) "关闭桌面歌词" else "开启桌面歌词",
-            serviceActionPendingIntent(ACTION_TOGGLE_DESKTOP_LYRICS, 105)
-        ).build()
-
-        // 紧凑态展示 上一首(1)、播放/暂停(2)、下一首(3)；展开态完整展示 循环模式(0)、上一首(1)、播放/暂停(2)、下一首(3)、桌面歌词开关(4)
-        val style = Notification.MediaStyle()
-            .setMediaSession(mediaSession.sessionToken)
-            .setShowActionsInCompactView(1, 2, 3)
+        val playPauseIcon = if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+        val lyricsIcon = if (desktopLyricsEnabled) R.drawable.ic_notif_lyrics_on else R.drawable.ic_notif_lyrics_off
+        val largeIcon = currentArtwork ?: fallbackAppIcon()
 
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
@@ -439,7 +467,77 @@ class MediaPlaybackService : Service() {
             Notification.Builder(this)
         }
 
-        val largeIcon = currentArtwork ?: fallbackAppIcon()
+        // 华为 / 荣耀（含 HarmonyOS / 卓易通 Android 16 兼容层）：
+        // 保持 MediaSession 活跃驱动控制中心与锁屏的同时，在下拉通知栏渲染自定义 5 键卡片，
+        // 避免系统吞掉 MediaStyle 卡片或截断 5 个交互按钮。
+        if (useHuaweiCustomNotification) {
+            val compactViews = buildHuaweiRemoteViews(
+                layoutResId = R.layout.notif_media_huawei_compact,
+                isExpanded = false,
+                loopIcon = loopIcon,
+                playPauseIcon = playPauseIcon,
+                lyricsIcon = lyricsIcon,
+                artwork = largeIcon
+            )
+            val expandedViews = buildHuaweiRemoteViews(
+                layoutResId = R.layout.notif_media_huawei_expanded,
+                isExpanded = true,
+                loopIcon = loopIcon,
+                playPauseIcon = playPauseIcon,
+                lyricsIcon = lyricsIcon,
+                artwork = largeIcon
+            )
+            return builder
+                .setSmallIcon(R.drawable.ic_stat_xiangyue)
+                .setColor(0xFF00C83C.toInt())
+                .setContentTitle(currentTitle)
+                .setContentText(currentArtist.ifBlank { "享乐播放中" })
+                .setContentIntent(contentPendingIntent)
+                .setCategory(Notification.CATEGORY_TRANSPORT)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setOnlyAlertOnce(true)
+                .setOngoing(true)
+                .setShowWhen(false)
+                .setCustomContentView(compactViews)
+                .setCustomBigContentView(expandedViews)
+                .setStyle(Notification.DecoratedCustomViewStyle())
+                .build()
+        }
+
+        val loopAction = Notification.Action.Builder(
+            Icon.createWithResource(this, loopIcon),
+            loopTitle,
+            serviceActionPendingIntent(ACTION_CYCLE_LOOP, 104)
+        ).build()
+
+        val prevAction = Notification.Action.Builder(
+            Icon.createWithResource(this, android.R.drawable.ic_media_previous),
+            "上一首",
+            serviceActionPendingIntent(ACTION_PREVIOUS, 101)
+        ).build()
+
+        val playPauseAction = Notification.Action.Builder(
+            Icon.createWithResource(this, playPauseIcon),
+            if (isPlaying) "暂停" else "播放",
+            serviceActionPendingIntent(ACTION_TOGGLE, 102)
+        ).build()
+
+        val nextAction = Notification.Action.Builder(
+            Icon.createWithResource(this, android.R.drawable.ic_media_next),
+            "下一首",
+            serviceActionPendingIntent(ACTION_NEXT, 103)
+        ).build()
+
+        val lyricsAction = Notification.Action.Builder(
+            Icon.createWithResource(this, lyricsIcon),
+            if (desktopLyricsEnabled) "关闭桌面歌词" else "开启桌面歌词",
+            serviceActionPendingIntent(ACTION_TOGGLE_DESKTOP_LYRICS, 105)
+        ).build()
+
+        // 紧凑态展示 上一首(1)、播放/暂停(2)、下一首(3)；展开态完整展示 循环模式(0)、上一首(1)、播放/暂停(2)、下一首(3)、桌面歌词开关(4)
+        val style = Notification.MediaStyle()
+            .setMediaSession(mediaSession.sessionToken)
+            .setShowActionsInCompactView(1, 2, 3)
 
         return builder
             .setSmallIcon(R.drawable.ic_stat_xiangyue)
@@ -460,6 +558,46 @@ class MediaPlaybackService : Service() {
             .addAction(lyricsAction)
             .setStyle(style)
             .build()
+    }
+
+    private fun buildHuaweiRemoteViews(
+        layoutResId: Int,
+        isExpanded: Boolean,
+        loopIcon: Int,
+        playPauseIcon: Int,
+        lyricsIcon: Int,
+        artwork: Bitmap?
+    ): RemoteViews {
+        val rv = RemoteViews(packageName, layoutResId)
+        rv.setTextViewText(R.id.notif_title, currentTitle.ifBlank { "享乐 · 享受音乐" })
+        val subtitleText = currentArtist.ifBlank { if (isPlaying) "正在播放" else "已暂停" }
+        rv.setTextViewText(R.id.notif_subtitle, subtitleText)
+        if (artwork != null) {
+            rv.setImageViewBitmap(R.id.notif_cover, artwork)
+        } else {
+            rv.setImageViewResource(R.id.notif_cover, R.mipmap.ic_launcher)
+        }
+        rv.setImageViewResource(R.id.notif_btn_play_pause, playPauseIcon)
+        rv.setOnClickPendingIntent(R.id.notif_btn_prev, serviceActionPendingIntent(ACTION_PREVIOUS, 101))
+        rv.setOnClickPendingIntent(R.id.notif_btn_play_pause, serviceActionPendingIntent(ACTION_TOGGLE, 102))
+        rv.setOnClickPendingIntent(R.id.notif_btn_next, serviceActionPendingIntent(ACTION_NEXT, 103))
+
+        if (isExpanded) {
+            val lyricDisplay = currentLyricPrimary.ifBlank {
+                if (isPlaying) "享乐高解析音频播放中" else "点击继续聆听"
+            }
+            rv.setTextViewText(R.id.notif_lyric, lyricDisplay)
+            rv.setImageViewResource(R.id.notif_btn_loop, loopIcon)
+            rv.setImageViewResource(R.id.notif_btn_lyrics, lyricsIcon)
+            rv.setInt(
+                R.id.notif_btn_lyrics,
+                "setBackgroundResource",
+                if (desktopLyricsEnabled) R.drawable.widget_chip_active_bg else R.drawable.widget_chip_bg
+            )
+            rv.setOnClickPendingIntent(R.id.notif_btn_loop, serviceActionPendingIntent(ACTION_CYCLE_LOOP, 104))
+            rv.setOnClickPendingIntent(R.id.notif_btn_lyrics, serviceActionPendingIntent(ACTION_TOGGLE_DESKTOP_LYRICS, 105))
+        }
+        return rv
     }
 
     private fun serviceActionPendingIntent(actionName: String, reqCode: Int): PendingIntent {

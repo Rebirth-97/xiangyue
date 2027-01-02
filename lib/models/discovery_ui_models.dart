@@ -110,6 +110,13 @@ enum DiscoveryPlatform {
   final String tagline;
   final Color brandColor;
   final List<Color> accentGradient;
+
+  static DiscoveryPlatform fromId(String? id) {
+    for (final p in DiscoveryPlatform.values) {
+      if (p.id == id) return p;
+    }
+    return DiscoveryPlatform.xiangyue;
+  }
 }
 
 /// 推荐单曲预览模型（支持直接转为 SongInfo 真实起播与收藏入库）
@@ -355,6 +362,13 @@ enum VibePlayMode {
   final String subtitle;
   final IconData icon;
   final Color accentColor;
+
+  static VibePlayMode fromId(String? id) {
+    for (final m in VibePlayMode.values) {
+      if (m.id == id) return m;
+    }
+    return VibePlayMode.familiar;
+  }
 }
 
 /// 汽水式沉浸流单曲卡片数据模型

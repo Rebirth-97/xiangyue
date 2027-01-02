@@ -32,6 +32,9 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     signingConfigs {
@@ -59,12 +62,20 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            excludes += setOf("lib/x86/**", "lib/x86_64/**")
         }
     }
 
     lint {
         checkReleaseBuilds = false
         abortOnError = false
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 }
 
@@ -76,6 +87,10 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+dependencies {
+    implementation("androidx.media3:media3-exoplayer:1.4.1")
 }
 
 // 将纯自实现 WatchMan/NEDevice 预编译 DEX 直接并入主 APK classesN.dex（不经过 R8 改写，保证 JNI 类加载器一致）

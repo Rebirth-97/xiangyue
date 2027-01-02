@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
 
@@ -8,6 +9,7 @@ import '../models/platform_account_models.dart';
 import '../models/player_settings.dart';
 import '../services/platform_account_service_web.dart'
     if (dart.library.io) '../services/platform_account_service_io.dart';
+import 'app_themes.dart';
 
 /// 第三方平台账号登录·认证获取与「我喜欢 + 最近播放 + 多歌单」自由勾选批量同步面板
 class PlatformAccountImportSheet extends StatefulWidget {
@@ -20,6 +22,7 @@ class PlatformAccountImportSheet extends StatefulWidget {
     required this.onBatchImported,
     this.customPlaylists = const [],
     this.onCreateCustomPlaylist,
+    this.debugKugouSmsLoginOverride,
   });
 
   final ThirdPartyPlatform platform;
@@ -35,6 +38,13 @@ class PlatformAccountImportSheet extends StatefulWidget {
   final List<CustomPlaylist> customPlaylists;
   final CustomPlaylist Function(String name, String description)?
   onCreateCustomPlaylist;
+  final Future<PlatformWebLoginResult> Function({
+    required String mobile,
+    required String code,
+    bool isLite,
+    String userId,
+  })?
+  debugKugouSmsLoginOverride;
 
   static Future<void> show(
     BuildContext context, {
@@ -80,6 +90,7 @@ class _PlatformAccountImportSheetState
   static const Color _borderSoft = Color(0xFFE1ECF5);
 
   bool _loadingOverview = false;
+  int _overviewReqId = 0;
   bool _extractingRoot = false;
   bool _importing = false;
   String? _errorText;
@@ -305,6 +316,8 @@ class _PlatformAccountImportSheetState
   String _neExtraStep = '';
   String _neQuestionText = '';
   String _neStepData = '';
+  List<KugouMultiAccountCandidate> _kugouCandidates = const [];
+  String _kugouSelectedUserId = '';
 
   ThirdPartyPlatform get _p => widget.platform;
   bool get _isKugou => _p.id == 'kugou';
@@ -319,11 +332,18 @@ class _PlatformAccountImportSheetState
   bool _qishuiOfficialBusy = false;
   String _qishuiOfficialMode = '';
 
+  // 汽水扫码登录状态
+  QishuiQrCodeSession? _qishuiQrSession;
+  String _qishuiQrStatus = '';
+  Timer? _qishuiQrPollTimer;
+  bool _qishuiQrCreating = false;
+  bool _qishuiQrChecking = false;
+
   @override
   void initState() {
     super.initState();
     if (_p.hasLoginSession) {
-      _loadOverview();
+      _loadOverview(source: 'init');
     }
   }
 
@@ -334,6 +354,7 @@ class _PlatformAccountImportSheetState
     }
     _smsTimer?.cancel();
     _neUplinkPollTimer?.cancel();
+    _qishuiQrPollTimer?.cancel();
     _phoneCtrl.dispose();
     _smsCtrl.dispose();
     _manualCredCtrl.dispose();
@@ -550,7 +571,13 @@ class _PlatformAccountImportSheetState
     });
   }
 
+  Future<void> _submitKugouCandidateLogin(String uid) async {
+    setState(() => _kugouSelectedUserId = uid);
+    await _submitSmsLogin(kugouUserId: uid);
+  }
+
   Future<void> _submitSmsLogin({
+    String kugouUserId = '',
     String extraStep = '',
     String answer = '',
   }) async {
@@ -564,7 +591,15 @@ class _PlatformAccountImportSheetState
       _infoBanner = null;
     });
     final res = switch (_p.id) {
-      'kugou' => await PlatformAccountService.loginKugouWithSmsCode(
+      'kugou' => widget.debugKugouSmsLoginOverride != null
+          ? await widget.debugKugouSmsLoginOverride!(
+              mobile: _phoneCtrl.text,
+              code: _smsCtrl.text,
+              isLite: false,
+              userId: kugouUserId,
+            )
+          : await PlatformAccountService.loginKugouWithSmsCode(
+              userId: kugouUserId,
         mobile: _phoneCtrl.text,
         code: _smsCtrl.text,
         isLite: false,
@@ -685,7 +720,15 @@ class _PlatformAccountImportSheetState
     if (!res.ok) {
       setState(() {
         _loggingInSms = false;
-        if (res.extraStep == 'phone_reuse' || res.extraStep == 'question') {
+        _kugouSelectedUserId = '';
+        if (res.extraStep == 'kugou_multi_account') {
+          _kugouCandidates = KugouMultiAccountCandidate.decodeListJson(
+            res.stepData,
+          );
+          _neExtraStep = '';
+          _infoBanner = res.message;
+          _errorText = null;
+        } else if (res.extraStep == 'phone_reuse' || res.extraStep == 'question') {
           _neExtraStep = res.extraStep;
           _neQuestionText = res.questionText;
           _neStepData = res.stepData;
@@ -705,16 +748,22 @@ class _PlatformAccountImportSheetState
     _p.authUserId = res.userId;
     _p.authToken = res.token;
     if (res.nickname.isNotEmpty) _p.authNickname = res.nickname;
-    widget.onAccountSessionChanged();
+    _kugouCandidates = const [];
+    _kugouSelectedUserId = '';
     setState(() {
       _loggingInSms = false;
+      _qishuiQrSession = null;
+      _qishuiQrStatus = '';
       _neExtraStep = '';
       _neQuestionText = '';
       _neUplinkNumber = '';
       _neUplinkContent = '';
+      _errorText = null;
       _infoBanner = res.message;
+      _loadingOverview = true;
     });
-    await _loadOverview();
+    widget.onAccountSessionChanged();
+    await _loadOverview(source: 'login', alreadyMarkedLoading: true);
   }
 
   Future<void> _extractWithRoot() async {
@@ -739,13 +788,14 @@ class _PlatformAccountImportSheetState
     _p.authUserId = res.userId;
     _p.authToken = res.token;
     if (res.nickname.isNotEmpty) _p.authNickname = res.nickname;
-    widget.onAccountSessionChanged();
     setState(() {
       _extractingRoot = false;
       _infoBanner = res.message;
       _errorText = null;
+      _loadingOverview = true;
     });
-    await _loadOverview();
+    widget.onAccountSessionChanged();
+    await _loadOverview(source: 'root_extract', alreadyMarkedLoading: true);
   }
 
   Future<void> _startQishuiOfficialLogin(String mode) async {
@@ -756,7 +806,7 @@ class _PlatformAccountImportSheetState
       _qishuiOfficialMode = 'douyin';
       _errorText = null;
       _overview = null;
-      _infoBanner = '正在拉起抖音 App（绝不拉起汽水音乐）：请切回抖音确认当前账号后返回享乐，享乐将自动打开抖音开放平台官方授权页完成授权码签发（不会伪造登录成功）…';
+      _infoBanner = '正在打开抖音官方授权页，请完成登录并点击「同意授权」…';
     });
     final res = await PlatformAccountService.loginQishuiOfficial(
       mode: 'douyin',
@@ -768,7 +818,7 @@ class _PlatformAccountImportSheetState
         _qishuiOfficialBusy = false;
         _qishuiOfficialMode = '';
         if (!res.message.contains('已取消')) _errorText = res.message;
-        if (res.message.contains('已取消')) _infoBanner = '已取消本次抖音一键登录，未判定登录成功。';
+        if (res.message.contains('已取消')) _infoBanner = '已取消本次抖音官方授权登录，未判定登录成功。';
       });
       return;
     }
@@ -776,14 +826,15 @@ class _PlatformAccountImportSheetState
     _p.authUserId = res.userId;
     _p.authToken = res.token;
     if (res.nickname.isNotEmpty) _p.authNickname = res.nickname;
-    widget.onAccountSessionChanged();
     setState(() {
       _qishuiOfficialBusy = false;
       _qishuiOfficialMode = '';
       _infoBanner = res.message;
       _errorText = null;
+      _loadingOverview = true;
     });
-    await _loadOverview();
+    widget.onAccountSessionChanged();
+    await _loadOverview(source: 'douyin_oauth', alreadyMarkedLoading: true);
   }
 
   Future<void> _cancelQishuiOfficialLogin() async {
@@ -797,6 +848,275 @@ class _PlatformAccountImportSheetState
       _infoBanner = '已取消本次汽水登录验证。';
       _errorText = null;
     });
+  }
+
+  // ==================== 汽水扫码登录（抖音 SSO 二维码） ====================
+
+  Future<void> _startQishuiQrLogin() async {
+    if (_qishuiQrCreating) return;
+    setState(() {
+      _qishuiQrCreating = true;
+      _qishuiQrStatus = '正在生成登录二维码…';
+      _errorText = null;
+    });
+    final session = await PlatformAccountService.createQishuiQrCode();
+    if (!mounted) return;
+    setState(() {
+      _qishuiQrCreating = false;
+      _qishuiQrSession = session.ok ? session : null;
+      _qishuiQrStatus = session.ok
+          ? '等待扫码：请打开汽水音乐 App（或抖音 App）「扫一扫」（支持相册识别）扫描上方二维码，并在手机上确认登录'
+          : (session.message.isNotEmpty ? session.message : '二维码生成失败，请稍后重试');
+    });
+    _qishuiQrPollTimer?.cancel();
+    if (session.ok) _startQishuiQrPolling();
+  }
+
+  void _startQishuiQrPolling() {
+    _qishuiQrPollTimer?.cancel();
+    _qishuiQrPollTimer = Timer.periodic(const Duration(milliseconds: 2500), (t) async {
+      if (!mounted) {
+        t.cancel();
+        return;
+      }
+      final token = _qishuiQrSession?.token ?? '';
+      if (token.isEmpty || _qishuiQrChecking) return;
+      _qishuiQrChecking = true;
+      try {
+        final res = await PlatformAccountService.checkQishuiQrCode(token);
+        if (!mounted) return;
+        if (res.isSuccess) {
+          t.cancel();
+          _qishuiQrPollTimer = null;
+          await _finishSmsLoginResult(PlatformWebLoginResult(
+            ok: true,
+            cookie: res.cookie,
+            userId: res.userId,
+            token: res.token,
+            nickname: res.nickname,
+            message: res.message,
+          ));
+          return;
+        }
+        setState(() => _qishuiQrStatus = res.message);
+        if (res.isExpired) {
+          // 过期自动重建二维码
+          t.cancel();
+          await _startQishuiQrLogin();
+        } else if (res.shouldStopPolling) {
+          // 服务端返回版本过低/二次验证/权限拦截等致命错误时停止轮询，保留完整错误码提示
+          t.cancel();
+          _qishuiQrPollTimer = null;
+        }
+      } finally {
+        _qishuiQrChecking = false;
+      }
+    });
+  }
+
+  void _cancelQishuiQrLogin() {
+    _qishuiQrPollTimer?.cancel();
+    _qishuiQrPollTimer = null;
+    setState(() {
+      _qishuiQrSession = null;
+      _qishuiQrStatus = '';
+    });
+  }
+
+  Future<void> _saveQishuiQrToGallery() async {
+    final b64 = _qishuiQrSession?.qrImageBase64 ?? '';
+    if (b64.isEmpty) return;
+    try {
+      final bytes = base64Decode(b64);
+      final r = await PlatformAccountService.saveQrImageToGallery(
+        bytes,
+        fileName: 'xiangyue_qishui_qr_${DateTime.now().millisecondsSinceEpoch}.png',
+      );
+      if (!mounted) return;
+      setState(() {
+        _qishuiQrStatus = r.ok
+            ? '已保存到相册：可在汽水音乐 App 或抖音 App「扫一扫 → 相册」中选择该图片完成扫码登录'
+            : r.message;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _qishuiQrStatus = '保存二维码失败：$e');
+    }
+  }
+
+  Widget _buildQishuiQrLoginCard(Color accent) {
+    final busy = _qishuiOfficialBusy || _sendingSms || _loggingInSms;
+    final session = _qishuiQrSession;
+    final hasQr = session != null && session.qrImageBase64.isNotEmpty;
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: accent.withValues(alpha: 0.45)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  color: accent.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(11),
+                ),
+                child: Icon(
+                  Icons.qr_code_scanner_rounded,
+                  color: accent,
+                  size: 20,
+                ),
+              ),
+              const SizedBox(width: 10),
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '汽水音乐扫码登录',
+                      style: TextStyle(
+                        color: _inkPrimary,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    SizedBox(height: 2),
+                    Text(
+                      '汽水音乐 App / 抖音 App 扫一扫确认（PC 4.0.0 协议）',
+                      style: TextStyle(color: _inkSecondary, fontSize: 11.5),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          if (!hasQr) ...[
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFF161823),
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                ),
+                onPressed: busy || _qishuiQrCreating
+                    ? null
+                    : _startQishuiQrLogin,
+                icon: _qishuiQrCreating
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
+                    : const Icon(Icons.qr_code_2_rounded, size: 18),
+                label: Text(
+                  _qishuiQrCreating ? '正在生成二维码…' : '生成二维码（汽水 / 抖音扫码登录）',
+                  style: const TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ),
+          ] else ...[
+            Center(
+              child: Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: _borderSoft),
+                ),
+                child: Builder(builder: (ctx) {
+                  Uint8List? bytes;
+                  try {
+                    bytes = base64Decode(session.qrImageBase64);
+                  } catch (_) {}
+                  if (bytes == null || bytes.isEmpty) {
+                    return const SizedBox(
+                      width: 190,
+                      height: 190,
+                      child: Icon(
+                        Icons.qr_code_2_rounded,
+                        size: 120,
+                        color: _inkSecondary,
+                      ),
+                    );
+                  }
+                  return Image.memory(
+                    bytes,
+                    width: 190,
+                    height: 190,
+                    fit: BoxFit.contain,
+                    gaplessPlayback: true,
+                    errorBuilder: (_, _, _) => const SizedBox(
+                      width: 190,
+                      height: 190,
+                      child: Icon(
+                        Icons.qr_code_2_rounded,
+                        size: 120,
+                        color: _inkSecondary,
+                      ),
+                    ),
+                  );
+                }),
+              ),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              _qishuiQrStatus,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: _inkSecondary, fontSize: 12.5, height: 1.4),
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: busy || _qishuiQrCreating
+                        ? null
+                        : _startQishuiQrLogin,
+                    icon: const Icon(Icons.refresh_rounded, size: 16),
+                    label: const Text('刷新', style: TextStyle(fontSize: 12.5)),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: busy || _qishuiQrCreating
+                        ? null
+                        : _saveQishuiQrToGallery,
+                    icon: const Icon(Icons.save_alt_rounded, size: 16),
+                    label: const Text('存相册', style: TextStyle(fontSize: 12.5)),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: _cancelQishuiQrLogin,
+                    icon: const Icon(Icons.close_rounded, size: 16),
+                    label: const Text('取消', style: TextStyle(fontSize: 12.5)),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
   }
 
   Widget _buildQishuiOfficialLoginCard(Color accent) {
@@ -831,7 +1151,7 @@ class _PlatformAccountImportSheetState
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: const [
                     Text(
-                      '汽水音乐抖音一键登录',
+                      '汽水音乐抖音授权登录',
                       style: TextStyle(
                         color: _inkPrimary,
                         fontSize: 14,
@@ -840,7 +1160,7 @@ class _PlatformAccountImportSheetState
                     ),
                     SizedBox(height: 2),
                     Text(
-                      '拉起抖音 App 确认账号，回享乐走官方 OAuth 换真实 code',
+                      '内嵌官方 OAuth 授权',
                       style: TextStyle(color: _inkSecondary, fontSize: 11.5),
                     ),
                   ],
@@ -867,7 +1187,7 @@ class _PlatformAccountImportSheetState
               label: Text(
                 _qishuiOfficialBusy && _qishuiOfficialMode == 'douyin'
                     ? '抖音授权流程进行中…'
-                    : '抖音一键登录（拉起抖音 App）',
+                    : '抖音授权登录（官方内嵌授权页）',
                 style: const TextStyle(
                   fontSize: 13.5,
                   fontWeight: FontWeight.w700,
@@ -885,11 +1205,6 @@ class _PlatformAccountImportSheetState
               ),
             ),
           ],
-          const SizedBox(height: 10),
-          const Text(
-            '真实规则：点击后立即拉起抖音 App（com.ss.android.ugc.aweme），绝不拉起汽水音乐 App；即便手机未安装汽水音乐也可用。因抖音开放平台对第三方非汽水签名包名校验签名（OpenSDK 直取 code 会被「应用类型错误」拦截），请从抖音返回享乐后在自动弹出的官方授权页点击「同意授权」，享乐严格拿到官方签发的 OAuth code、换取登录 Cookie 并核验真实 UID 后才判定成功；未拿到 code 一律明确报错。',
-            style: TextStyle(color: _inkSecondary, fontSize: 11, height: 1.45),
-          ),
         ],
       ),
     );
@@ -922,15 +1237,6 @@ class _PlatformAccountImportSheetState
                 ),
               ),
             ],
-          ),
-          const SizedBox(height: 6),
-          const Text(
-            '完全在享乐 App 内完成，绝不拉起汽水音乐 App，手机未安装汽水也可登录。走抖音开放平台官方网页签名上下文发送与校验短信验证码：若出现滑块风控，会在本弹窗内弹出官方滑块，滑过后自动发码。',
-            style: TextStyle(
-              color: _inkSecondary,
-              fontSize: 11.5,
-              height: 1.45,
-            ),
           ),
           const SizedBox(height: 12),
           TextField(
@@ -1019,11 +1325,6 @@ class _PlatformAccountImportSheetState
               ),
             ),
           ),
-          const SizedBox(height: 8),
-          const Text(
-            '严格核验：不发验证码、不输验证码或填错验证码都会返回明确错误，绝不会显示登录成功；成功后自动通过免签名通道读取该手机号账号的真实汽水歌单。',
-            style: TextStyle(color: _inkSecondary, fontSize: 11, height: 1.4),
-          ),
         ],
       ),
     );
@@ -1044,27 +1345,45 @@ class _PlatformAccountImportSheetState
     _p.authUserId = res.userId;
     _p.authToken = res.token;
     if (res.nickname.isNotEmpty) _p.authNickname = res.nickname;
-    widget.onAccountSessionChanged();
     setState(() {
       _errorText = null;
       _infoBanner = res.message;
+      _loadingOverview = true;
     });
-    await _loadOverview();
+    widget.onAccountSessionChanged();
+    await _loadOverview(source: 'manual_credential', alreadyMarkedLoading: true);
   }
 
   void _switchToReLogin() {
+    ++_overviewReqId;
     setState(() {
+      _loadingOverview = false;
       _overview = null;
       _errorText = null;
       _infoBanner = null;
     });
   }
 
-  Future<void> _loadOverview() async {
-    setState(() {
-      _loadingOverview = true;
-      _errorText = null;
-    });
+  Future<void> _loadOverview({
+    String source = 'unknown',
+    bool alreadyMarkedLoading = false,
+  }) async {
+    if (!alreadyMarkedLoading && _loadingOverview) {
+      debugPrint(
+        '[PlatformAccountImportSheet] skip duplicate _loadOverview($source) platform=${_p.id}',
+      );
+      return;
+    }
+    final reqId = ++_overviewReqId;
+    debugPrint(
+      '[PlatformAccountImportSheet] _loadOverview($source) start reqId=$reqId platform=${_p.id} hasOv=${_overview != null}',
+    );
+    if (!alreadyMarkedLoading) {
+      setState(() {
+        _loadingOverview = true;
+        _errorText = null;
+      });
+    }
     final ov = await PlatformAccountService.fetchAccountOverview(
       platformId: _p.id,
       cookie: _p.authCookie,
@@ -1072,7 +1391,7 @@ class _PlatformAccountImportSheetState
       token: _p.authToken,
       defaultQuality: widget.defaultQuality,
     );
-    if (!mounted) return;
+    if (!mounted || reqId != _overviewReqId) return;
     if (ov == null) {
       if (_isQishui) {
         // 会话无效或官方已退出登录：清掉旧 authCookie，绝不保留“已认证”假状态
@@ -1091,13 +1410,17 @@ class _PlatformAccountImportSheetState
       return;
     }
 
+    final prevNick = _p.authNickname;
+    final prevUid = _p.authUserId;
     if (ov.profile.nickname.isNotEmpty) _p.authNickname = ov.profile.nickname;
     if (ov.profile.userId.isNotEmpty) _p.authUserId = ov.profile.userId;
-    widget.onAccountSessionChanged();
+    final profileChanged =
+        _p.authNickname != prevNick || _p.authUserId != prevUid;
 
     setState(() {
       _loadingOverview = false;
       _overview = ov;
+      _infoBanner = null;
       _importLiked = ov.likedPlaylist != null;
       _importRecent = ov.recentTracks.isNotEmpty;
       _selectedPlaylistIds
@@ -1106,13 +1429,18 @@ class _PlatformAccountImportSheetState
           ov.playlists.where((e) => e.isCreated).take(3).map((e) => e.id),
         );
     });
+    if (profileChanged) {
+      widget.onAccountSessionChanged();
+    }
   }
 
   Future<void> _logout() async {
+    ++_overviewReqId;
     await PlatformAccountService.logout(_p);
     widget.onAccountSessionChanged();
     if (!mounted) return;
     setState(() {
+      _loadingOverview = false;
       _overview = null;
       _selectedPlaylistIds.clear();
       _errorText = null;
@@ -1193,7 +1521,7 @@ class _PlatformAccountImportSheetState
     final ov = _overview;
 
     return Theme(
-      data: ThemeData.light(useMaterial3: true),
+      data: buildLightSheetTheme(seedColor: accent),
       child: Container(
         height: sheetH,
         decoration: const BoxDecoration(
@@ -1250,9 +1578,7 @@ class _PlatformAccountImportSheetState
                           Text(
                             ov != null
                                 ? '已认证：${ov.profile.displayLabel}'
-                                : (_supportsRootExtract
-                                      ? '支持 Root 一键获取、手机号登录与移动端凭证导入'
-                                      : '直接使用移动端 App 认证信息同步歌单与我喜欢'),
+                                : '选择任一方式登录同步歌单',
                             style: const TextStyle(
                               color: _inkSecondary,
                               fontSize: 11.5,
@@ -1275,7 +1601,7 @@ class _PlatformAccountImportSheetState
               ),
               const Divider(height: 1, color: _borderSoft),
               Expanded(
-                child: _loadingOverview
+                child: (_loadingOverview && ov == null)
                     ? Center(
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
@@ -1386,11 +1712,13 @@ class _PlatformAccountImportSheetState
           const SizedBox(height: 12),
         ],
 
-        // 0. 汽水官方协同登录：抖音一键登录 + 手机号登录
+        // 0. 汽水纯 App 内登录：手机号验证码登录（首选）+ 扫码登录 + 抖音官方内嵌 OAuth 授权
         if (_isQishui) ...[
-          _buildQishuiOfficialLoginCard(accent),
-          const SizedBox(height: 12),
           _buildQishuiPhoneLoginCard(accent),
+          const SizedBox(height: 12),
+          _buildQishuiQrLoginCard(accent),
+          const SizedBox(height: 12),
+          _buildQishuiOfficialLoginCard(accent),
           const SizedBox(height: 12),
         ],
 
@@ -1423,36 +1751,15 @@ class _PlatformAccountImportSheetState
                     ),
                     const SizedBox(width: 10),
                     Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            _isKugou
-                                ? 'Root 一键获取本机酷狗认证（标准版）'
-                                : 'Root 一键获取本机 ${_p.name} 认证',
-                            style: const TextStyle(
-                              color: _inkPrimary,
-                              fontSize: 14,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            switch (_p.id) {
-                              'kugou' => '全局挂载命名空间直读酷狗标准版认证五元组，无视应用隔离',
-                              'netease' => '直读本机网易云音乐 MUSIC_U 与移动端会话标识',
-                              'qqmusic' =>
-                                '直读本机 QQ 音乐 uin 与 qm_keyst / p_skey 认证信息',
-                              'kuwo' => '直读本机酷我音乐 loginUid 与 loginSid 移动端会话',
-                              'qishui' => '直读本机汽水音乐登录会话 Cookie 与账号信息',
-                              _ => '直读本机官方 App 移动端认证信息',
-                            },
-                            style: const TextStyle(
-                              color: _inkSecondary,
-                              fontSize: 11.5,
-                            ),
-                          ),
-                        ],
+                      child: Text(
+                        _isKugou
+                            ? 'Root 一键获取酷狗认证'
+                            : 'Root 一键获取 ${_p.name} 认证',
+                        style: const TextStyle(
+                          color: _inkPrimary,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
                     ),
                   ],
@@ -1482,22 +1789,13 @@ class _PlatformAccountImportSheetState
                         : const Icon(Icons.bolt_rounded, size: 18),
                     label: Text(
                       _extractingRoot
-                          ? '正在通过 Root 读取本机 ${_p.name} 认证...'
+                          ? '正在读取 ${_p.name} 认证...'
                           : 'Root 一键获取认证并拉取歌单',
                       style: const TextStyle(
                         fontSize: 13.5,
                         fontWeight: FontWeight.w700,
                       ),
                     ),
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  '提示：已授予 Root 权限后直接点击即可；若提示未找到缓存，先打开手机 ${_p.name} App 点一下「我的」页面刷新再点本按钮。',
-                  style: const TextStyle(
-                    color: _inkSecondary,
-                    fontSize: 11,
-                    height: 1.4,
                   ),
                 ),
               ],
@@ -1524,7 +1822,7 @@ class _PlatformAccountImportSheetState
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        _isKugou ? '酷狗标准版手机号验证码登录' : '${_p.name}手机号验证码登录',
+                        '${_p.name}手机号验证码登录',
                         style: const TextStyle(
                           color: _inkPrimary,
                           fontSize: 14,
@@ -1533,22 +1831,6 @@ class _PlatformAccountImportSheetState
                       ),
                     ),
                   ],
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  switch (_p.id) {
-                    'kugou' => '直连酷狗 Android 标准版协议（appid=1005 · v22009）换取移动端 Token，不保存密码。',
-                    'netease' => '走纯自实现官方协议链路（本进程内 URS 加密通信 + Aegis xeapi 加密栈），不依赖 Root/KHook 注入官方网易云；支持上行短信校验、二次放号确认与密保二次验证。',
-                    'qqmusic' => '直连 QQ 音乐官方登录接口获取 uin 与 musickey（遇腾讯安全验证会自动弹出滑块，划一下即可继续发码）。',
-                    'kuwo' =>
-                      '直连酷我短信登录接口获取 loginUid 与 loginSid（若遇风控请改用上方 Root 一键获取）。',
-                    _ => '直连移动端协议登录，不保存密码。',
-                  },
-                  style: const TextStyle(
-                    color: _inkSecondary,
-                    fontSize: 11.5,
-                    height: 1.4,
-                  ),
                 ),
                 const SizedBox(height: 12),
                 TextField(
@@ -1644,11 +1926,10 @@ class _PlatformAccountImportSheetState
                         ),
                         const SizedBox(height: 4),
                         const Text(
-                          '点下方按钮会自动打开短信 App 并填好内容，点击「发送」后不用做任何其他操作。客户端每 5 秒自动查询官方是否收到短信，收到后直接完成登录，不再需要验证码。',
+                          '发送短信后客户端将自动检测回执并完成登录。',
                           style: TextStyle(
                             color: _inkSecondary,
                             fontSize: 11,
-                            height: 1.4,
                           ),
                         ),
                         const SizedBox(height: 8),
@@ -1775,6 +2056,224 @@ class _PlatformAccountImportSheetState
                     ),
                   ),
                 ],
+                if (_isKugou && _kugouCandidates.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    key: const ValueKey('kugou_multi_account_picker'),
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFEFF6FF),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: const Color(0xFFBFDBFE)),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                '该手机号绑定了 ${_kugouCandidates.length} 个酷狗账号，请选择登录',
+                                style: const TextStyle(
+                                  color: _inkPrimary,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                            ),
+                            TextButton(
+                              style: TextButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              onPressed: _loggingInSms
+                                  ? null
+                                  : () => setState(() {
+                                      _kugouCandidates = const [];
+                                      _kugouSelectedUserId = '';
+                                    }),
+                              child: const Text(
+                                '取消',
+                                style: TextStyle(fontSize: 11.5),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 3),
+                        const Text(
+                          '点击目标账号将使用当前验证码直接完成登录，无需重新获取短信。',
+                          style: TextStyle(
+                            color: _inkSecondary,
+                            fontSize: 11,
+                            height: 1.35,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        for (final c in _kugouCandidates)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 6),
+                            child: Material(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(11),
+                              child: InkWell(
+                                key: ValueKey(
+                                  'kugou_multi_account_${c.userId}',
+                                ),
+                                borderRadius: BorderRadius.circular(11),
+                                onTap: _loggingInSms
+                                    ? null
+                                    : () => _submitKugouCandidateLogin(
+                                        c.userId,
+                                      ),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 8,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(11),
+                                    border: Border.all(
+                                      color: _kugouSelectedUserId == c.userId
+                                          ? accent
+                                          : const Color(0xFFDCE7F5),
+                                    ),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      ClipOval(
+                                        child: c.avatarUrl.isNotEmpty
+                                            ? Image.network(
+                                                c.avatarUrl,
+                                                width: 34,
+                                                height: 34,
+                                                fit: BoxFit.cover,
+                                                errorBuilder: (_, _, _) =>
+                                                    Container(
+                                                      width: 34,
+                                                      height: 34,
+                                                      color: accent.withValues(
+                                                        alpha: 0.14,
+                                                      ),
+                                                      child: Icon(
+                                                        Icons.person_rounded,
+                                                        size: 18,
+                                                        color: accent,
+                                                      ),
+                                                    ),
+                                              )
+                                            : Container(
+                                                width: 34,
+                                                height: 34,
+                                                color: accent.withValues(
+                                                  alpha: 0.14,
+                                                ),
+                                                child: Icon(
+                                                  Icons.person_rounded,
+                                                  size: 18,
+                                                  color: accent,
+                                                ),
+                                              ),
+                                      ),
+                                      const SizedBox(width: 9),
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Row(
+                                              children: [
+                                                Flexible(
+                                                  child: Text(
+                                                    c.displayName,
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: const TextStyle(
+                                                      color: _inkPrimary,
+                                                      fontSize: 13,
+                                                      fontWeight:
+                                                          FontWeight.w700,
+                                                    ),
+                                                  ),
+                                                ),
+                                                if (c.appLabel.isNotEmpty) ...[
+                                                  const SizedBox(width: 6),
+                                                  Container(
+                                                    padding:
+                                                        const EdgeInsets.symmetric(
+                                                          horizontal: 5,
+                                                          vertical: 1,
+                                                        ),
+                                                    decoration: BoxDecoration(
+                                                      color: accent.withValues(
+                                                        alpha: 0.12,
+                                                      ),
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                            5,
+                                                          ),
+                                                    ),
+                                                    child: Text(
+                                                      c.appLabel,
+                                                      style: TextStyle(
+                                                        color: accent,
+                                                        fontSize: 9.5,
+                                                        fontWeight:
+                                                            FontWeight.w700,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ],
+                                            ),
+                                            const SizedBox(height: 2),
+                                            Text(
+                                              'UID: ${c.userId}${c.username.isNotEmpty ? ' · ${c.username}' : ''}',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: const TextStyle(
+                                                color: _inkSecondary,
+                                                fontSize: 11,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      if (_loggingInSms &&
+                                          _kugouSelectedUserId == c.userId)
+                                        SizedBox(
+                                          width: 16,
+                                          height: 16,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                            color: accent,
+                                          ),
+                                        )
+                                      else
+                                        Text(
+                                          '登录',
+                                          style: TextStyle(
+                                            color: accent,
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
                 if (_isNetEase && _neExtraStep == 'question') ...[
                   const SizedBox(height: 12),
                   Container(
@@ -1868,7 +2367,18 @@ class _PlatformAccountImportSheetState
                         borderRadius: BorderRadius.circular(12),
                       ),
                     ),
-                    onPressed: _loggingInSms ? null : () => _submitSmsLogin(),
+                    onPressed: _loggingInSms
+                        ? null
+                        : () {
+                            if (_kugouCandidates.isNotEmpty ||
+                                _kugouSelectedUserId.isNotEmpty) {
+                              setState(() {
+                                _kugouCandidates = const [];
+                                _kugouSelectedUserId = '';
+                              });
+                            }
+                            _submitSmsLogin();
+                          },
                     child: Text(
                       _loggingInSms ? '登录中...' : '手机号登录并拉取歌单',
                       style: const TextStyle(
@@ -1901,9 +2411,7 @@ class _PlatformAccountImportSheetState
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      _isKugou
-                          ? '手动导入酷狗移动端 App 认证信息'
-                          : '导入 ${_p.name} 移动端 App 认证信息',
+                      '手动导入 ${_p.name} 凭证',
                       style: const TextStyle(
                         color: _inkPrimary,
                         fontSize: 14,
@@ -1912,17 +2420,6 @@ class _PlatformAccountImportSheetState
                     ),
                   ),
                 ],
-              ),
-              const SizedBox(height: 4),
-              Text(
-                _isKugou
-                    ? '可直接粘贴抓包工具导出的带 token URL、request.json、.hcy 或 Cookie。'
-                    : '直接使用本机 ${_p.name} 移动端 App 的会话凭证（抓包 URL / request.json / Cookie / Token）。',
-                style: const TextStyle(
-                  color: _inkSecondary,
-                  fontSize: 11.5,
-                  height: 1.45,
-                ),
               ),
               const SizedBox(height: 12),
               if (_p.id == 'kugou' ||
@@ -2018,11 +2515,32 @@ class _PlatformAccountImportSheetState
                 ),
               ),
               TextButton(
-                onPressed: _importing ? null : _loadOverview,
-                child: Text(
-                  '刷新',
-                  style: TextStyle(color: accent, fontSize: 12),
-                ),
+                onPressed: (_importing || _loadingOverview)
+                    ? null
+                    : () => _loadOverview(source: 'manual_refresh'),
+                child: _loadingOverview
+                    ? Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          SizedBox(
+                            width: 12,
+                            height: 12,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 1.8,
+                              color: accent,
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            '刷新中',
+                            style: TextStyle(color: accent, fontSize: 12),
+                          ),
+                        ],
+                      )
+                    : Text(
+                        '刷新',
+                        style: TextStyle(color: accent, fontSize: 12),
+                      ),
               ),
               TextButton(
                 onPressed: _importing ? null : _switchToReLogin,
@@ -2365,7 +2883,7 @@ class _PlatformAccountImportSheetState
         children: [
           Expanded(
             child: Text(
-              '已勾选 $selectedCount 项（支持自定义 JS 音源播放）',
+              '已选 $selectedCount 项',
               style: const TextStyle(color: _inkSecondary, fontSize: 12),
             ),
           ),

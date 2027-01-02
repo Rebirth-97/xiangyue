@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'mock_music_data.dart';
 
 /// 第三方平台登录后提取到的账号基础资料
@@ -162,7 +164,7 @@ class PlatformWebLoginResult {
   final String nickname;
   final String message;
 
-  /// 官方登录链路需要用户介入的步骤：'' / 'phone_reuse' / 'question' / 'risk_verify' / 'uplink_sms'
+  /// 官方登录链路需要用户介入的步骤：'' / 'phone_reuse' / 'question' / 'risk_verify' / 'uplink_sms' / 'kugou_multi_account'
   final String extraStep;
   final String stepData;
   final String questionText;
@@ -209,6 +211,73 @@ class KugouQrCodeSession {
   final String message;
 }
 
+/// 酷狗手机号绑定多账号时（err=34175）服务端返回的候选账号项
+class KugouMultiAccountCandidate {
+  const KugouMultiAccountCandidate({
+    required this.userId,
+    this.nickname = '',
+    this.avatarUrl = '',
+    this.appId = '',
+    this.username = '',
+  });
+
+  final String userId;
+  final String nickname;
+  final String avatarUrl;
+  final String appId;
+  final String username;
+
+  String get displayName => nickname.trim().isNotEmpty
+      ? nickname.trim()
+      : (username.trim().isNotEmpty ? username.trim() : 'UID $userId');
+
+  String get appLabel {
+    if (appId == '3116') return '概念版 3116';
+    if (appId == '1005') return '标准版 1005';
+    return appId.isNotEmpty ? 'AppID $appId' : '';
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'userid': userId,
+    'nickname': nickname,
+    'pic': avatarUrl,
+    'appid': appId,
+    'username': username,
+  };
+
+  factory KugouMultiAccountCandidate.fromJson(Map<dynamic, dynamic> json) {
+    return KugouMultiAccountCandidate(
+      userId: (json['userid'] ?? json['userId'] ?? '').toString().trim(),
+      nickname: (json['nickname'] ?? '').toString().trim(),
+      avatarUrl: (json['pic'] ?? json['avatarUrl'] ?? '').toString().trim(),
+      appId: (json['appid'] ?? json['appId'] ?? '').toString().trim(),
+      username: (json['username'] ?? '').toString().trim(),
+    );
+  }
+
+  static List<KugouMultiAccountCandidate> decodeListJson(String rawJson) {
+    final trimmed = rawJson.trim();
+    if (trimmed.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(trimmed);
+      if (decoded is! List) return const [];
+      final out = <KugouMultiAccountCandidate>[];
+      final seen = <String>{};
+      for (final item in decoded) {
+        if (item is Map) {
+          final c = KugouMultiAccountCandidate.fromJson(item);
+          if (c.userId.isNotEmpty && c.userId != '0' && seen.add(c.userId)) {
+            out.add(c);
+          }
+        }
+      }
+      return out;
+    } catch (_) {
+      return const [];
+    }
+  }
+}
+
 /// 酷狗扫码状态轮询结果（status: 0=过期, 1=待扫码, 2=已扫码待确认, 4=登录成功）
 class KugouQrCheckResult {
   const KugouQrCheckResult({
@@ -228,4 +297,70 @@ class KugouQrCheckResult {
   bool get isSuccess => status == 4 && token.isNotEmpty && userId.isNotEmpty;
   bool get isExpired => status == 0;
   bool get isScannedWaitingConfirm => status == 2;
+}
+
+/// 汽水（抖音 SSO）扫码登录二维码会话
+class QishuiQrCodeSession {
+  const QishuiQrCodeSession({
+    required this.ok,
+    this.token = '',
+    this.qrImageBase64 = '',
+    this.qrUrl = '',
+    this.expireTime = 0,
+    this.message = '',
+  });
+
+  final bool ok;
+
+  /// 轮询凭证（passport token）
+  final String token;
+
+  /// 服务端直接返回的二维码 PNG（base64，无需本地渲染库）
+  final String qrImageBase64;
+
+  /// 二维码落地页地址（qrcode_index_url，仅用于展示/调试）
+  final String qrUrl;
+  final int expireTime;
+  final String message;
+}
+
+/// 汽水扫码轮询结果（code: 0=等待扫码, 1=已扫码待确认, 2=触发安全验证, 3=二维码过期, 4=登录成功）
+class QishuiQrCheckResult {
+  const QishuiQrCheckResult({
+    required this.code,
+    this.rawStatus = '',
+    this.errorCode = 0,
+    this.userId = '',
+    this.token = '',
+    this.cookie = '',
+    this.nickname = '',
+    this.message = '',
+  });
+
+  final int code;
+  final String rawStatus;
+  final int errorCode;
+
+  /// 登录成功时：账号 UID
+  final String userId;
+
+  /// 登录成功时：sessionid（同步存入 authToken）
+  final String token;
+
+  /// 登录成功时：完整可用的 Cookie 串
+  final String cookie;
+  final String nickname;
+  final String message;
+
+  bool get isSuccess => code == 4 && cookie.isNotEmpty;
+  bool get isExpired => code == 3;
+  bool get isScannedWaitingConfirm => code == 1;
+  bool get isFatalError =>
+      code == -1 &&
+      (errorCode == 4031 ||
+          errorCode == 2046 ||
+          errorCode == 16 ||
+          errorCode == 1069 ||
+          errorCode == 2156);
+  bool get shouldStopPolling => code == 2 || isFatalError;
 }

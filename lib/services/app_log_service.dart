@@ -112,6 +112,54 @@ class AppLogService {
         );
   }
 
+  static const List<String> _noisyLogcatMarkers = <String>[
+    'MIUIInput',
+    'ViewRootImplStubImpl',
+    'ViewRootImpl',
+    'InsetsController',
+    'InsetsAnimationCtrlImpl',
+    'RenderInspector',
+    'VRI[',
+    'ImeTracker',
+    'HandWritingStubImpl',
+    'Choreographer',
+    'InteractionJankMonitor',
+    'InputMethodManager',
+    'AutofillManager',
+    'AssetManager2',
+    'DynamicFramerate',
+    'OplusViewDragTouchViewHelper',
+    'OplusWindowManager',
+    'PowerHalMgrImpl',
+    'ScrollIdentify',
+    'PipelineWatcher',
+    'AidlBufferPool',
+    'VelocityTracker',
+    'WindowOnBackDispatcher',
+  ];
+
+  /// 过滤 Android Logcat 中小米/系统输入法、触摸与动画刷屏噪声，保留 ExoPlayer/AudioPlayer/Flutter 等核心运行日志
+  static String filterNoisyLogcat(String raw, {int maxLines = 90}) {
+    if (raw.trim().isEmpty) return '';
+    final kept = <String>[];
+    for (final line in raw.split(RegExp(r'\r?\n'))) {
+      if (line.trim().isEmpty) continue;
+      bool isNoise = false;
+      for (final marker in _noisyLogcatMarkers) {
+        if (line.contains(marker)) {
+          isNoise = true;
+          break;
+        }
+      }
+      if (!isNoise) {
+        kept.add(line);
+      }
+    }
+    if (kept.isEmpty) return '';
+    final start = kept.length > maxLines ? kept.length - maxLines : 0;
+    return kept.sublist(start).join('\n');
+  }
+
   /// 导出最近 N 条运行时日志文本
   String exportRecentLogs({int maxLines = 120}) {
     if (_entries.isEmpty) {

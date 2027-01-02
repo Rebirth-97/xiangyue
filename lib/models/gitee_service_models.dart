@@ -2,9 +2,12 @@
 class AppVersionMeta {
   static const String appName = '享乐 (XiangYue)';
   static const String packageName = 'com.xiangyue.daoyan.music';
-  static const String currentVersion = '1.2.0';
-  static const int currentBuildNumber = 4;
+  static const String currentVersion = '1.4.7';
+  static const int currentBuildNumber = 12;
   static const String authorName = 'Rebirth-97';
+  static const String contactQq = '1129296280';
+  static const String qqGroupName = '享乐音乐官方交流群';
+  static const String qqGroupUrl = 'https://qm.qq.com/q/AvgbylwZWM';
   static const String githubRepoPath = 'Rebirth-97/xiangyue';
   static const String githubUrl = 'https://' 'github.com/$githubRepoPath';
   static const String licenseName = 'Apache License 2.0';

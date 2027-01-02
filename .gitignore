@@ -64,3 +64,27 @@ app.*.map.json
 /xy_screen.png
 /宣传图_16x9.png
 /应用截图.jpg
+/图片/
+/audio_fx_bundle/
+
+# 第三方平台账号登录核心协议、加密、风控二进制及专项文档/测试（仅保留本地，不上传 GitHub）
+/android/app/libs/mobsec_classes.dex
+/android/app/src/main/assets/aegis_public_key.bin
+/android/app/src/main/java/com/aegis/sdk/AegisNative.java
+/android/app/src/main/jniLibs/arm64-v8a/libAegisSDK.so
+/android/app/src/main/jniLibs/arm64-v8a/libnetmobsec-4.4.7.so
+/android/app/src/main/kotlin/com/xiangyue/daoyan/music/NetEaseOfficialLogin.kt
+/android/app/src/main/kotlin/com/xiangyue/daoyan/music/PlatformLoginActivity.kt
+/android/app/src/main/kotlin/com/xiangyue/daoyan/music/QishuiWebAuthManager.kt
+/android/app/src/main/kotlin/com/xiangyue/daoyan/music/QqCaptchaActivity.kt
+/android/app/src/main/kotlin/com/xiangyue/daoyan/music/Sm4.kt
+/lib/services/kugou_crypto.dart
+/lib/services/platform_account_service_io.dart
+/lib/services/platform_account_service_web.dart
+/lib/services/platform_login_crypto.dart
+/docs/NETEASE_LOGIN_PURE_STACK.md
+/test/kugou_multi_account_login_test.dart
+/test/netease_official_login_channel_test.dart
+/test/platform_login_crypto_test.dart
+/test/qishui_qr_login_test.dart
+

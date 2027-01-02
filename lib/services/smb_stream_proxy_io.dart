@@ -6,6 +6,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:smb_connect/smb_connect.dart';
 import '../models/player_settings.dart';
+import 'app_log_service.dart';
 
 /// 高性能独立后台 Isolate SMB 本地回环流媒体代理：
 /// 1. 整个 HttpServer + SMB2 网络 I/O 运行在独立后台 Isolate 中，零阻塞 60fps 主 UI 线程。
@@ -65,7 +66,12 @@ class SmbStreamProxy {
     ackPort.close();
 
     final encodedName = Uri.encodeComponent(fileName);
-    return 'http://127.0.0.1:$port/smb/$token/$encodedName';
+    final proxyUrl = 'http://127.0.0.1:$port/smb/$token/$encodedName';
+    AppLogService.instance.log(
+      'SMB',
+      '注册局域网流代理：$fileName (host=${source.hostOrPath.trim()}, knownSize=${knownSize ?? 0})',
+    );
+    return proxyUrl;
   }
 
   /// 解析 HTTP Range 请求头（兼容 `bytes=start-end`、`bytes=start-`、后缀 `bytes=-N` 及越界 416 校验）

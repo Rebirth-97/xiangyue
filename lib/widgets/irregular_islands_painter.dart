@@ -120,6 +120,10 @@ class IslandLayoutMetrics {
   Offset get smileArcCenter => mapSvgPoint(1124.0, 636.0);
   double get smileArcRadius => mapLength(62.0);
 
+  /// 右下角绿色微笑符号精准圆形触摸热区（紧贴图一红圈，与「我的」按钮保持安全间距零重叠）
+  Offset get smileTouchCenter => mapSvgPoint(1134.0, 646.0);
+  double get smileTouchRadius => mapLength(72.0);
+
   // --- 100% 源自 `底部UI轮廓.svg` <circle> 标签的精确按钮圆心与半径 ---
 
   // 中央白色操控岛内部 5 个圆形按钮（镜像态自动调换上一首/下一首槽位，保证左为上一首 |<、右为下一首 >|）
@@ -796,33 +800,35 @@ class _CircularIconButtonState extends State<CircularIconButton> {
     return Semantics(
       button: true,
       label: widget.semanticLabel,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTapDown: _handleTapDown,
-        onTapUp: _handleTapUp,
-        onTapCancel: _handleTapCancel,
-        child: AnimatedScale(
-          scale: _pressed ? 0.92 : 1.0,
-          duration: const Duration(milliseconds: 110),
-          curve: Curves.easeOutCubic,
-          child: Container(
-            width: diameter,
-            height: diameter,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: widget.backgroundColor,
-              boxShadow: widget.showElevation
-                  ? [
-                      BoxShadow(
-                        color: const Color(0x280B243E),
-                        blurRadius: widget.radius * 0.24,
-                        offset: Offset(0, widget.radius * 0.08),
-                      ),
-                    ]
-                  : null,
+      child: ClipOval(
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTapDown: _handleTapDown,
+          onTapUp: _handleTapUp,
+          onTapCancel: _handleTapCancel,
+          child: AnimatedScale(
+            scale: _pressed ? 0.92 : 1.0,
+            duration: const Duration(milliseconds: 110),
+            curve: Curves.easeOutCubic,
+            child: Container(
+              width: diameter,
+              height: diameter,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: widget.backgroundColor,
+                boxShadow: widget.showElevation
+                    ? [
+                        BoxShadow(
+                          color: const Color(0x280B243E),
+                          blurRadius: widget.radius * 0.24,
+                          offset: Offset(0, widget.radius * 0.08),
+                        ),
+                      ]
+                    : null,
+              ),
+              alignment: Alignment.center,
+              child: widget.icon,
             ),
-            alignment: Alignment.center,
-            child: widget.icon,
           ),
         ),
       ),

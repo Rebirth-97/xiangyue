@@ -1105,6 +1105,8 @@ class _OpenSourceAboutCardState extends State<OpenSourceAboutCard> {
   static const Color _borderSoft = Color(0xFFE1ECF5);
 
   bool _copied = false;
+  bool _copiedQq = false;
+  String? _contactHint;
 
   Future<void> _copyGithubUrl() async {
     await Clipboard.setData(const ClipboardData(text: AppVersionMeta.githubUrl));
@@ -1112,6 +1114,39 @@ class _OpenSourceAboutCardState extends State<OpenSourceAboutCard> {
     setState(() => _copied = true);
     Future<void>.delayed(const Duration(seconds: 2), () {
       if (mounted) setState(() => _copied = false);
+    });
+  }
+
+  Future<void> _copyContactQq() async {
+    await Clipboard.setData(const ClipboardData(text: AppVersionMeta.contactQq));
+    if (!mounted) return;
+    setState(() {
+      _copiedQq = true;
+      _contactHint = '已复制官方QQ群号：${AppVersionMeta.contactQq}';
+    });
+    Future<void>.delayed(const Duration(seconds: 2), () {
+      if (mounted) {
+        setState(() {
+          _copiedQq = false;
+        });
+      }
+    });
+  }
+
+  Future<void> _openOfficialQqGroup() async {
+    final opened = await GiteeFeedbackUpdateService.openExternalUrl(
+      AppVersionMeta.qqGroupUrl,
+    );
+    if (!opened) {
+      await Clipboard.setData(
+        const ClipboardData(text: AppVersionMeta.qqGroupUrl),
+      );
+    }
+    if (!mounted) return;
+    setState(() {
+      _contactHint = opened
+          ? '正在跳转浏览器拉起 QQ 加入【${AppVersionMeta.qqGroupName}】…'
+          : '已复制加群链接，请在浏览器中打开：${AppVersionMeta.qqGroupUrl}';
     });
   }
 
@@ -1218,6 +1253,159 @@ class _OpenSourceAboutCardState extends State<OpenSourceAboutCard> {
                     ),
                   ],
                 ),
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 8),
+                  child: Divider(height: 1, color: _borderSoft),
+                ),
+                Row(
+                  children: [
+                    const Icon(
+                      Icons.chat_bubble_outline_rounded,
+                      size: 15,
+                      color: Color(0xFF12B7F5),
+                    ),
+                    const SizedBox(width: 6),
+                    const Expanded(
+                      child: SelectableText(
+                        '官方QQ群号：${AppVersionMeta.contactQq}',
+                        key: ValueKey('contact_qq_text'),
+                        style: TextStyle(
+                          color: _inkPrimary,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    TextButton.icon(
+                      key: const ValueKey('copy_contact_qq_btn'),
+                      style: TextButton.styleFrom(
+                        foregroundColor: accent,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onPressed: _copyContactQq,
+                      icon: Icon(
+                        _copiedQq ? Icons.check_rounded : Icons.copy_rounded,
+                        size: 14,
+                      ),
+                      label: Text(
+                        _copiedQq ? '已复制' : '复制群号',
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                InkWell(
+                  key: const ValueKey('join_qq_group_tile'),
+                  borderRadius: BorderRadius.circular(11),
+                  onTap: _openOfficialQqGroup,
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 9,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF12B7F5).withValues(alpha: 0.08),
+                      borderRadius: BorderRadius.circular(11),
+                      border: Border.all(
+                        color: const Color(0xFF12B7F5).withValues(alpha: 0.28),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 30,
+                          height: 30,
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF12B7F5).withValues(alpha: 0.16),
+                            borderRadius: BorderRadius.circular(9),
+                          ),
+                          child: const Icon(
+                            Icons.groups_rounded,
+                            size: 17,
+                            color: Color(0xFF0284C7),
+                          ),
+                        ),
+                        const SizedBox(width: 9),
+                        const Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '【${AppVersionMeta.qqGroupName}】',
+                                style: TextStyle(
+                                  color: _inkPrimary,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              SizedBox(height: 2),
+                              Text(
+                                '点击跳转浏览器拉起 QQ 加群交流',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: _inkSecondary,
+                                  fontSize: 11,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 9,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF0284C7),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                '一键加群',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              SizedBox(width: 3),
+                              Icon(
+                                Icons.open_in_new_rounded,
+                                size: 12,
+                                color: Colors.white,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                if (_contactHint != null) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    _contactHint!,
+                    style: TextStyle(
+                      color: accent,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
